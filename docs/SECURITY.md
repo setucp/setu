@@ -17,8 +17,15 @@ planning repository).
   shell), not *who* asks. Protect the control plane accordingly.
 - **The agent is not root.** It runs as `setu` and reaches root only
   through `sudo -n /opt/setu/setu helper <verb> --site <short>` and
-  `postgres` only through `psql`/`pg_dump`/`pg_restore`. A compromised
-  agent process is bounded by the same verbs.
+  `postgres` only through `psql`/`pg_dump`. A compromised agent process
+  is bounded by the same verbs.
+- **A restore never runs a site's dump as a superuser.** The dump is the
+  site's own database, so a function in it is site code, and `SET ROLE`
+  is undone by `RESET ROLE`. `pg_restore` runs as `setu` (not through
+  sudo) and logs in over TCP as `setu_restore_<short>`, a role made for
+  that restore with a random password (in a 0600 password file, never
+  argv) whose only privilege is membership in the site role; it is
+  dropped after the restore (S-H1).
 - **Sites are untrusted.** Each runs as its own user under a hardened
   unit and cannot write anything a privileged path later reads (only its
   `data/` and `run/`).
@@ -79,7 +86,7 @@ agent doctor` checks both). The agent calls it only as `sudo -n
 
 ```
 setu ALL=(root) NOPASSWD: /opt/setu/setu helper *
-setu ALL=(postgres) NOPASSWD: /usr/bin/psql, /usr/bin/pg_dump, /usr/bin/pg_restore
+setu ALL=(postgres) NOPASSWD: /usr/bin/psql, /usr/bin/pg_dump
 ```
 
 `helper *` is safe because every verb takes only `--site <short>` and

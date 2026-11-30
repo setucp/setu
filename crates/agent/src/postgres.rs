@@ -10,6 +10,17 @@
 //! (I3: a dump never sits in agent memory); `restore_replace` drops the
 //! database first so objects a failed version created do not survive.
 //! Every database and role name must be `site_<short>` (M11).
+//!
+//! A restore never runs the dump in a superuser session (S-H1): the dump
+//! is the site's own database, so a function in it (a `CHECK`, a domain,
+//! a generated column, run during `COPY`) is site code, and `SET ROLE` is
+//! no sandbox (`RESET ROLE` undoes it). `pg_restore` runs as the agent,
+//! not through sudo, and logs in over TCP as `setu_restore_<short>`: a
+//! login role made for this one restore whose only privilege is
+//! membership in the site role, with a random password the agent hands
+//! over in a 0600 `passfile` (never argv). It drops `--role` to the site
+//! role, so objects are the site's; a `RESET ROLE` lands on the restore
+//! role, which can do no more than the site. The role is dropped after.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -28,8 +39,9 @@ pub trait PostgresAdmin: Send + Sync {
     async fn dump(&self, db: &str, to: &Path) -> anyhow::Result<u64>;
     /// Replace the database with the custom-format dump in the file
     /// `from`: drop with force, create again (role password untouched),
-    /// `pg_restore --no-owner --role=<role>` with the file streamed to
-    /// its stdin.
+    /// then `pg_restore --no-owner --no-privileges --role=<role>` with the
+    /// file streamed to its stdin, connected as a throwaway member of
+    /// `role`, never as a superuser (see the module doc).
     async fn restore_replace(&self, db: &str, role: &str, from: &Path) -> anyhow::Result<()>;
     /// Databases named `site_*` (for `Inventory`).
     async fn list_databases(&self) -> anyhow::Result<Vec<String>>;
@@ -200,24 +212,109 @@ fn create_db_and_revoke_sql(db: &str, role: &str) -> String {
     )
 }
 
+/// The role a restore logs in as: `setu_restore_<short>` for the site
+/// role `site_<short>` (checked by the caller).
+fn restore_role(role: &str) -> String {
+    format!("setu_restore_{}", role.trim_start_matches("site_"))
+}
+
+/// The throwaway restore role: dropped if a run that died left it (its
+/// database was just dropped, so it owns nothing there), made again with
+/// no attribute but `LOGIN`, a password from the `pw` variable, a day's
+/// validity, and membership in the site role (`INHERIT`, for `CONNECT`;
+/// `SET`, for `--role`).
+fn restore_role_sql(tmp: &str, role: &str) -> String {
+    format!(
+        "DROP ROLE IF EXISTS \"{tmp}\";\n\
+         CREATE ROLE \"{tmp}\" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS \
+         CONNECTION LIMIT 2 PASSWORD :'pw';\n\
+         SELECT format('ALTER ROLE %I VALID UNTIL %L', '{tmp}', now() + interval '1 day') \\gexec\n\
+         GRANT \"{role}\" TO \"{tmp}\";\n"
+    )
+}
+
+/// Run in the site database after the restore: anything the restore role
+/// came to own (only a dump that left the site role, see the module doc)
+/// goes to the site role, then the role goes.
+fn drop_restore_role_sql(tmp: &str, role: &str) -> String {
+    format!(
+        "REASSIGN OWNED BY \"{tmp}\" TO \"{role}\";\n\
+         DROP OWNED BY \"{tmp}\";\n\
+         DROP ROLE \"{tmp}\";\n"
+    )
+}
+
+/// A libpq password file line: `:` and `\` escaped.
+fn passfile_line(host: &str, port: u16, db: &str, user: &str, password: &str) -> String {
+    let esc = |v: &str| v.replace('\\', "\\\\").replace(':', "\\:");
+    format!(
+        "{}:{port}:{}:{}:{}\n",
+        esc(host),
+        esc(db),
+        esc(user),
+        esc(password)
+    )
+}
+
+/// Writes `contents` to a new file at `path`, mode 0600 (libpq ignores a
+/// password file anyone else can read).
+fn write_private(path: &Path, contents: &str) -> anyhow::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let _ = std::fs::remove_file(path);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| anyhow::anyhow!("cannot write the restore password file: {e}"))?;
+    file.write_all(contents.as_bytes())?;
+    Ok(())
+}
+
+/// Where sites reach Postgres (`postgres_url`: 127.0.0.1:5432).
+const SITE_PG_HOST: &str = "127.0.0.1";
+const SITE_PG_PORT: u16 = 5432;
+
 /// Production [`PostgresAdmin`]: `sudo -n -u postgres psql -v
-/// ON_ERROR_STOP=1 -X -q` with the script on stdin.
-#[derive(Debug, Clone, Default)]
+/// ON_ERROR_STOP=1 -X -q` with the script on stdin; a restore's
+/// `pg_restore` connects as the site to [`SITE_PG_HOST`]:[`SITE_PG_PORT`]
+/// (another address for tests: [`Self::with_site_address`]).
+#[derive(Debug, Clone)]
 pub struct PsqlSudo<R: CommandRunner = TokioRunner> {
     runner: R,
+    site_host: String,
+    site_port: u16,
+}
+
+impl<R: CommandRunner + Default> Default for PsqlSudo<R> {
+    fn default() -> Self {
+        Self::new(R::default())
+    }
 }
 
 impl PsqlSudo<TokioRunner> {
     pub fn system() -> Self {
-        Self {
-            runner: TokioRunner,
-        }
+        Self::new(TokioRunner)
     }
 }
 
 impl<R: CommandRunner> PsqlSudo<R> {
     pub fn new(runner: R) -> Self {
-        Self { runner }
+        Self {
+            runner,
+            site_host: SITE_PG_HOST.to_string(),
+            site_port: SITE_PG_PORT,
+        }
+    }
+
+    /// The address a restore connects to as the site (tests point it at
+    /// a throwaway Postgres).
+    #[must_use]
+    pub fn with_site_address(mut self, host: &str, port: u16) -> Self {
+        self.site_host = host.to_string();
+        self.site_port = port;
+        self
     }
 
     fn as_postgres(prog: &str, args: &[&str]) -> Vec<String> {
@@ -289,6 +386,57 @@ impl<R: CommandRunner> PsqlSudo<R> {
         .await
         .map(|_| ())
     }
+
+    /// [`Self::psql`] connected to the database `db`.
+    async fn psql_in(&self, db: &str, script: &str) -> anyhow::Result<()> {
+        self.exec(
+            "psql",
+            &["-v", "ON_ERROR_STOP=1", "-X", "-q", "-d", db],
+            script.as_bytes(),
+            None,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// `pg_restore` of `from` into `db` as the agent (no sudo), logged in
+    /// as `user` with the password file `passfile`, then `SET ROLE role`.
+    async fn restore_as_site(
+        &self,
+        db: &str,
+        role: &str,
+        user: &str,
+        passfile: &Path,
+        from: &Path,
+    ) -> anyhow::Result<()> {
+        let conninfo = format!(
+            "host={} port={} dbname={db} user={user} passfile={}",
+            self.site_host,
+            self.site_port,
+            passfile.display()
+        );
+        let argv: Vec<String> = [
+            "pg_restore",
+            "--no-owner",
+            "--no-privileges",
+            &format!("--role={role}"),
+            "-d",
+            &conninfo,
+        ]
+        .iter()
+        .map(std::string::ToString::to_string)
+        .collect();
+        let out = self.runner.run_io(&argv, Some(from), None).await?;
+        if out.success {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let line = stderr
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("no error output");
+        anyhow::bail!("pg_restore failed: {line}")
+    }
 }
 
 #[async_trait::async_trait]
@@ -332,16 +480,30 @@ impl<R: CommandRunner> PostgresAdmin for PsqlSudo<R> {
             None,
         )
         .await?;
-        let ensure = create_role_sql(role) + &create_db_and_revoke_sql(db, role);
-        self.psql(&ensure, None).await?;
-        let role_arg = format!("--role={role}");
-        self.exec_io(
-            "pg_restore",
-            &["--no-owner", &role_arg, "-d", db],
-            Some(from),
-            None,
-        )
-        .await
+        let tmp = restore_role(role);
+        let password = hex::encode(rand::random::<[u8; 24]>());
+        let ensure = format!(
+            "\\set pw {pw}\n{role_sql}{db_sql}{tmp_sql}",
+            pw = psql_quote(&password)?,
+            role_sql = create_role_sql(role),
+            db_sql = create_db_and_revoke_sql(db, role),
+            tmp_sql = restore_role_sql(&tmp, role),
+        );
+        self.psql(&ensure, Some(&password)).await?;
+        let passfile = from.with_file_name(".restore.pgpass");
+        let restored = match write_private(
+            &passfile,
+            &passfile_line(&self.site_host, self.site_port, db, &tmp, &password),
+        ) {
+            Ok(()) => self.restore_as_site(db, role, &tmp, &passfile, from).await,
+            Err(e) => Err(e),
+        };
+        let _ = std::fs::remove_file(&passfile);
+        // Whatever the restore did, the role goes; a failure to drop it is
+        // reported (it expires in a day, and the next restore drops it).
+        let dropped = self.psql_in(db, &drop_restore_role_sql(&tmp, role)).await;
+        restored?;
+        dropped
     }
 
     async fn list_databases(&self) -> anyhow::Result<Vec<String>> {

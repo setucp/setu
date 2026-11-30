@@ -5,6 +5,21 @@ matching the tag.
 
 ## Unreleased
 
+### Security
+
+- **A restore no longer runs a site's database dump as the Postgres
+  superuser (S-H1, high).** `pg_restore` ran as `postgres` with
+  `--role=site_<short>`; a function in the site's own dump (a `CHECK`, a
+  domain or a generated column, run during `COPY`) could `RESET ROLE` and
+  act as the superuser of the Postgres every site on the server shares,
+  on any restore, including the automatic one after a failed update. It
+  now runs as `setu` and logs in over TCP as `setu_restore_<short>`, a
+  role made for that one restore (random password in a 0600 password
+  file) whose only privilege is membership in the site role, and dropped
+  after. Grants in a dump are no longer restored (`--no-privileges`).
+  The sudoers rule no longer allows `pg_restore` as `postgres`. The
+  manual restore in OPERATIONS.md follows the same pattern.
+
 ### Fixed
 
 - **The sites list no longer hangs on a large metrics history.** The

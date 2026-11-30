@@ -74,8 +74,18 @@ there; restoring one into a new site is manual:
 ```sh
 # on the server, after provisioning a new site of the same app (short id NEW)
 systemctl stop setu-site@NEW
-sudo -u postgres pg_restore --clean --if-exists --no-owner --role=site_NEW -d site_NEW \
+# Never pg_restore a site's dump as postgres: it is site code (S-H1). Log in
+# as a throwaway member of the site role instead.
+pw=$(openssl rand -hex 24)
+sudo -u postgres psql -X -q -v ON_ERROR_STOP=1 -v pw="$pw" <<'SQL'
+CREATE ROLE setu_restore_NEW LOGIN PASSWORD :'pw';
+GRANT site_NEW TO setu_restore_NEW;
+SQL
+PGPASSWORD=$pw pg_restore -h 127.0.0.1 -U setu_restore_NEW --clean --if-exists \
+  --no-owner --no-privileges --role=site_NEW -d site_NEW \
   < /var/lib/setu/backups/OLD/<backup_id>/db.dump
+sudo -u postgres psql -X -q -d site_NEW -c 'REASSIGN OWNED BY setu_restore_NEW TO site_NEW' \
+  -c 'DROP OWNED BY setu_restore_NEW' -c 'DROP ROLE setu_restore_NEW'
 # dirs: unpack into /srv/setu/sites/NEW/data/ and give them to the site user
 zstd -dc /var/lib/setu/backups/OLD/<backup_id>/dirs.tar.zst | tar -x -C /srv/setu/sites/NEW/data
 chown -R setu-site-NEW:setu-site-NEW /srv/setu/sites/NEW/data
