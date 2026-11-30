@@ -6,7 +6,9 @@ set -euo pipefail
 
 CONTAINER_NAME="setu-test-pg"
 PORT="${SETU_TEST_PG_PORT:-55440}"
-IMAGE="postgres:16-alpine"
+# CI sets SETU_TEST_PG_IMAGE to the runner pg_dump's major: an older server rejects a dump from a newer
+# client (pg_dump 17+ writes SET transaction_timeout), and in production both come from one package.
+IMAGE="${SETU_TEST_PG_IMAGE:-postgres:16-alpine}"
 
 refuse_5432() {
     if [[ "${PORT}" == "5432" ]]; then
