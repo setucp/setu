@@ -69,22 +69,47 @@ backup, stops the site, replaces its database (drop, recreate,
 health. Only backups of the same, still existing site can be restored
 from the UI. The backups of a deleted site stay listed under
 **Backups** (`GET /api/v1/backups`, `site_id` null) and can be deleted
-there; restoring one into a new site is manual:
+there; restoring one into a new site is manual (below).
+
+A restore logs in as a member of the site role, not as a superuser (S-H1),
+so a dump with an object only a superuser can create (an extension that is
+not trusted, installed on the site's database by hand; an event trigger; a
+subscription) does not restore: `pg_restore` fails after the database was
+replaced and before the dirs are restored, and the restore job fails,
+also the automatic one after a failed update. The way out, with a dump
+you trust: stop the site; as
+`postgres`, drop `site_<short>` and create it again owned by `site_<short>`,
+create the extension in it, then restore by hand as below without
+`--clean --if-exists`, and start the site.
+
 
 ```sh
 # on the server, after provisioning a new site of the same app (short id NEW)
 systemctl stop setu-site@NEW
 # Never pg_restore a site's dump as postgres: it is site code (S-H1). Log in
-# as a throwaway member of the site role instead.
+# as a throwaway member of the site role instead, made exactly as the agent
+# makes it. The password never reaches a command line (sudo logs commands,
+# and every local user reads /proc/<pid>/cmdline): psql reads it on stdin,
+# pg_restore from a 0600 password file.
+umask 077
 pw=$(openssl rand -hex 24)
-sudo -u postgres psql -X -q -v ON_ERROR_STOP=1 -v pw="$pw" <<'SQL'
-CREATE ROLE setu_restore_NEW LOGIN PASSWORD :'pw';
+sudo -u postgres psql -X -q -v ON_ERROR_STOP=1 <<SQL
+\set pw '$pw'
+CREATE ROLE setu_restore_NEW LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
+  CONNECTION LIMIT 1 PASSWORD :'pw';
+SELECT format('ALTER ROLE %I VALID UNTIL %L', 'setu_restore_NEW', now() + interval '1 day') \gexec
 GRANT site_NEW TO setu_restore_NEW;
 SQL
-PGPASSWORD=$pw pg_restore -h 127.0.0.1 -U setu_restore_NEW --clean --if-exists \
+pf=$(mktemp)
+printf '127.0.0.1:5432:site_NEW:setu_restore_NEW:%s\n' "$pw" > "$pf"
+PGPASSFILE=$pf pg_restore -h 127.0.0.1 -U setu_restore_NEW --clean --if-exists \
   --no-owner --no-privileges --role=site_NEW -d site_NEW \
   < /var/lib/setu/backups/OLD/<backup_id>/db.dump
-sudo -u postgres psql -X -q -d site_NEW -c 'REASSIGN OWNED BY setu_restore_NEW TO site_NEW' \
+# Run the rest whether or not pg_restore succeeded: the role goes.
+rm -f "$pf"; unset pw
+sudo -u postgres psql -X -q -c 'ALTER ROLE setu_restore_NEW NOLOGIN PASSWORD NULL'
+sudo -u postgres psql -X -q -d site_NEW -c 'SET default_transaction_read_only = off' \
+  -c 'REASSIGN OWNED BY setu_restore_NEW TO site_NEW' \
   -c 'DROP OWNED BY setu_restore_NEW' -c 'DROP ROLE setu_restore_NEW'
 # dirs: unpack into /srv/setu/sites/NEW/data/ and give them to the site user
 zstd -dc /var/lib/setu/backups/OLD/<backup_id>/dirs.tar.zst | tar -x -C /srv/setu/sites/NEW/data

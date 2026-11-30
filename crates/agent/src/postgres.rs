@@ -215,33 +215,67 @@ fn create_db_and_revoke_sql(db: &str, role: &str) -> String {
 /// The role a restore logs in as: `setu_restore_<short>` for the site
 /// role `site_<short>` (checked by the caller).
 fn restore_role(role: &str) -> String {
-    format!("setu_restore_{}", role.trim_start_matches("site_"))
+    format!(
+        "setu_restore_{}",
+        role.strip_prefix("site_").unwrap_or(role)
+    )
 }
 
-/// The throwaway restore role: dropped if a run that died left it (its
-/// database was just dropped, so it owns nothing there), made again with
-/// no attribute but `LOGIN`, a password from the `pw` variable, a day's
-/// validity, and membership in the site role (`INHERIT`, for `CONNECT`;
-/// `SET`, for `--role`).
+/// The throwaway restore role: made if absent (a role a run that died
+/// left, which could not be dropped, does not stop the restore), then set
+/// to no attribute but `LOGIN`, one connection (`pg_restore` without `-j`
+/// uses one, so no slot is left for anyone else), a password from the
+/// `pw` variable, a day's validity, and membership in the site role
+/// (`INHERIT`, for `CONNECT`; `SET`, for `--role`).
 fn restore_role_sql(tmp: &str, role: &str) -> String {
     format!(
-        "DROP ROLE IF EXISTS \"{tmp}\";\n\
-         CREATE ROLE \"{tmp}\" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS \
-         CONNECTION LIMIT 2 PASSWORD :'pw';\n\
+        "SELECT format('CREATE ROLE %I', '{tmp}') \
+         WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = '{tmp}') \\gexec\n\
+         ALTER ROLE \"{tmp}\" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS \
+         CONNECTION LIMIT 1 PASSWORD :'pw';\n\
          SELECT format('ALTER ROLE %I VALID UNTIL %L', '{tmp}', now() + interval '1 day') \\gexec\n\
          GRANT \"{role}\" TO \"{tmp}\";\n"
     )
 }
 
+/// Run first after a restore, in the `postgres` database: the restore role
+/// can no longer log in, whatever the dump set its password to, so a role
+/// that cannot be dropped below is at least locked. Nothing if absent.
+fn lock_restore_role_sql(tmp: &str) -> String {
+    format!(
+        "SELECT format('ALTER ROLE %I NOLOGIN PASSWORD NULL', '{tmp}') \
+         WHERE EXISTS (SELECT FROM pg_roles WHERE rolname = '{tmp}') \\gexec\n"
+    )
+}
+
 /// Run in the site database after the restore: anything the restore role
 /// came to own (only a dump that left the site role, see the module doc)
-/// goes to the site role, then the role goes.
+/// goes to the site role, then the role goes. The dump may have set the
+/// database read-only by default, so the session turns that off first.
+/// Nothing if the role is absent (the run failed before making it).
 fn drop_restore_role_sql(tmp: &str, role: &str) -> String {
+    let exists = format!("WHERE EXISTS (SELECT FROM pg_roles WHERE rolname = '{tmp}')");
     format!(
-        "REASSIGN OWNED BY \"{tmp}\" TO \"{role}\";\n\
-         DROP OWNED BY \"{tmp}\";\n\
-         DROP ROLE \"{tmp}\";\n"
+        "SET default_transaction_read_only = off;\n\
+         SELECT format('REASSIGN OWNED BY %I TO %I', '{tmp}', '{role}') {exists} \\gexec\n\
+         SELECT format('DROP OWNED BY %I', '{tmp}') {exists} \\gexec\n\
+         SELECT format('DROP ROLE %I', '{tmp}') {exists} \\gexec\n"
     )
+}
+
+/// The password file of one restore, removed when it goes out of scope:
+/// also when the restore's future is dropped or fails.
+struct PassFile(std::path::PathBuf);
+
+impl Drop for PassFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// A libpq connection-string value, quoted: `'` and `\` escaped.
+fn conninfo_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
 /// A libpq password file line: `:` and `\` escaped.
@@ -399,6 +433,27 @@ impl<R: CommandRunner> PsqlSudo<R> {
         .map(|_| ())
     }
 
+    /// Whatever a restore did, its role goes: locked first from the
+    /// `postgres` database (no login, no password), then dropped from the
+    /// site database with what it owns; if that fails (no such database,
+    /// say), dropped from `postgres`. A role that still cannot be dropped
+    /// is reported; it is locked, and the next restore takes it over.
+    async fn drop_restore_role(&self, db: &str, role: &str, tmp: &str) -> anyhow::Result<()> {
+        let locked = self.psql(&lock_restore_role_sql(tmp), None).await;
+        let Err(in_site) = self.psql_in(db, &drop_restore_role_sql(tmp, role)).await else {
+            return Ok(());
+        };
+        if self
+            .psql(&format!("DROP ROLE IF EXISTS \"{tmp}\";\n"), None)
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
+        locked?;
+        Err(in_site)
+    }
+
     /// `pg_restore` of `from` into `db` as the agent (no sudo), logged in
     /// as `user` with the password file `passfile`, then `SET ROLE role`.
     async fn restore_as_site(
@@ -413,7 +468,7 @@ impl<R: CommandRunner> PsqlSudo<R> {
             "host={} port={} dbname={db} user={user} passfile={}",
             self.site_host,
             self.site_port,
-            passfile.display()
+            conninfo_quote(&passfile.display().to_string())
         );
         let argv: Vec<String> = [
             "pg_restore",
@@ -458,7 +513,8 @@ impl<R: CommandRunner> PostgresAdmin for PsqlSudo<R> {
         check_ident(role, "role")?;
         self.psql(
             &format!(
-                "DROP DATABASE IF EXISTS \"{db}\" WITH (FORCE);\nDROP ROLE IF EXISTS \"{role}\";\n"
+                "DROP DATABASE IF EXISTS \"{db}\" WITH (FORCE);\nDROP ROLE IF EXISTS \"{tmp}\";\nDROP ROLE IF EXISTS \"{role}\";\n",
+                tmp = restore_role(role)
             ),
             None,
         )
@@ -489,19 +545,25 @@ impl<R: CommandRunner> PostgresAdmin for PsqlSudo<R> {
             db_sql = create_db_and_revoke_sql(db, role),
             tmp_sql = restore_role_sql(&tmp, role),
         );
-        self.psql(&ensure, Some(&password)).await?;
-        let passfile = from.with_file_name(".restore.pgpass");
-        let restored = match write_private(
-            &passfile,
-            &passfile_line(&self.site_host, self.site_port, db, &tmp, &password),
-        ) {
-            Ok(()) => self.restore_as_site(db, role, &tmp, &passfile, from).await,
+        // Not one transaction (`CREATE DATABASE`): a failure part way can
+        // leave the role made, so the cleanup below runs after it too.
+        let restored = match self.psql(&ensure, Some(&password)).await {
+            Ok(()) => {
+                let passfile = PassFile(from.with_file_name(".restore.pgpass"));
+                match write_private(
+                    &passfile.0,
+                    &passfile_line(&self.site_host, self.site_port, db, &tmp, &password),
+                ) {
+                    Ok(()) => {
+                        self.restore_as_site(db, role, &tmp, &passfile.0, from)
+                            .await
+                    }
+                    Err(e) => Err(e),
+                }
+            }
             Err(e) => Err(e),
         };
-        let _ = std::fs::remove_file(&passfile);
-        // Whatever the restore did, the role goes; a failure to drop it is
-        // reported (it expires in a day, and the next restore drops it).
-        let dropped = self.psql_in(db, &drop_restore_role_sql(&tmp, role)).await;
+        let dropped = self.drop_restore_role(db, role, &tmp).await;
         restored?;
         dropped
     }

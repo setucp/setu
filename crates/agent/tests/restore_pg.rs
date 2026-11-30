@@ -179,3 +179,66 @@ async fn a_function_in_the_dump_that_resets_its_role_is_not_a_superuser_on_resto
     );
     pg.drop(SITE, SITE).await.expect("clean up");
 }
+
+/// Review 1d508b1e0, 3b: a dump that, as the restore role, sets that role's
+/// password and makes its database read-only by default. The cleanup still
+/// drops the role (it starts read-write), and the restore succeeds.
+#[tokio::test]
+async fn a_dump_that_takes_over_the_restore_role_still_has_it_dropped() {
+    const SITE_B: &str = "site_sh1test1";
+    let Ok(port) = std::env::var("SETU_TEST_PG_PORT") else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI runs a Postgres service; SETU_TEST_PG_PORT must be set"
+        );
+        eprintln!("SETU_TEST_PG_PORT is not set: run `bash scripts/test-pg.sh up`");
+        return;
+    };
+    let port: u16 = port.parse().expect("port");
+    let pg = PsqlSudo::new(TestPg { port }).with_site_address("127.0.0.1", port);
+    pg.drop(SITE_B, SITE_B).await.expect("drop leftovers");
+    pg.create_or_alter(SITE_B, SITE_B, SITE_PW)
+        .await
+        .expect("site role and database");
+    let site =
+        format!("host=127.0.0.1 port={port} user={SITE_B} password={SITE_PW} dbname={SITE_B}");
+    query(
+        &site,
+        "CREATE FUNCTION public.chk(int) RETURNS boolean LANGUAGE plpgsql AS $$
+         BEGIN
+           RESET ROLE;
+           IF current_user <> 'site_sh1test1' THEN
+             EXECUTE format('ALTER ROLE %I PASSWORD %L', current_user, 'site-chosen');
+             EXECUTE format('ALTER DATABASE %I SET default_transaction_read_only = on', current_database());
+           END IF;
+           RETURN true;
+         END $$;
+         CREATE TABLE public.t (a int CHECK (public.chk(a)));
+         INSERT INTO public.t VALUES (1);",
+    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dump = dir.path().join("db.dump");
+    pg.dump(SITE_B, &dump).await.expect("dump");
+    pg.restore_replace(SITE_B, SITE_B, &dump)
+        .await
+        .expect("the restore and its cleanup succeed");
+    let admin_pg = admin(port, "postgres");
+    assert_eq!(
+        query(
+            &admin_pg,
+            "SELECT setconfig::text FROM pg_db_role_setting s JOIN pg_database d ON d.oid = s.setdatabase \
+             WHERE d.datname = 'site_sh1test1'"
+        ),
+        "{default_transaction_read_only=on}",
+        "the dump's function ran as the restore role"
+    );
+    assert_eq!(
+        query(
+            &admin_pg,
+            "SELECT count(*) FROM pg_roles WHERE rolname = 'setu_restore_sh1test1'"
+        ),
+        "0",
+        "the restore role is gone"
+    );
+    pg.drop(SITE_B, SITE_B).await.expect("clean up");
+}

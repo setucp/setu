@@ -24,8 +24,11 @@ planning repository).
   is undone by `RESET ROLE`. `pg_restore` runs as `setu` (not through
   sudo) and logs in over TCP as `setu_restore_<short>`, a role made for
   that restore with a random password (in a 0600 password file, never
-  argv) whose only privilege is membership in the site role; it is
-  dropped after the restore (S-H1).
+  argv) whose only privilege is membership in the site role and one
+  connection; it is locked and dropped after the restore (S-H1). With
+  `log_statement` set to `ddl` or `all` on the server (not the default),
+  Postgres logs the `CREATE ROLE`/`ALTER ROLE ... PASSWORD` statements in
+  clear text, the restore role's as it does a site role's.
 - **Sites are untrusted.** Each runs as its own user under a hardened
   unit and cannot write anything a privileged path later reads (only its
   `data/` and `run/`).

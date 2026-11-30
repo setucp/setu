@@ -16,9 +16,18 @@ matching the tag.
   now runs as `setu` and logs in over TCP as `setu_restore_<short>`, a
   role made for that one restore (random password in a 0600 password
   file) whose only privilege is membership in the site role, and dropped
-  after. Grants in a dump are no longer restored (`--no-privileges`).
-  The sudoers rule no longer allows `pg_restore` as `postgres`. The
-  manual restore in OPERATIONS.md follows the same pattern.
+  after (locked first, so a role that cannot be dropped cannot log in).
+  Grants in a dump are no longer restored (`--no-privileges`).
+  The sudoers rule no longer allows `pg_restore` as `postgres`; `setu
+  upgrade` does not rewrite `/etc/sudoers.d/setu`, so run `setu agent
+  install-system` once to drop the old line (it gives nothing `psql` as
+  `postgres` does not). The manual restore in OPERATIONS.md follows the
+  same pattern and keeps the password off every command line.
+- **A dump with an object only a superuser can create no longer
+  restores** (an extension that is not trusted and was installed by
+  hand, an event trigger, a subscription): `pg_restore` fails after the
+  database was replaced, also in the automatic restore after a failed
+  update. OPERATIONS.md ("Restore") has the manual way out.
 
 ### Fixed
 

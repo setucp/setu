@@ -102,8 +102,8 @@ async fn restore_replace_drops_with_force_then_restores() {
     let calls = runner.calls();
     assert_eq!(
         calls.len(),
-        4,
-        "drop, create, pg_restore, drop the restore role"
+        5,
+        "drop, create, pg_restore, lock the restore role, drop it"
     );
     assert_eq!(argv(&calls[0]), PSQL.to_vec());
     assert!(
@@ -120,9 +120,12 @@ async fn restore_replace_drops_with_force_then_restores() {
     );
     // S-H1: a login role for this restore, a member of the site role and
     // nothing more, with a fresh password passed as a psql variable.
-    assert!(create.contains("DROP ROLE IF EXISTS \"setu_restore_abcd1234\";"));
+    // Made if absent: a leftover role that cannot be dropped does not stop
+    // the restore; it is reset to exactly these attributes.
+    assert!(create.contains("SELECT format('CREATE ROLE %I', 'setu_restore_abcd1234')"));
+    assert!(!create.contains("DROP ROLE"));
     assert!(create.contains(
-        "CREATE ROLE \"setu_restore_abcd1234\" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 2 PASSWORD :'pw';"
+        "ALTER ROLE \"setu_restore_abcd1234\" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 1 PASSWORD :'pw';"
     ));
     assert!(create.contains("GRANT \"site_abcd1234\" TO \"setu_restore_abcd1234\";"));
     let pw_line = create.lines().next().expect("first line");
@@ -137,7 +140,7 @@ async fn restore_replace_drops_with_force_then_restores() {
     let restore = argv(&calls[2]);
     let passfile = dir.path().join(".restore.pgpass");
     let conninfo = format!(
-        "host=127.0.0.1 port=5432 dbname=site_abcd1234 user=setu_restore_abcd1234 passfile={}",
+        "host=127.0.0.1 port=5432 dbname=site_abcd1234 user=setu_restore_abcd1234 passfile='{}'",
         passfile.display()
     );
     assert_eq!(
@@ -161,16 +164,24 @@ async fn restore_replace_drops_with_force_then_restores() {
     );
     assert!(!passfile.exists(), "the password file is removed");
 
-    // Then the role goes, from inside the site database.
+    // Then the role is locked (whatever the dump set its password to),
+    // from the postgres database...
+    assert_eq!(argv(&calls[3]), PSQL.to_vec());
+    assert!(stdin(&calls[3]).contains("ALTER ROLE %I NOLOGIN PASSWORD NULL"));
+    // ...and goes, from inside the site database, read-write even if the
+    // dump made the database read-only by default.
     let mut in_db = PSQL.to_vec();
     in_db.extend(["-d", "site_abcd1234"]);
-    assert_eq!(argv(&calls[3]), in_db);
-    assert_eq!(
-        stdin(&calls[3]),
-        "REASSIGN OWNED BY \"setu_restore_abcd1234\" TO \"site_abcd1234\";\n\
-         DROP OWNED BY \"setu_restore_abcd1234\";\n\
-         DROP ROLE \"setu_restore_abcd1234\";\n"
-    );
+    assert_eq!(argv(&calls[4]), in_db);
+    let cleanup = stdin(&calls[4]);
+    assert!(cleanup.starts_with("SET default_transaction_read_only = off;\n"));
+    for step in [
+        "format('REASSIGN OWNED BY %I TO %I', 'setu_restore_abcd1234', 'site_abcd1234')",
+        "format('DROP OWNED BY %I', 'setu_restore_abcd1234')",
+        "format('DROP ROLE %I', 'setu_restore_abcd1234')",
+    ] {
+        assert!(cleanup.contains(step), "{step} in {cleanup}");
+    }
 
     // dump: pg_dump -Fc to stdout, captured.
     runner.push(RunOutput {
@@ -183,7 +194,7 @@ async fn restore_replace_drops_with_force_then_restores() {
     assert_eq!(size, 9);
     assert_eq!(std::fs::read(&out).expect("dump file"), b"PGDMP-out");
     assert_eq!(
-        argv(&runner.calls()[4]),
+        argv(&runner.calls()[5]),
         vec![
             "sudo",
             "-n",
@@ -228,10 +239,76 @@ async fn a_failed_restore_still_drops_the_restore_role() {
         "{err}"
     );
     let calls = runner.calls();
-    assert_eq!(calls.len(), 4);
+    assert_eq!(calls.len(), 5);
     assert!(argv(&calls[2]).iter().any(|a| a.contains("port=55440")));
-    assert!(stdin(&calls[3]).contains("DROP ROLE \"setu_restore_abcd1234\";"));
+    assert!(stdin(&calls[3]).contains("NOLOGIN PASSWORD NULL"));
+    assert!(stdin(&calls[4]).contains("format('DROP ROLE %I', 'setu_restore_abcd1234')"));
     assert!(!dir.path().join(".restore.pgpass").exists());
+}
+
+/// A failure while making the database and the role (not one transaction)
+/// still runs the cleanup, and reports the first error.
+#[tokio::test]
+async fn a_failed_setup_still_cleans_up_the_restore_role() {
+    let runner = FakeRunner::new();
+    let pg = PsqlSudo::new(runner.clone());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let input = dir.path().join("in.dump");
+    std::fs::write(&input, b"PGDMP-bytes").expect("write dump");
+    runner.push(RunOutput {
+        success: true,
+        ..RunOutput::default()
+    });
+    runner.push(RunOutput {
+        success: false,
+        stdout: Vec::new(),
+        stderr: b"ERROR:  permission denied to grant role\n".to_vec(),
+    });
+    let err = pg
+        .restore_replace("site_abcd1234", "site_abcd1234", &input)
+        .await
+        .expect_err("setup fails");
+    assert!(
+        err.to_string().contains("permission denied to grant role"),
+        "{err}"
+    );
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 4, "no pg_restore; lock, then drop");
+    assert!(stdin(&calls[2]).contains("NOLOGIN PASSWORD NULL"));
+    assert!(stdin(&calls[3]).contains("format('DROP ROLE %I', 'setu_restore_abcd1234')"));
+    assert!(!dir.path().join(".restore.pgpass").exists());
+}
+
+/// When the drop in the site database fails (the database is gone, say),
+/// the role is dropped from the postgres database instead.
+#[tokio::test]
+async fn a_failed_drop_in_the_site_database_falls_back_to_the_postgres_database() {
+    let runner = FakeRunner::new();
+    let pg = PsqlSudo::new(runner.clone());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let input = dir.path().join("in.dump");
+    std::fs::write(&input, b"PGDMP-bytes").expect("write dump");
+    for _ in 0..4 {
+        runner.push(RunOutput {
+            success: true,
+            ..RunOutput::default()
+        });
+    }
+    runner.push(RunOutput {
+        success: false,
+        stdout: Vec::new(),
+        stderr: b"FATAL:  database \"site_abcd1234\" does not exist\n".to_vec(),
+    });
+    pg.restore_replace("site_abcd1234", "site_abcd1234", &input)
+        .await
+        .expect("the fallback drop succeeded");
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 6);
+    assert_eq!(argv(&calls[5]), PSQL.to_vec());
+    assert_eq!(
+        stdin(&calls[5]),
+        "DROP ROLE IF EXISTS \"setu_restore_abcd1234\";\n"
+    );
 }
 
 #[tokio::test]
@@ -254,6 +331,10 @@ async fn revoke_public_connect_is_issued() {
     let input = stdin(&runner.calls()[1]);
     assert!(input.contains("DROP DATABASE IF EXISTS \"site_abcd1234\" WITH (FORCE);"));
     assert!(input.contains("DROP ROLE IF EXISTS \"site_abcd1234\";"));
+    assert!(
+        input.contains("DROP ROLE IF EXISTS \"setu_restore_abcd1234\";"),
+        "a site's removal also drops a restore role a failed restore left"
+    );
 }
 
 /// Every database and role name is `site_<short>` (`^site_[a-z0-9]{8}$`):
