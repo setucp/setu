@@ -238,28 +238,42 @@ fn restore_role_sql(tmp: &str, role: &str) -> String {
     )
 }
 
+/// The first line of every superuser script: names resolve in the system
+/// catalog only, never in a schema a site can write to (a site can set its
+/// database's `search_path`, and on Postgres 14 and below any role can
+/// create objects in `public` of the `postgres` database).
+const PIN_SEARCH_PATH: &str = "SET search_path = pg_catalog, pg_temp;\n";
+
+/// What [`lock_restore_role_sql`] prints when the restore role exists.
+const RESTORE_ROLE_PRESENT: &str = "setu-restore-role-present";
+
 /// Run first after a restore, in the `postgres` database: the restore role
 /// can no longer log in, whatever the dump set its password to, so a role
-/// that cannot be dropped below is at least locked. Nothing if absent.
+/// that cannot be dropped below is at least locked. Its sessions end (one
+/// the site opened between `pg_restore` exiting and the lock would hold the
+/// role). Prints [`RESTORE_ROLE_PRESENT`] if the role exists; nothing else
+/// happens if it is absent.
 fn lock_restore_role_sql(tmp: &str) -> String {
     format!(
         "SELECT format('ALTER ROLE %I NOLOGIN PASSWORD NULL', '{tmp}') \
-         WHERE EXISTS (SELECT FROM pg_roles WHERE rolname = '{tmp}') \\gexec\n"
+         WHERE EXISTS (SELECT FROM pg_roles WHERE rolname = '{tmp}') \\gexec\n\
+         SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename = '{tmp}';\n\
+         SELECT '{RESTORE_ROLE_PRESENT}' FROM pg_roles WHERE rolname = '{tmp}';\n"
     )
 }
 
-/// Run in the site database after the restore: anything the restore role
-/// came to own (only a dump that left the site role, see the module doc)
-/// goes to the site role, then the role goes. The dump may have set the
-/// database read-only by default, so the session turns that off first.
-/// Nothing if the role is absent (the run failed before making it).
+/// Run in the site database after the restore, only when the restore role
+/// exists: anything it came to own (only a dump that left the site role,
+/// see the module doc) goes to the site role, then the role goes. The dump
+/// may have set the database read-only by default, so the session turns
+/// that off first. Utility statements only: no function, operator or
+/// relation is looked up in a database the site controls.
 fn drop_restore_role_sql(tmp: &str, role: &str) -> String {
-    let exists = format!("WHERE EXISTS (SELECT FROM pg_roles WHERE rolname = '{tmp}')");
     format!(
         "SET default_transaction_read_only = off;\n\
-         SELECT format('REASSIGN OWNED BY %I TO %I', '{tmp}', '{role}') {exists} \\gexec\n\
-         SELECT format('DROP OWNED BY %I', '{tmp}') {exists} \\gexec\n\
-         SELECT format('DROP ROLE %I', '{tmp}') {exists} \\gexec\n"
+         REASSIGN OWNED BY \"{tmp}\" TO \"{role}\";\n\
+         DROP OWNED BY \"{tmp}\";\n\
+         DROP ROLE \"{tmp}\";\n"
     )
 }
 
@@ -410,7 +424,9 @@ impl<R: CommandRunner> PsqlSudo<R> {
         anyhow::bail!("{prog} failed: {line}")
     }
 
-    async fn psql(&self, script: &str, secret: Option<&str>) -> anyhow::Result<()> {
+    /// `script` as the superuser, after [`PIN_SEARCH_PATH`]; its stdout.
+    async fn psql_out(&self, script: &str, secret: Option<&str>) -> anyhow::Result<Vec<u8>> {
+        let script = format!("{PIN_SEARCH_PATH}{script}");
         self.exec(
             "psql",
             &["-v", "ON_ERROR_STOP=1", "-X", "-q"],
@@ -418,11 +434,15 @@ impl<R: CommandRunner> PsqlSudo<R> {
             secret,
         )
         .await
-        .map(|_| ())
+    }
+
+    async fn psql(&self, script: &str, secret: Option<&str>) -> anyhow::Result<()> {
+        self.psql_out(script, secret).await.map(|_| ())
     }
 
     /// [`Self::psql`] connected to the database `db`.
     async fn psql_in(&self, db: &str, script: &str) -> anyhow::Result<()> {
+        let script = format!("{PIN_SEARCH_PATH}{script}");
         self.exec(
             "psql",
             &["-v", "ON_ERROR_STOP=1", "-X", "-q", "-d", db],
@@ -434,12 +454,20 @@ impl<R: CommandRunner> PsqlSudo<R> {
     }
 
     /// Whatever a restore did, its role goes: locked first from the
-    /// `postgres` database (no login, no password), then dropped from the
+    /// `postgres` database (no login, no password, no session), then, if
+    /// it exists (or the lock failed, so that is unknown), dropped from the
     /// site database with what it owns; if that fails (no such database,
     /// say), dropped from `postgres`. A role that still cannot be dropped
-    /// is reported; it is locked, and the next restore takes it over.
+    /// is reported with the site-database step's error (the fallback
+    /// usually fails on the same dependency); it is locked, and the next
+    /// restore takes it over.
     async fn drop_restore_role(&self, db: &str, role: &str, tmp: &str) -> anyhow::Result<()> {
-        let locked = self.psql(&lock_restore_role_sql(tmp), None).await;
+        let locked = self.psql_out(&lock_restore_role_sql(tmp), None).await;
+        if let Ok(out) = &locked {
+            if !String::from_utf8_lossy(out).contains(RESTORE_ROLE_PRESENT) {
+                return Ok(());
+            }
+        }
         let Err(in_site) = self.psql_in(db, &drop_restore_role_sql(tmp, role)).await else {
             return Ok(());
         };
@@ -577,7 +605,8 @@ impl<R: CommandRunner> PostgresAdmin for PsqlSudo<R> {
                     "-q",
                     "-At",
                     "-c",
-                    "SELECT datname FROM pg_database WHERE datname LIKE 'site\\_%' ORDER BY 1",
+                    "SET search_path = pg_catalog, pg_temp; \
+                     SELECT datname FROM pg_database WHERE datname LIKE 'site\\_%' ORDER BY 1",
                 ],
                 &[],
                 None,

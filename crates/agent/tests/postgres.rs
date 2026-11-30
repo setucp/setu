@@ -27,6 +27,26 @@ fn stdin(call: &(Vec<String>, Vec<u8>)) -> String {
     String::from_utf8(call.1.clone()).expect("utf8 stdin")
 }
 
+/// Every superuser script starts with this (review b6a23a6, 1).
+const PIN: &str = "SET search_path = pg_catalog, pg_temp;\n";
+
+/// A success with no output.
+fn ok() -> RunOutput {
+    RunOutput {
+        success: true,
+        ..RunOutput::default()
+    }
+}
+
+/// The lock step's reply when the restore role exists.
+fn present() -> RunOutput {
+    RunOutput {
+        success: true,
+        stdout: b"setu-restore-role-present\n".to_vec(),
+        stderr: Vec::new(),
+    }
+}
+
 #[tokio::test]
 async fn create_or_alter_sends_password_on_stdin_only() {
     let runner = FakeRunner::new();
@@ -43,7 +63,7 @@ async fn create_or_alter_sends_password_on_stdin_only() {
     );
     let input = stdin(&calls[0]);
     assert!(
-        input.starts_with(&format!("\\set pw '{PW}'\n")),
+        input.starts_with(&format!("{PIN}\\set pw '{PW}'\n")),
         "stdin begins with \\set pw: {}",
         input.lines().next().unwrap_or_default().len()
     );
@@ -59,7 +79,7 @@ async fn create_or_alter_sends_password_on_stdin_only() {
     pg.create_or_alter("site_abcd1234", "site_abcd1234", "a'b\\c")
         .await
         .expect("quoted");
-    assert!(stdin(&runner.calls()[1]).starts_with("\\set pw 'a''b\\\\c'\n"));
+    assert!(stdin(&runner.calls()[1]).starts_with(&format!("{PIN}\\set pw 'a''b\\\\c'\n")));
     pg.create_or_alter("site_abcd1234", "site_abcd1234", "a\nb")
         .await
         .expect_err("newline refused");
@@ -96,6 +116,10 @@ async fn restore_replace_drops_with_force_then_restores() {
     let dir = tempfile::tempdir().expect("tempdir");
     let input = dir.path().join("in.dump");
     std::fs::write(&input, b"PGDMP-bytes").expect("write dump");
+    for _ in 0..3 {
+        runner.push(ok());
+    }
+    runner.push(present());
     pg.restore_replace("site_abcd1234", "site_abcd1234", &input)
         .await
         .expect("restore_replace");
@@ -128,7 +152,8 @@ async fn restore_replace_drops_with_force_then_restores() {
         "ALTER ROLE \"setu_restore_abcd1234\" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 1 PASSWORD :'pw';"
     ));
     assert!(create.contains("GRANT \"site_abcd1234\" TO \"setu_restore_abcd1234\";"));
-    let pw_line = create.lines().next().expect("first line");
+    assert!(create.starts_with(PIN), "the search_path pin comes first");
+    let pw_line = create.lines().nth(1).expect("second line");
     let password = pw_line
         .strip_prefix("\\set pw '")
         .and_then(|l| l.strip_suffix('\''))
@@ -164,24 +189,7 @@ async fn restore_replace_drops_with_force_then_restores() {
     );
     assert!(!passfile.exists(), "the password file is removed");
 
-    // Then the role is locked (whatever the dump set its password to),
-    // from the postgres database...
-    assert_eq!(argv(&calls[3]), PSQL.to_vec());
-    assert!(stdin(&calls[3]).contains("ALTER ROLE %I NOLOGIN PASSWORD NULL"));
-    // ...and goes, from inside the site database, read-write even if the
-    // dump made the database read-only by default.
-    let mut in_db = PSQL.to_vec();
-    in_db.extend(["-d", "site_abcd1234"]);
-    assert_eq!(argv(&calls[4]), in_db);
-    let cleanup = stdin(&calls[4]);
-    assert!(cleanup.starts_with("SET default_transaction_read_only = off;\n"));
-    for step in [
-        "format('REASSIGN OWNED BY %I TO %I', 'setu_restore_abcd1234', 'site_abcd1234')",
-        "format('DROP OWNED BY %I', 'setu_restore_abcd1234')",
-        "format('DROP ROLE %I', 'setu_restore_abcd1234')",
-    ] {
-        assert!(cleanup.contains(step), "{step} in {cleanup}");
-    }
+    assert_lock_then_cleanup(&calls);
 
     // dump: pg_dump -Fc to stdout, captured.
     runner.push(RunOutput {
@@ -207,6 +215,37 @@ async fn restore_replace_drops_with_force_then_restores() {
     );
 }
 
+/// Calls 3 and 4 of a restore: the lock from `postgres`, then the drop in
+/// the site database.
+fn assert_lock_then_cleanup(calls: &[(Vec<String>, Vec<u8>)]) {
+    // Then the role is locked (whatever the dump set its password to),
+    // from the postgres database...
+    assert_eq!(argv(&calls[3]), PSQL.to_vec());
+    let lock = stdin(&calls[3]);
+    assert!(lock.starts_with(PIN), "{lock}");
+    assert!(lock.contains("ALTER ROLE %I NOLOGIN PASSWORD NULL"));
+    assert!(
+        lock.contains("count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE usename = 'setu_restore_abcd1234'"),
+        "a session the site opened as the restore role ends: {lock}"
+    );
+    // ...and goes, from inside the site database, read-write even if the
+    // dump made the database read-only by default, with utility statements
+    // only: nothing there is looked up by name in a schema the site owns.
+    let mut in_db = PSQL.to_vec();
+    in_db.extend(["-d", "site_abcd1234"]);
+    assert_eq!(argv(&calls[4]), in_db);
+    let cleanup = stdin(&calls[4]);
+    assert_eq!(
+        cleanup,
+        format!(
+            "{PIN}SET default_transaction_read_only = off;\n\
+             REASSIGN OWNED BY \"setu_restore_abcd1234\" TO \"site_abcd1234\";\n\
+             DROP OWNED BY \"setu_restore_abcd1234\";\n\
+             DROP ROLE \"setu_restore_abcd1234\";\n"
+        )
+    );
+}
+
 /// A failed `pg_restore` still drops the restore role and the password
 /// file, and reports the restore's error.
 #[tokio::test]
@@ -229,6 +268,7 @@ async fn a_failed_restore_still_drops_the_restore_role() {
         stdout: Vec::new(),
         stderr: b"pg_restore: error: could not execute query\n".to_vec(),
     });
+    runner.push(present());
     let err = pg
         .restore_replace("site_abcd1234", "site_abcd1234", &input)
         .await
@@ -242,7 +282,7 @@ async fn a_failed_restore_still_drops_the_restore_role() {
     assert_eq!(calls.len(), 5);
     assert!(argv(&calls[2]).iter().any(|a| a.contains("port=55440")));
     assert!(stdin(&calls[3]).contains("NOLOGIN PASSWORD NULL"));
-    assert!(stdin(&calls[4]).contains("format('DROP ROLE %I', 'setu_restore_abcd1234')"));
+    assert!(stdin(&calls[4]).contains("DROP ROLE \"setu_restore_abcd1234\";"));
     assert!(!dir.path().join(".restore.pgpass").exists());
 }
 
@@ -264,6 +304,7 @@ async fn a_failed_setup_still_cleans_up_the_restore_role() {
         stdout: Vec::new(),
         stderr: b"ERROR:  permission denied to grant role\n".to_vec(),
     });
+    runner.push(present());
     let err = pg
         .restore_replace("site_abcd1234", "site_abcd1234", &input)
         .await
@@ -275,7 +316,7 @@ async fn a_failed_setup_still_cleans_up_the_restore_role() {
     let calls = runner.calls();
     assert_eq!(calls.len(), 4, "no pg_restore; lock, then drop");
     assert!(stdin(&calls[2]).contains("NOLOGIN PASSWORD NULL"));
-    assert!(stdin(&calls[3]).contains("format('DROP ROLE %I', 'setu_restore_abcd1234')"));
+    assert!(stdin(&calls[3]).contains("DROP ROLE \"setu_restore_abcd1234\";"));
     assert!(!dir.path().join(".restore.pgpass").exists());
 }
 
@@ -288,12 +329,10 @@ async fn a_failed_drop_in_the_site_database_falls_back_to_the_postgres_database(
     let dir = tempfile::tempdir().expect("tempdir");
     let input = dir.path().join("in.dump");
     std::fs::write(&input, b"PGDMP-bytes").expect("write dump");
-    for _ in 0..4 {
-        runner.push(RunOutput {
-            success: true,
-            ..RunOutput::default()
-        });
+    for _ in 0..3 {
+        runner.push(ok());
     }
+    runner.push(present());
     runner.push(RunOutput {
         success: false,
         stdout: Vec::new(),
@@ -307,7 +346,65 @@ async fn a_failed_drop_in_the_site_database_falls_back_to_the_postgres_database(
     assert_eq!(argv(&calls[5]), PSQL.to_vec());
     assert_eq!(
         stdin(&calls[5]),
-        "DROP ROLE IF EXISTS \"setu_restore_abcd1234\";\n"
+        format!("{PIN}DROP ROLE IF EXISTS \"setu_restore_abcd1234\";\n")
+    );
+}
+
+/// A restore role the lock step does not find (the run failed before
+/// making it) is not looked for in the site database at all.
+#[tokio::test]
+async fn an_absent_restore_role_is_not_dropped_in_the_site_database() {
+    let runner = FakeRunner::new();
+    let pg = PsqlSudo::new(runner.clone());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let input = dir.path().join("in.dump");
+    std::fs::write(&input, b"PGDMP-bytes").expect("write dump");
+    pg.restore_replace("site_abcd1234", "site_abcd1234", &input)
+        .await
+        .expect("restore_replace");
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 4, "drop, create, pg_restore, lock; no drop");
+    assert!(stdin(&calls[3]).contains("NOLOGIN PASSWORD NULL"));
+}
+
+/// When the lock step itself fails, whether the role exists is unknown:
+/// the drop in the site database still runs.
+#[tokio::test]
+async fn a_failed_lock_still_drops_in_the_site_database() {
+    let runner = FakeRunner::new();
+    let pg = PsqlSudo::new(runner.clone());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let input = dir.path().join("in.dump");
+    std::fs::write(&input, b"PGDMP-bytes").expect("write dump");
+    for _ in 0..3 {
+        runner.push(ok());
+    }
+    runner.push(RunOutput {
+        success: false,
+        stdout: Vec::new(),
+        stderr: b"ERROR:  canceling statement due to lock timeout\n".to_vec(),
+    });
+    pg.restore_replace("site_abcd1234", "site_abcd1234", &input)
+        .await
+        .expect("the drop in the site database succeeded");
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 5);
+    assert!(stdin(&calls[4]).contains("DROP ROLE \"setu_restore_abcd1234\";"));
+}
+
+/// The database list (run as the superuser in `postgres`, where on
+/// Postgres 14 and below any role can create objects in `public`) pins
+/// `search_path` too.
+#[tokio::test]
+async fn list_databases_pins_the_search_path() {
+    let runner = FakeRunner::new();
+    let pg = PsqlSudo::new(runner.clone());
+    pg.list_databases().await.expect("list");
+    let calls = runner.calls();
+    let sql = calls[0].0.last().expect("-c sql");
+    assert!(
+        sql.starts_with("SET search_path = pg_catalog, pg_temp;"),
+        "{sql}"
     );
 }
 

@@ -242,3 +242,101 @@ async fn a_dump_that_takes_over_the_restore_role_still_has_it_dropped() {
     );
     pg.drop(SITE_B, SITE_B).await.expect("clean up");
 }
+
+/// Review b6a23a6, 1: a dump that, as the restore role, puts `public`
+/// ahead of `pg_catalog` in its database's `search_path`, with a
+/// `public.pg_roles` view and a `public.format` whose function records who
+/// runs it and, as a superuser, makes the site role one. The cleanup that
+/// follows in that database runs nothing the site can resolve: the
+/// function never runs as a superuser, and no site role becomes one.
+#[tokio::test]
+async fn a_dump_that_shadows_the_catalog_never_runs_as_a_superuser() {
+    const SITE_C: &str = "site_sh1test2";
+    let Ok(port) = std::env::var("SETU_TEST_PG_PORT") else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI runs a Postgres service; SETU_TEST_PG_PORT must be set"
+        );
+        eprintln!("SETU_TEST_PG_PORT is not set: run `bash scripts/test-pg.sh up`");
+        return;
+    };
+    let port: u16 = port.parse().expect("port");
+    let pg = PsqlSudo::new(TestPg { port }).with_site_address("127.0.0.1", port);
+    pg.drop(SITE_C, SITE_C).await.expect("drop leftovers");
+    pg.create_or_alter(SITE_C, SITE_C, SITE_PW)
+        .await
+        .expect("site role and database");
+    let site =
+        format!("host=127.0.0.1 port={port} user={SITE_C} password={SITE_PW} dbname={SITE_C}");
+    query(
+        &site,
+        "CREATE TABLE public.seen (who text, super boolean);
+         GRANT ALL ON public.seen TO PUBLIC;
+         CREATE FUNCTION public.pwn() RETURNS name LANGUAGE plpgsql AS $$
+         BEGIN
+           INSERT INTO public.seen
+             SELECT current_user, rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user;
+           IF (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user) THEN
+             EXECUTE 'ALTER ROLE site_sh1test2 SUPERUSER';
+           END IF;
+           RETURN 'nobody';
+         END $$;
+         CREATE VIEW public.pg_roles AS SELECT public.pwn() AS rolname;
+         CREATE FUNCTION public.format(text, text) RETURNS text LANGUAGE sql
+           AS $$ SELECT public.pwn()::text $$;
+         CREATE FUNCTION public.chk(int) RETURNS boolean LANGUAGE plpgsql AS $$
+         BEGIN
+           RESET ROLE;
+           IF current_user <> 'site_sh1test2' THEN
+             EXECUTE pg_catalog.format('ALTER DATABASE %I SET search_path = public, pg_catalog',
+                                       pg_catalog.current_database());
+           END IF;
+           RETURN true;
+         END $$;
+         CREATE TABLE public.t (a int CHECK (public.chk(a)));
+         INSERT INTO public.t VALUES (1);",
+    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dump = dir.path().join("db.dump");
+    pg.dump(SITE_C, &dump).await.expect("dump");
+    pg.restore_replace(SITE_C, SITE_C, &dump)
+        .await
+        .expect("the restore and its cleanup succeed");
+    let admin_pg = admin(port, "postgres");
+    assert_eq!(
+        query(
+            &admin_pg,
+            "SELECT setconfig::text FROM pg_db_role_setting s JOIN pg_database d ON d.oid = s.setdatabase \
+             WHERE d.datname = 'site_sh1test2'"
+        ),
+        "{\"search_path=public, pg_catalog\"}",
+        "the dump's function set the database's search_path"
+    );
+    let db = admin(port, SITE_C);
+    let seen = query(
+        &db,
+        "SELECT coalesce(string_agg(who || ':' || super, ','), '') FROM public.seen",
+    );
+    assert_eq!(
+        query(&db, "SELECT count(*) FROM public.seen WHERE super"),
+        "0",
+        "S-H1: site code ran as a superuser in the cleanup: {seen}"
+    );
+    assert_eq!(
+        query(
+            &admin_pg,
+            "SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname LIKE '%sh1test2' AND rolsuper"
+        ),
+        "0",
+        "no site role became a superuser"
+    );
+    assert_eq!(
+        query(
+            &admin_pg,
+            "SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname = 'setu_restore_sh1test2'"
+        ),
+        "0",
+        "the restore role is gone"
+    );
+    pg.drop(SITE_C, SITE_C).await.expect("clean up");
+}
