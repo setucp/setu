@@ -165,7 +165,10 @@ async fn restore_replace_drops_with_force_then_restores() {
     ));
     assert!(create.contains("GRANT \"site_abcd1234\" TO \"setu_restore_abcd1234\";"));
     assert!(create.starts_with(PIN), "the search_path pin comes first");
-    let pw_line = create.lines().nth(1).expect("second line");
+    let pw_line = create[PIN.len()..]
+        .lines()
+        .next()
+        .expect("the line after the preamble");
     let password = pw_line
         .strip_prefix("\\set pw '")
         .and_then(|l| l.strip_suffix('\''))
