@@ -37,8 +37,7 @@ export class LineMerger {
     const len = this.lines.length;
     const k = replay.held.length; // offset of `line` within a candidate run
     replay.held.push(line);
-    const previous =
-      replay.candidates ?? Array.from({ length: len }, (_, index) => index);
+    const previous = replay.candidates ?? Array.from({ length: len }, (_, index) => index);
     const alive: number[] = [];
     for (const start of previous) {
       if (start + k < len && this.lines[start + k] === line) {
@@ -69,19 +68,43 @@ export class LineMerger {
   }
 }
 
+/** `EventSource.CLOSED`: the browser gave up and will not reconnect. */
+const CLOSED = 2;
+/** Wait before a refused stream is opened again. */
+export const REFUSED_RETRY_MS = 10_000;
+
+/** Lines so far, and whether the last connection was refused. */
+export interface SseStream {
+  lines: string[];
+  /**
+   * The server answered with something other than an event stream (the
+   * browser then closes for good): a 429 when too many log streams are
+   * open, or a 401/404. It is opened again after `REFUSED_RETRY_MS`, or
+   * at once on pause/resume.
+   */
+  refused: boolean;
+}
+
 /**
  * Subscribes to a newline SSE endpoint (`data: <line>` events) and returns
  * the lines received so far, without the duplicates a reconnect replays
  * (see `LineMerger`). The subscription closes when `enabled` turns false
  * or the URL changes; buffered lines are kept so a pause/resume cycle
- * does not lose what is already on screen.
+ * does not lose what is already on screen. A refused connection is
+ * reported (`refused`) and retried after `REFUSED_RETRY_MS`.
  */
-export function useSseLines(url: string | null, enabled = true): string[] {
+export function useSseStream(url: string | null, enabled = true): SseStream {
   const merger = React.useRef<{ url: string | null; m: LineMerger } | null>(null);
   const [lines, setLines] = React.useState<string[]>([]);
+  const [refused, setRefused] = React.useState(false);
+  const [attempt, setAttempt] = React.useState(0);
 
   React.useEffect(() => {
-    if (url === null || !enabled) return;
+    if (url === null || !enabled) {
+      // Paused or gone: no retry is pending, so nothing to report.
+      setRefused(false);
+      return;
+    }
     // Another stream (a different site or job): start a fresh buffer.
     if (merger.current === null || merger.current.url !== url) {
       merger.current = { url, m: new LineMerger() };
@@ -91,7 +114,9 @@ export function useSseLines(url: string | null, enabled = true): string[] {
     const source = new EventSource(url);
     m.connect();
     let opened = false;
+    let retry: ReturnType<typeof setTimeout> | null = null;
     source.onopen = () => {
+      setRefused(false);
       // The first open belongs to the connect() above; later ones are
       // the browser's automatic reconnects, which replay.
       if (opened) m.connect();
@@ -101,15 +126,28 @@ export function useSseLines(url: string | null, enabled = true): string[] {
       opened = true;
       if (m.push(event.data)) setLines([...m.lines]);
     };
+    source.onerror = () => {
+      // A dropped connection reconnects by itself (CONNECTING); only a
+      // refused one ends CLOSED.
+      if (source.readyState !== CLOSED) return;
+      setRefused(true);
+      retry = setTimeout(() => setAttempt((n) => n + 1), REFUSED_RETRY_MS);
+    };
     // The job log ends with `event: end` once the job finished: stop
     // instead of letting the browser reconnect and replay it.
     source.addEventListener("end", () => {
       source.close();
     });
     return () => {
+      if (retry !== null) clearTimeout(retry);
       source.close();
     };
-  }, [url, enabled]);
+  }, [url, enabled, attempt]);
 
-  return lines;
+  return { lines, refused };
+}
+
+/** `useSseStream`'s lines alone. */
+export function useSseLines(url: string | null, enabled = true): string[] {
+  return useSseStream(url, enabled).lines;
 }

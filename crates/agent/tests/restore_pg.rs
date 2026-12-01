@@ -36,17 +36,31 @@ impl TestPg {
         let (prog, prog_args) = rest.split_first().expect("a program");
         let mut out = vec![prog.clone()];
         let mut db = String::from("postgres");
+        // A superuser script's `-d` is a conninfo (`dbname='..'
+        // options='..'`): its options are kept, the name mapped.
+        let mut options = String::new();
         let mut it = prog_args.iter().peekable();
         while let Some(a) = it.next() {
             if a == "-d" {
-                db.clone_from(it.next().expect("-d value"));
+                let value = it.next().expect("-d value");
+                match value.strip_prefix("dbname='") {
+                    Some(rest) => {
+                        let (name, tail) = rest.split_once('\'').expect("quoted dbname");
+                        db = name.to_string();
+                        options = tail.to_string();
+                    }
+                    None => db.clone_from(value),
+                }
             } else if prog == "pg_dump" && it.peek().is_none() && !a.starts_with('-') {
                 db.clone_from(a);
             } else {
                 out.push(a.clone());
             }
         }
-        out.extend(["-d".to_string(), admin(self.port, &db)]);
+        out.extend([
+            "-d".to_string(),
+            format!("{}{options}", admin(self.port, &db)),
+        ]);
         out
     }
 }
@@ -344,11 +358,12 @@ async fn a_dump_that_shadows_the_catalog_never_runs_as_a_superuser() {
 /// Review 0adf3f9, 2: a dump whose `CHECK` function, run during the
 /// restore's `COPY` (as the site role, under the restore role's session),
 /// sets the database's `role` to the site role and its `statement_timeout`
-/// to 1 ms (and on 17+ its `transaction_timeout`). The restore replaced the database, so only the dump can set
-/// these; it also leaves a table the restore role owns. `RESET ROLE` would
-/// land the cleanup on the site role, its `REASSIGN OWNED` would fail and
-/// the role could not be dropped; with `SET ROLE NONE` and the zero
-/// timeouts the restore and its cleanup succeed.
+/// (and on 17+ its `transaction_timeout`) to 1 ms. The restore replaced
+/// the database, so only the dump can set these; it also leaves a table
+/// the restore role owns. `RESET ROLE` would land the cleanup on the site
+/// role, its `REASSIGN OWNED` would fail and the role could not be
+/// dropped; with `SET ROLE NONE` and the timeouts off in the startup
+/// options (review 75d1ba4, 3) the restore and its cleanup succeed.
 #[tokio::test]
 async fn a_database_that_sets_its_role_and_a_timeout_still_restores_and_cleans_up() {
     const SITE_D: &str = "site_sh1test3";

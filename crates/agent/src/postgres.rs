@@ -246,13 +246,33 @@ fn restore_role_sql(tmp: &str, role: &str) -> String {
 /// database (`ALTER DATABASE ... SET role` or a 1 ms `statement_timeout`
 /// would otherwise make a cleanup fail; review 363518fa6). `SET ROLE NONE`,
 /// not `RESET ROLE`: a reset goes back to the role the database's own
-/// settings name (review 0adf3f9, 2). `transaction_timeout` exists from
-/// Postgres 17 only, so it is turned off in a `DO` block on 17 and later.
+/// settings name (review 0adf3f9, 2). The timeouts are also off from the
+/// connection's start ([`superuser_conninfo`]): a database's own 1 ms
+/// `transaction_timeout` would otherwise end the session before any `SET`
+/// in this script could clear it (review 75d1ba4, 3).
 pub const SUPERUSER_PREAMBLE: &str = "SET search_path = pg_catalog, pg_temp;\n\
      SET ROLE NONE;\n\
      SET statement_timeout = 0;\n\
-     SET lock_timeout = 0;\n\
-     DO $$BEGIN IF current_setting('server_version_num')::int >= 170000 THEN SET transaction_timeout = 0; END IF; END$$;\n";
+     SET lock_timeout = 0;\n";
+
+/// What a Postgres older than 17 answers to `transaction_timeout` in the
+/// startup options.
+const NO_TRANSACTION_TIMEOUT: &str = "unrecognized configuration parameter \"transaction_timeout\"";
+
+/// The `psql -d` connection string for a superuser script in `db`, with
+/// every timeout off in the startup options. Startup options (source
+/// `client`) outrank a database's own settings (source `database`), so
+/// nothing a site set on its database is in force at any point of the
+/// session. `transaction_timeout` exists from Postgres 17 only: without it
+/// when `with_transaction_timeout` is false.
+pub fn superuser_conninfo(db: &str, with_transaction_timeout: bool) -> String {
+    let quoted = db.replace('\\', "\\\\").replace('\'', "\\'");
+    let mut options = String::from("-c statement_timeout=0 -c lock_timeout=0");
+    if with_transaction_timeout {
+        options.push_str(" -c transaction_timeout=0");
+    }
+    format!("dbname='{quoted}' options='{options}'")
+}
 
 /// What [`lock_restore_role_sql`] prints when the restore role exists.
 const RESTORE_ROLE_PRESENT: &str = "setu-restore-role-present";
@@ -343,6 +363,9 @@ pub struct PsqlSudo<R: CommandRunner = TokioRunner> {
     runner: R,
     site_host: String,
     site_port: u16,
+    /// Set once the server refused `transaction_timeout` at startup (it is
+    /// older than 17); later scripts leave it out.
+    before_17: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl<R: CommandRunner + Default> Default for PsqlSudo<R> {
@@ -363,6 +386,7 @@ impl<R: CommandRunner> PsqlSudo<R> {
             runner,
             site_host: SITE_PG_HOST.to_string(),
             site_port: SITE_PG_PORT,
+            before_17: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -434,11 +458,45 @@ impl<R: CommandRunner> PsqlSudo<R> {
         anyhow::bail!("{prog} failed: {line}")
     }
 
+    /// `psql <args> -d <superuser_conninfo(db)>` as postgres. A server
+    /// older than 17 refuses `transaction_timeout` when the connection
+    /// starts, before any of `stdin` runs: that is remembered and the same
+    /// call made once more without it.
+    async fn superuser_psql(
+        &self,
+        db: &str,
+        args: &[&str],
+        stdin: &[u8],
+        secret: Option<&str>,
+    ) -> anyhow::Result<Vec<u8>> {
+        use std::sync::atomic::Ordering;
+        let run = |with_tt: bool| {
+            let conninfo = superuser_conninfo(db, with_tt);
+            let mut all: Vec<&str> = args.to_vec();
+            all.extend(["-d", conninfo.as_str()]);
+            let all: Vec<String> = all.into_iter().map(str::to_string).collect();
+            async move {
+                let all: Vec<&str> = all.iter().map(String::as_str).collect();
+                self.exec("psql", &all, stdin, secret).await
+            }
+        };
+        if self.before_17.load(Ordering::Relaxed) {
+            return run(false).await;
+        }
+        match run(true).await {
+            Err(e) if e.to_string().contains(NO_TRANSACTION_TIMEOUT) => {
+                self.before_17.store(true, Ordering::Relaxed);
+                run(false).await
+            }
+            other => other,
+        }
+    }
+
     /// `script` as the superuser, after [`SUPERUSER_PREAMBLE`]; its stdout.
     async fn psql_out(&self, script: &str, secret: Option<&str>) -> anyhow::Result<Vec<u8>> {
         let script = format!("{SUPERUSER_PREAMBLE}{script}");
-        self.exec(
-            "psql",
+        self.superuser_psql(
+            "postgres",
             &["-v", "ON_ERROR_STOP=1", "-X", "-q"],
             script.as_bytes(),
             secret,
@@ -453,9 +511,9 @@ impl<R: CommandRunner> PsqlSudo<R> {
     /// [`Self::psql`] connected to the database `db`.
     async fn psql_in(&self, db: &str, script: &str) -> anyhow::Result<()> {
         let script = format!("{SUPERUSER_PREAMBLE}{script}");
-        self.exec(
-            "psql",
-            &["-v", "ON_ERROR_STOP=1", "-X", "-q", "-d", db],
+        self.superuser_psql(
+            db,
+            &["-v", "ON_ERROR_STOP=1", "-X", "-q"],
             script.as_bytes(),
             None,
         )
@@ -608,8 +666,8 @@ impl<R: CommandRunner> PostgresAdmin for PsqlSudo<R> {
 
     async fn list_databases(&self) -> anyhow::Result<Vec<String>> {
         let out = self
-            .exec(
-                "psql",
+            .superuser_psql(
+                "postgres",
                 &[
                     "-X",
                     "-q",

@@ -201,6 +201,25 @@ impl AppState {
             .attempts(email, Instant::now())
     }
 
+    /// Keys in the account limiter's two tables: (operators, unknown
+    /// emails) (tests).
+    pub async fn account_table_sizes(&self) -> (usize, usize) {
+        let limiter = self.account_failures.lock().await;
+        (limiter.operators.len(), limiter.unknown.len())
+    }
+
+    /// Take back the server's newest counted poll: it delivered a command
+    /// (S-M3, review 75d1ba4, 1).
+    pub async fn forgive_agent_poll(&self, server_id: &str) {
+        let mut table = self.agent_polls.lock().await;
+        if let Some(hits) = table.get_mut(server_id) {
+            hits.pop();
+            if hits.is_empty() {
+                table.remove(server_id);
+            }
+        }
+    }
+
     /// Count one `GET /agent/v1/commands` poll for the server, rejecting
     /// with 429 past the per-state poll limit (default [`MAX_AGENT_POLLS`])
     /// per [`AGENT_RATE_WINDOW`]. Check and record are one atomic step

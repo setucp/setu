@@ -93,12 +93,15 @@ systemctl stop setu-site@NEW
 # pg_restore from a 0600 password file.
 umask 077
 pw=$(openssl rand -hex 24)
-# Every superuser session starts like the agent's: names resolve in the
-# system catalog, and the role and timeouts a site set on its database are
-# reset.
-sudo -u postgres psql -X -q -v ON_ERROR_STOP=1 <<SQL
-SET search_path = pg_catalog, pg_temp; SET ROLE NONE; SET statement_timeout = 0; SET lock_timeout = 0;
-DO \$\$BEGIN IF current_setting('server_version_num')::int >= 170000 THEN SET transaction_timeout = 0; END IF; END\$\$;
+# Every superuser session starts like the agent's: the timeouts are off from
+# the connection's start (startup options outrank what a site set on its
+# database; transaction_timeout exists from Postgres 17), names resolve in
+# the system catalog, and the role a site set is reset.
+opts='-c statement_timeout=0 -c lock_timeout=0'
+[ "$(sudo -u postgres psql -X -At -c 'SHOW server_version_num')" -ge 170000 ] &&
+  opts="$opts -c transaction_timeout=0"
+sudo -u postgres psql -X -q -v ON_ERROR_STOP=1 -d "dbname=postgres options='$opts'" <<SQL
+SET search_path = pg_catalog, pg_temp; SET ROLE NONE;
 \set pw '$pw'
 CREATE ROLE setu_restore_NEW LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
   CONNECTION LIMIT 1 PASSWORD :'pw';
@@ -113,9 +116,8 @@ PGPASSFILE=$pf pg_restore -h 127.0.0.1 -U setu_restore_NEW --clean --if-exists \
 # Run the rest whether or not pg_restore succeeded: the role goes.
 rm -f "$pf"; unset pw
 sudo -u postgres psql -X -q -c 'ALTER ROLE setu_restore_NEW NOLOGIN PASSWORD NULL'
-sudo -u postgres psql -X -q -v ON_ERROR_STOP=1 -d site_NEW \
-  -c 'SET search_path = pg_catalog, pg_temp; SET ROLE NONE; SET statement_timeout = 0; SET lock_timeout = 0' \
-  -c "DO \$\$BEGIN IF current_setting('server_version_num')::int >= 170000 THEN SET transaction_timeout = 0; END IF; END\$\$" \
+sudo -u postgres psql -X -q -v ON_ERROR_STOP=1 -d "dbname=site_NEW options='$opts'" \
+  -c 'SET search_path = pg_catalog, pg_temp; SET ROLE NONE' \
   -c 'SET default_transaction_read_only = off' \
   -c 'REASSIGN OWNED BY setu_restore_NEW TO site_NEW' \
   -c 'DROP OWNED BY setu_restore_NEW' -c 'DROP ROLE setu_restore_NEW'

@@ -55,14 +55,23 @@ matching the tag.
   keys that evicts the one with the fewest failures first, so no flood of
   junk emails resets an operator's count. The 30-day address list counts
   each address once.
-- **Job steps are no longer starved by open log streams (S-M3,
-  medium).** A viewer's live site-log streams shared the server's
-  command queue and 600-polls-a-minute budget with job steps; enough
-  streams made every `stop`, `switch_version` or `restore` on that server
-  time out. Job commands are now delivered before read-only ones
-  (migration 0009 adds `agent_commands.read_only`), a log fetch expires
-  after 15 s instead of 2 minutes, and `GET /api/v1/sites/{id}/logs`
-  allows 4 open streams per operator and 8 per server (429 past either).
+- **Job steps are no longer starved by a viewer's read-only requests
+  (S-M3, medium).** Live site-log streams and certificate checks shared
+  the server's command queue and 600-polls-a-minute budget with job
+  steps; enough of them made every `stop`, `switch_version` or `restore`
+  on that server time out. Job commands are now delivered before
+  read-only ones (migration 0009 adds `agent_commands.read_only`); an
+  agent poll that delivers a command no longer counts against the limit
+  (only polls of an empty queue do); log fetches and certificate checks
+  expire after 15 s instead of 2 minutes; and `GET
+  /api/v1/sites/{id}/logs` allows 4 open streams per operator and 8 per
+  server (429 past either). The Logs tab says when its stream was refused
+  and retries after 10 s.
+- **Superuser scripts turn every timeout off when they connect.** A site
+  that set a 1 ms `transaction_timeout` on its database (Postgres 17+)
+  could end a cleanup's session before its first `SET` ran; the
+  timeouts now go in the connection's startup options, which outrank a
+  database's settings.
 - **`setu upgrade` and `sudo setu backup` no longer follow a symlink in
   the backup directory (S-M4, medium).** Root dumped the control plane
   into `<data_dir>/backups/setu`, which `setu` owns, then `chown`ed the

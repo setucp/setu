@@ -159,9 +159,12 @@ own secrets (database URLs, generated keys, the one-time admin
 password).
 
 A live Logs tab keeps one `fetch_logs` in its server's command queue
-every 2 s. So viewers cannot crowd out job steps: an operator may hold 4
-open streams and a server 8 (429 past either), job commands are delivered
-before read-only ones, and a log fetch expires after 15 s (S-M3).
+every 2 s, and the Certificate card queues a `cert_status`. So viewers
+cannot crowd out job steps (S-M3): an operator may hold 4 open log
+streams and a server 8 (429 past either); job commands are delivered
+before read-only ones; an agent poll that delivers a command is not
+counted against the 600-a-minute poll limit; and log fetches and
+certificate checks expire after 15 s.
 
 ## Operators and sessions
 

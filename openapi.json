@@ -15,7 +15,7 @@
         "tags": [
           "super::agent"
         ],
-        "summary": "The next undelivered command for this server (200), or 204 when none\narrives within the wait window. The poll subscribes to the\n[`crate::notifier::Notifier`] BEFORE it checks the queue, then sleeps\nuntil a `setu_commands` notification for this server (or the 5 s\nfallback tick) and checks again, so an enqueue racing the check is\nnever missed. Delivery marks the command delivered; a new agent\n`boot_id` requeues delivered commands (spec §5). More than 600 polls\nper server per minute is 429.",
+        "summary": "The next undelivered command for this server (200), or 204 when none\narrives within the wait window. The poll subscribes to the\n[`crate::notifier::Notifier`] BEFORE it checks the queue, then sleeps\nuntil a `setu_commands` notification for this server (or the 5 s\nfallback tick) and checks again, so an enqueue racing the check is\nnever missed. Delivery marks the command delivered; a new agent\n`boot_id` requeues delivered commands (spec §5). More than 600 polls\nper server per minute is 429; a poll that delivers a command is taken\nback, so the limit binds only an agent spinning on an empty queue and\na backlog of read-only commands cannot shut out a job step (S-M3).",
         "operationId": "commands",
         "parameters": [
           {

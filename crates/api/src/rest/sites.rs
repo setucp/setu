@@ -1371,7 +1371,14 @@ pub async fn logs(
             if !sse::offer(&mut tx, sse::KEEP_ALIVE) {
                 return;
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            // A gone client ends the stream (and frees its slot) within
+            // 250 ms, not after the whole 2 s wait (review 75d1ba4).
+            for _ in 0..8 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if tx.is_closed() {
+                    return;
+                }
+            }
         }
     }));
 

@@ -19,7 +19,9 @@ export interface paths {
          *     fallback tick) and checks again, so an enqueue racing the check is
          *     never missed. Delivery marks the command delivered; a new agent
          *     `boot_id` requeues delivered commands (spec §5). More than 600 polls
-         *     per server per minute is 429.
+         *     per server per minute is 429; a poll that delivers a command is taken
+         *     back, so the limit binds only an agent spinning on an empty queue and
+         *     a backlog of read-only commands cannot shut out a job step (S-M3).
          */
         get: operations["commands"];
         put?: never;
@@ -241,7 +243,10 @@ export interface paths {
          * Log in: verify the argon2id hash, start a fresh session (a new random
          *     cookie, never the one the request carried: fixation guard) and return
          *     the operator. Failures count per client IP (spec §7, behind Caddy or a
-         *     trusted proxy the forwarded address): 10 within 15 minutes → 429.
+         *     trusted proxy the forwarded address; an IPv6 client by its /64): 10
+         *     within 15 minutes → 429; and per account from any address: 50 within
+         *     an hour → 429 (S-M5), except from an address (an IPv6 /64) the account
+         *     logged in from in the last 30 days.
          */
         post: operations["login"];
         delete?: never;
@@ -950,7 +955,8 @@ export interface paths {
          *     fails, or the channel reports closed) and the agent is no longer
          *     called. The stream ends on disconnect, after an `error` event with a
          *     fixed message when the agent call fails (details are logged), or
-         *     with a `reconnect` event after 30 minutes.
+         *     with a `reconnect` event after 30 minutes. Open streams are capped
+         *     at 4 per operator and 8 per server (429 past either, S-M3).
          */
         get: operations["logs"];
         put?: never;
@@ -4756,6 +4762,14 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };

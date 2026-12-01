@@ -4,9 +4,9 @@
 //! password only on stdin, redacted errors, REVOKE, and the replacing
 //! restore order.
 
-use setu_agent::postgres::{FakeRunner, PostgresAdmin, PsqlSudo, RunOutput};
+use setu_agent::postgres::{superuser_conninfo, FakeRunner, PostgresAdmin, PsqlSudo, RunOutput};
 
-const PSQL: [&str; 9] = [
+const PSQL_BASE: [&str; 9] = [
     "sudo",
     "-n",
     "-u",
@@ -17,10 +17,23 @@ const PSQL: [&str; 9] = [
     "-X",
     "-q",
 ];
+
+/// The superuser argv for a script in `db`: every timeout off in the
+/// startup options (review 75d1ba4, 3).
+fn psql_in(db: &str) -> Vec<String> {
+    let mut v: Vec<String> = PSQL_BASE.iter().map(ToString::to_string).collect();
+    v.extend(["-d".to_string(), superuser_conninfo(db, true)]);
+    v
+}
+
+/// [`psql_in`] for the `postgres` database.
+fn psql() -> Vec<String> {
+    psql_in("postgres")
+}
 const PW: &str = "Zx9secretPw42";
 
-fn argv(call: &(Vec<String>, Vec<u8>)) -> Vec<&str> {
-    call.0.iter().map(String::as_str).collect()
+fn argv(call: &(Vec<String>, Vec<u8>)) -> Vec<String> {
+    call.0.clone()
 }
 
 fn stdin(call: &(Vec<String>, Vec<u8>)) -> String {
@@ -38,8 +51,7 @@ fn the_preamble_pins_the_path_and_resets_role_and_timeouts() {
         "SET search_path = pg_catalog, pg_temp;\n\
          SET ROLE NONE;\n\
          SET statement_timeout = 0;\n\
-         SET lock_timeout = 0;\n\
-         DO $$BEGIN IF current_setting('server_version_num')::int >= 170000 THEN SET transaction_timeout = 0; END IF; END$$;\n"
+         SET lock_timeout = 0;\n"
     );
 }
 
@@ -69,7 +81,7 @@ async fn create_or_alter_sends_password_on_stdin_only() {
         .expect("create_or_alter");
     let calls = runner.calls();
     assert_eq!(calls.len(), 1);
-    assert_eq!(argv(&calls[0]), PSQL.to_vec(), "argv is exact");
+    assert_eq!(argv(&calls[0]), psql(), "argv is exact");
     assert!(
         calls.iter().all(|c| c.0.iter().all(|a| !a.contains(PW))),
         "password on argv"
@@ -100,6 +112,57 @@ async fn create_or_alter_sends_password_on_stdin_only() {
         .await
         .expect_err("bad identifier refused");
     assert_eq!(runner.calls().len(), 2, "refused before running anything");
+}
+
+/// Review 75d1ba4, 3: the timeouts are off in the startup options. A
+/// server older than 17 refuses `transaction_timeout` there (before the
+/// script runs): the same call is made once more without it, and later
+/// scripts leave it out from the start.
+#[tokio::test]
+async fn a_server_before_17_is_asked_again_without_transaction_timeout() {
+    let runner = FakeRunner::new();
+    runner.push(RunOutput {
+        success: false,
+        stdout: Vec::new(),
+        stderr: b"psql: error: connection to server on socket \"/var/run/postgresql/.s.PGSQL.5432\" failed: \
+                  FATAL:  unrecognized configuration parameter \"transaction_timeout\"\n"
+            .to_vec(),
+    });
+    let pg = PsqlSudo::new(runner.clone());
+    pg.drop("site_abcd1234", "site_abcd1234")
+        .await
+        .expect("retried without it");
+    pg.list_databases().await.expect("listed");
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 3, "one refused start, then one call each");
+    assert_eq!(argv(&calls[0]), psql());
+    assert_eq!(stdin(&calls[0]), stdin(&calls[1]), "the same script again");
+    let mut old = PSQL_BASE
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    old.extend([
+        "-d".to_string(),
+        "dbname='postgres' options='-c statement_timeout=0 -c lock_timeout=0'".to_string(),
+    ]);
+    assert_eq!(argv(&calls[1]), old);
+    assert_eq!(
+        calls[2].0.last().map(String::as_str),
+        Some("dbname='postgres' options='-c statement_timeout=0 -c lock_timeout=0'"),
+        "no transaction_timeout once the server refused it"
+    );
+}
+
+#[test]
+fn the_conninfo_turns_every_timeout_off_and_quotes_the_name() {
+    assert_eq!(
+        superuser_conninfo("site_abcd1234", true),
+        "dbname='site_abcd1234' options='-c statement_timeout=0 -c lock_timeout=0 -c transaction_timeout=0'"
+    );
+    assert_eq!(
+        superuser_conninfo("a'b\\c", false),
+        "dbname='a\\'b\\\\c' options='-c statement_timeout=0 -c lock_timeout=0'"
+    );
 }
 
 #[tokio::test]
@@ -142,12 +205,12 @@ async fn restore_replace_drops_with_force_then_restores() {
         5,
         "drop, create, pg_restore, lock the restore role, drop it"
     );
-    assert_eq!(argv(&calls[0]), PSQL.to_vec());
+    assert_eq!(argv(&calls[0]), psql());
     assert!(
         stdin(&calls[0]).contains("DROP DATABASE IF EXISTS \"site_abcd1234\" WITH (FORCE);"),
         "first the database is dropped with force"
     );
-    assert_eq!(argv(&calls[1]), PSQL.to_vec());
+    assert_eq!(argv(&calls[1]), psql());
     let create = stdin(&calls[1]);
     assert!(create.contains("CREATE DATABASE %I OWNER %I"));
     assert!(create.contains("REVOKE CONNECT ON DATABASE \"site_abcd1234\" FROM PUBLIC;"));
@@ -236,7 +299,7 @@ async fn restore_replace_drops_with_force_then_restores() {
 fn assert_lock_then_cleanup(calls: &[(Vec<String>, Vec<u8>)]) {
     // Then the role is locked (whatever the dump set its password to),
     // from the postgres database...
-    assert_eq!(argv(&calls[3]), PSQL.to_vec());
+    assert_eq!(argv(&calls[3]), psql());
     let lock = stdin(&calls[3]);
     assert!(lock.starts_with(PIN), "{lock}");
     assert!(lock.contains("ALTER ROLE %I NOLOGIN PASSWORD NULL"));
@@ -247,9 +310,7 @@ fn assert_lock_then_cleanup(calls: &[(Vec<String>, Vec<u8>)]) {
     // ...and goes, from inside the site database, read-write even if the
     // dump made the database read-only by default, with utility statements
     // only: nothing there is looked up by name in a schema the site owns.
-    let mut in_db = PSQL.to_vec();
-    in_db.extend(["-d", "site_abcd1234"]);
-    assert_eq!(argv(&calls[4]), in_db);
+    assert_eq!(argv(&calls[4]), psql_in("site_abcd1234"));
     let cleanup = stdin(&calls[4]);
     assert_eq!(
         cleanup,
@@ -359,7 +420,7 @@ async fn a_failed_drop_in_the_site_database_falls_back_to_the_postgres_database(
         .expect("the fallback drop succeeded");
     let calls = runner.calls();
     assert_eq!(calls.len(), 6);
-    assert_eq!(argv(&calls[5]), PSQL.to_vec());
+    assert_eq!(argv(&calls[5]), psql());
     assert_eq!(
         stdin(&calls[5]),
         format!("{PIN}DROP ROLE IF EXISTS \"setu_restore_abcd1234\";\n")
@@ -417,7 +478,14 @@ async fn list_databases_pins_the_search_path() {
     let pg = PsqlSudo::new(runner.clone());
     pg.list_databases().await.expect("list");
     let calls = runner.calls();
-    let sql = calls[0].0.last().expect("-c sql");
+    let args = &calls[0].0;
+    let at = args.iter().position(|a| a == "-c").expect("-c");
+    let sql = &args[at + 1];
+    assert_eq!(
+        args.last(),
+        Some(&superuser_conninfo("postgres", true)),
+        "timeouts off from the start"
+    );
     assert!(
         sql.starts_with("SET search_path = pg_catalog, pg_temp;"),
         "{sql}"

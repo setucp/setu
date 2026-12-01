@@ -306,6 +306,29 @@ async fn ipv6_clients_are_limited_per_64() {
     );
 }
 
+/// Review 75d1ba4: a failed login for a real account is counted in the
+/// never-evicted operators table, one for an unknown email in the capped
+/// one (the handler passes `is_operator` from its lookup).
+#[tokio::test]
+async fn a_real_account_and_an_unknown_email_are_counted_in_their_own_tables() {
+    let tdb = TestDb::new().await;
+    let srv = TestServer::spawn(tdb, FakeAgent::new()).await;
+    let op = srv
+        .create_operator("owner", "correct-horse-1", "owner")
+        .await;
+    for email in [op.email.clone(), "nobody@example.com".to_string()] {
+        let resp = new_client()
+            .post(srv.url("/api/v1/auth/login"))
+            .header("x-forwarded-for", "198.51.100.7")
+            .json(&json!({"email": email, "password": "wrong-password"}))
+            .send()
+            .await
+            .expect("login");
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(srv.state.account_table_sizes().await, (1, 1));
+}
+
 /// S-M5: an account takes 50 failures an hour from any address, then 429,
 /// whichever address asks; a refused try costs the address nothing, and a
 /// different account is not affected.

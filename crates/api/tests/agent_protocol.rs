@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use setu_api::testing::TestServer;
 use setu_jobs::testing::FakeAgent;
 use setu_jobs::AgentClient;
+use setu_proto::Command;
 use setu_testkit::TestDb;
 use sqlx::Row;
 
@@ -820,6 +821,69 @@ async fn agent_poll_rate_limit_429() {
     assert_eq!(limited.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
     let err: Value = limited.json().await.expect("error body is json");
     assert_eq!(err["error"]["code"], json!("rate_limited"));
+}
+
+/// Review 75d1ba4, 1: polls that deliver commands are not counted, so a
+/// backlog of read-only commands larger than the limit does not shut the
+/// server's queue; the job step queued after it is delivered at once.
+#[tokio::test]
+async fn polls_that_deliver_do_not_use_up_the_poll_limit() {
+    let tdb = TestDb::new().await;
+    let srv = TestServer::spawn_with_agent_poll_limit(tdb, FakeAgent::new(), 3).await;
+    let (server_id, server_token) = joined(&srv, "rate-deliver").await;
+    let agent = agent_client();
+    let poll = || async {
+        agent
+            .get(srv.url("/agent/v1/commands?wait=0"))
+            .bearer_auth(&server_token)
+            .send()
+            .await
+            .expect("poll sends")
+    };
+    for i in 0..5 {
+        srv.state
+            .db
+            .commands()
+            .enqueue(
+                &server_id,
+                None,
+                &Command::CertStatus {
+                    site: "abcd1234".to_string(),
+                    domain: format!("c{i}.example.com"),
+                },
+                Duration::from_secs(15),
+            )
+            .await
+            .expect("enqueue");
+    }
+    for _ in 0..5 {
+        assert_eq!(poll().await.status(), reqwest::StatusCode::OK);
+    }
+    srv.state
+        .db
+        .commands()
+        .enqueue(
+            &server_id,
+            Some("abcd1234"),
+            &Command::Stop {
+                site: "abcd1234".to_string(),
+            },
+            Duration::from_mins(2),
+        )
+        .await
+        .expect("enqueue");
+    let resp = poll().await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let env: Value = resp.json().await.expect("envelope");
+    assert_eq!(env["command"]["kind"], json!("stop"));
+    // Empty polls still count: three, then 429.
+    for _ in 0..3 {
+        assert_eq!(poll().await.status(), reqwest::StatusCode::NO_CONTENT);
+    }
+    assert_eq!(
+        poll().await.status(),
+        reqwest::StatusCode::TOO_MANY_REQUESTS
+    );
 }
 
 async fn heartbeat_status(srv: &TestServer, token: &str) -> reqwest::StatusCode {

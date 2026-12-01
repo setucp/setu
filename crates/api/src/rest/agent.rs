@@ -126,7 +126,9 @@ fn parse_wait(raw: Option<String>) -> Result<Duration, AppError> {
 /// fallback tick) and checks again, so an enqueue racing the check is
 /// never missed. Delivery marks the command delivered; a new agent
 /// `boot_id` requeues delivered commands (spec §5). More than 600 polls
-/// per server per minute is 429.
+/// per server per minute is 429; a poll that delivers a command is taken
+/// back, so the limit binds only an agent spinning on an empty queue and
+/// a backlog of read-only commands cannot shut out a job step (S-M3).
 #[utoipa::path(
     get,
     path = "/agent/v1/commands",
@@ -153,6 +155,7 @@ pub async fn commands(
     let mut wakeups = state.notifier.subscribe(&server.id);
     loop {
         if let Some(envelope) = state.db.commands().next_for(&server.id).await? {
+            state.forgive_agent_poll(&server.id).await;
             return Ok(Json(envelope).into_response());
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
