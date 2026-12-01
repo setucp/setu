@@ -32,19 +32,6 @@ jobs:
 
   test:
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: setu
-          POSTGRES_PASSWORD: setu
-        ports:
-          - 55440:5432
-        options: >-
-          --health-cmd "pg_isready -U setu -d postgres"
-          --health-interval 2s
-          --health-timeout 2s
-          --health-retries 15
     env:
       SETU_TEST_PG_PORT: 55440
     steps:
@@ -62,6 +49,15 @@ jobs:
           cache-dependency-path: ui/pnpm-lock.yaml
       - name: Build UI (embeds into setu-api)
         run: bash scripts/build-ui.sh
+      # The test server runs at the runner's pg_dump major, as in production (one package): a fixed
+      # postgres:16 service broke restore_pg when ubuntu-latest moved to 26.04 (pg_dump 18 writes
+      # SET transaction_timeout, which 16 rejects).
+      - name: Postgres at the client's major
+        run: |
+          command -v pg_dump >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q postgresql-client; }
+          major=$(pg_dump --version | grep -oE '[0-9]+' | head -n1)
+          echo "pg_dump major ${major}"
+          SETU_TEST_PG_IMAGE="postgres:${major}-alpine" bash scripts/test-pg.sh up
       - name: Rust tests
         run: bash scripts/test.sh
       - name: UI lint
@@ -168,19 +164,6 @@ jobs:
   # 0.1.2 §1: the Rust suite on the aarch64 runner (no ARM hardware here).
   test-arm:
     runs-on: ubuntu-24.04-arm
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: setu
-          POSTGRES_PASSWORD: setu
-        ports:
-          - 55440:5432
-        options: >-
-          --health-cmd "pg_isready -U setu -d postgres"
-          --health-interval 2s
-          --health-timeout 2s
-          --health-retries 15
     env:
       SETU_TEST_PG_PORT: 55440
     steps:
@@ -199,6 +182,15 @@ jobs:
         run: bash scripts/build-ui.sh
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      # The test server runs at the runner's pg_dump major, as in production (one package): a fixed
+      # postgres:16 service broke restore_pg when ubuntu-latest moved to 26.04 (pg_dump 18 writes
+      # SET transaction_timeout, which 16 rejects).
+      - name: Postgres at the client's major
+        run: |
+          command -v pg_dump >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q postgresql-client; }
+          major=$(pg_dump --version | grep -oE '[0-9]+' | head -n1)
+          echo "pg_dump major ${major}"
+          SETU_TEST_PG_IMAGE="postgres:${major}-alpine" bash scripts/test-pg.sh up
       - name: Rust tests
         run: bash scripts/test.sh
 

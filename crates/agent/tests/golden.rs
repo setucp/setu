@@ -16,11 +16,12 @@ const CADDY_DROPIN: &str = include_str!("../assets/caddy-api.dropin.conf");
 #[test]
 fn sudoers_is_exactly_the_helper_and_postgres_lines() {
     // No `Defaults:setu` line (ledger R70): `!requiretty` and `env_reset`
-    // are sudo's defaults already, and sudo-rs rejects `requiretty`.
+    // are sudo's defaults already, and sudo-rs rejects `requiretty`. No
+    // `pg_restore` as postgres (S-H1): a restore runs as setu.
     assert_eq!(
         SUDOERS,
         "setu ALL=(root) NOPASSWD: /opt/setu/setu helper *\n\
-         setu ALL=(postgres) NOPASSWD: /usr/bin/psql, /usr/bin/pg_dump, /usr/bin/pg_restore\n"
+         setu ALL=(postgres) NOPASSWD: /usr/bin/psql, /usr/bin/pg_dump\n"
     );
 }
 
