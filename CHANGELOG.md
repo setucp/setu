@@ -3,7 +3,9 @@
 All notable changes to Setu. Release notes are cut from the section
 matching the tag.
 
-## Unreleased
+## 0.1.9 — 2026-12-01
+
+0.1.8 was never tagged or released; this release follows 0.1.7.
 
 ### Security
 
@@ -20,8 +22,12 @@ matching the tag.
   Grants in a dump are no longer restored (`--no-privileges`).
   The sudoers rule no longer allows `pg_restore` as `postgres`; `setu
   upgrade` does not rewrite `/etc/sudoers.d/setu`, so run `setu agent
-  install-system` once to drop the old line (it gives nothing `psql` as
-  `postgres` does not). The manual restore in OPERATIONS.md follows the
+  install-system` once on each server to drop the old line (it gives
+  nothing `psql` as `postgres` does not), with the server's own flags:
+  `--tls internal` where it uses Caddy's internal CA (a run without it
+  switches the server to ACME certificates), and on the control plane
+  `--panel-host`/`--upstream` as at install
+  ([OPERATIONS.md](docs/OPERATIONS.md#changing-the-tls-mode-or-the-panel-host)). The manual restore in OPERATIONS.md follows the
   same pattern and keeps the password off every command line.
 - **A dump with an object only a superuser can create no longer
   restores** (an extension that is not trusted and was installed by
