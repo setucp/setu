@@ -158,6 +158,11 @@ results, but it cannot know what an app prints: apps must not log their
 own secrets (database URLs, generated keys, the one-time admin
 password).
 
+A live Logs tab keeps one `fetch_logs` in its server's command queue
+every 2 s. So viewers cannot crowd out job steps: an operator may hold 4
+open streams and a server 8 (429 past either), job commands are delivered
+before read-only ones, and a log fetch expires after 15 s (S-M3).
+
 ## Operators and sessions
 
 - Passwords are argon2id. An unknown email is verified against a dummy
@@ -175,9 +180,11 @@ password).
   it at 429 from any *new* address for as long as they keep at it. The
   way out is on the host: `systemctl restart setu` empties the in-memory
   limiter, and `setu operator create` makes another operator. The table
-  keys are SHA-256 digests of the email (32 bytes whatever is sent); past
-  10,000 keys the one with the fewest live failures goes first, so junk
-  emails cannot push out an account near its limit. At most 4 argon2
+  keys are SHA-256 digests of the email (32 bytes whatever is sent). An
+  email that finds an operator is counted in a table that is never
+  evicted (one key per operator); other emails share a table of at most
+  10,000 keys where the one with the fewest live failures goes first, so
+  no junk-email flood resets an operator's count. At most 4 argon2
   runs at once; past 32 waiting, a password check answers 429.
 - Sessions live in the `sessions` table: the cookie `setu_session`
   carries 32 random bytes, only their SHA-256 is stored; `HttpOnly`,

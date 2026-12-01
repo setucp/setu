@@ -49,9 +49,20 @@ matching the tag.
   An address (an IPv6 /64) the account logged in from in the last 30
   days is exempt from the account limit, so others cannot lock the
   operator out there; the account table is keyed by a SHA-256 digest of
-  the email (a 2 MB email no longer takes 2 MB) and, when full, evicts
-  the key with the fewest failures first (one-shot junk emails can no
-  longer push out an account near its limit).
+  the email (a 2 MB email no longer takes 2 MB). An email that finds an
+  operator is counted in a table that never evicts (one entry per
+  operator at most); any other email goes in a table capped at 10,000
+  keys that evicts the one with the fewest failures first, so no flood of
+  junk emails resets an operator's count. The 30-day address list counts
+  each address once.
+- **Job steps are no longer starved by open log streams (S-M3,
+  medium).** A viewer's live site-log streams shared the server's
+  command queue and 600-polls-a-minute budget with job steps; enough
+  streams made every `stop`, `switch_version` or `restore` on that server
+  time out. Job commands are now delivered before read-only ones
+  (migration 0009 adds `agent_commands.read_only`), a log fetch expires
+  after 15 s instead of 2 minutes, and `GET /api/v1/sites/{id}/logs`
+  allows 4 open streams per operator and 8 per server (429 past either).
 - **`setu upgrade` and `sudo setu backup` no longer follow a symlink in
   the backup directory (S-M4, medium).** Root dumped the control plane
   into `<data_dir>/backups/setu`, which `setu` owns, then `chown`ed the

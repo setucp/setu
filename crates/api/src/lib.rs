@@ -19,6 +19,7 @@ pub mod notifier;
 pub mod rest;
 pub mod self_backup;
 pub mod state;
+pub mod streams;
 pub mod testing;
 pub mod upgrade;
 

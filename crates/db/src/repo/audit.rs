@@ -52,7 +52,9 @@ impl<'a> Audit<'a> {
     }
 
     /// Addresses (`audit_log.ip`) of the account's logins since `since`,
-    /// newest first, at most `limit`: the login limiter's known addresses.
+    /// each once, most recently used first, at most `limit`: the login
+    /// limiter's known addresses (one busy address cannot push the usual
+    /// one out of the list).
     pub async fn login_ips_since(
         &self,
         email: &str,
@@ -64,7 +66,8 @@ impl<'a> Audit<'a> {
              FROM audit_log a JOIN operators o ON o.id = a.operator_id
              WHERE o.email = $1 AND a.action = 'auth.login' AND a.at > $2
                AND a.ip IS NOT NULL
-             ORDER BY a.at DESC LIMIT $3"#,
+             GROUP BY a.ip
+             ORDER BY max(a.at) DESC LIMIT $3"#,
             email.to_lowercase(),
             since,
             limit,

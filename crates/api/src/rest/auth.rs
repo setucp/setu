@@ -88,9 +88,15 @@ pub async fn login(
     // address's count back: the password was not tried. An address the
     // account logged in from in the last 30 days is not counted per
     // account (it keeps its own 10 per 15 minutes), so others guessing at
-    // the account cannot lock its operator out (review 0adf3f9, 5).
+    // the account cannot lock its operator out (review 0adf3f9, 5). The
+    // lookup comes first so a real account is counted where a junk-email
+    // flood cannot evict it (review e8ded1a, 1); it runs for every login.
+    let found = state.db.operators().by_email(&body.email).await?;
     if !known_address(&state, &body.email, key).await? {
-        if let Err(e) = state.begin_account_attempt(&body.email).await {
+        if let Err(e) = state
+            .begin_account_attempt(&body.email, found.is_some())
+            .await
+        {
             state.forgive_login_attempt(key).await;
             return Err(e);
         }
@@ -99,7 +105,7 @@ pub async fn login(
 
     let fail = || AppError::unauthorized("invalid email or password");
 
-    let Some(op) = state.db.operators().by_email(&body.email).await? else {
+    let Some(op) = found else {
         // Same-cost dummy verify so unknown-email timing matches the
         // known-user wrong-password path; the message stays identical.
         let _ = verify_password_blocking(DUMMY_HASH, &body.password).await;

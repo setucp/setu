@@ -804,6 +804,51 @@ async fn logs_sse_streams_lines() {
     assert!(acc.contains("data: sse-alpha-1"), "framing: {acc:?}");
 }
 
+/// S-M3: an operator holds at most four live log streams; the fifth is
+/// 429 and closing one frees its slot.
+#[tokio::test]
+async fn logs_sse_streams_are_capped_per_operator() {
+    let tdb = TestDb::new().await;
+    let srv = TestServer::spawn(tdb, FakeAgent::new()).await;
+    let owner = srv.login_as_owner().await;
+    publish(&srv, &owner, &hello_toml("0.1.0")).await;
+    let server_id = online_server(&srv, "logs-cap", 8192).await;
+    let (site_id, job_id) = post_site(
+        &srv,
+        &owner,
+        Some(&server_id),
+        &format!("{}.example.com", unique("logscap")),
+    )
+    .await;
+    poll_job(&srv, &owner, &job_id).await.expect("provisioned");
+    let url = srv.url(&format!("/api/v1/sites/{site_id}/logs"));
+
+    let mut open = Vec::new();
+    for _ in 0..4 {
+        let resp = owner.get(&url).send().await.expect("logs sends");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        open.push(resp);
+    }
+    let refused = owner.get(&url).send().await.expect("logs sends");
+    assert_eq!(refused.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+    // A closed stream frees its slot once its task notices (next poll).
+    drop(open.pop());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let resp = owner.get(&url).send().await.expect("logs sends");
+        if resp.status() == reqwest::StatusCode::OK {
+            break;
+        }
+        assert_eq!(resp.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            tokio::time::Instant::now() <= deadline,
+            "slot not freed after 15 s"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 #[tokio::test]
 async fn job_log_sse_contains_steps() {
     let tdb = TestDb::new().await;

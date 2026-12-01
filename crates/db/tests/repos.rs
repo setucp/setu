@@ -917,6 +917,59 @@ async fn next_for_marks_expired() {
     ));
 }
 
+/// S-M3: a backlog of read-only commands (a viewer's log streams) does
+/// not hold up a job step queued after it; each group is oldest first.
+#[tokio::test]
+async fn next_for_delivers_job_commands_before_read_only_ones() {
+    let (_test, db) = test_db().await;
+    let server = online_server(&db, 4096, false).await;
+    let fetch = || Command::FetchLogs {
+        site: "abcd1234".to_string(),
+        cursor: None,
+        lines: 200,
+    };
+    let mut reads = Vec::new();
+    for _ in 0..3 {
+        let env = db
+            .commands()
+            .enqueue(&server.id, Some("abcd1234"), &fetch(), TTL)
+            .await
+            .unwrap();
+        reads.push(env.id);
+    }
+    let stop = db
+        .commands()
+        .enqueue(
+            &server.id,
+            Some("abcd1234"),
+            &Command::Stop {
+                site: "abcd1234".to_string(),
+            },
+            TTL,
+        )
+        .await
+        .unwrap();
+    let start = db
+        .commands()
+        .enqueue(
+            &server.id,
+            Some("abcd1234"),
+            &Command::Start {
+                site: "abcd1234".to_string(),
+            },
+            TTL,
+        )
+        .await
+        .unwrap();
+    let mut order = Vec::new();
+    while let Some(env) = db.commands().next_for(&server.id).await.unwrap() {
+        order.push(env.id);
+    }
+    let mut want = vec![stop.id, start.id];
+    want.extend(reads);
+    assert_eq!(order, want);
+}
+
 #[tokio::test]
 async fn wait_returns_cancelled() {
     let (_test, db) = test_db().await;

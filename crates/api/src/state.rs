@@ -1,5 +1,6 @@
 //! Shared handler state: database, sealer, config, clock, agent client,
-//! the command notifier and the in-memory rate-limit tables.
+//! the command notifier, the in-memory rate-limit tables and the log-stream
+//! caps.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -56,8 +57,10 @@ pub struct AppState {
     pub fetcher: Arc<dyn crate::follow::ManifestFetcher>,
     /// Looks domains up for the pre-check (tests swap in a fake).
     pub resolver: Arc<dyn crate::dns::DomainResolver>,
+    /// Open site-log streams per operator and per server (S-M3).
+    pub log_streams: crate::streams::LogStreams,
     login_failures: Arc<tokio::sync::Mutex<HashMap<IpAddr, Vec<Instant>>>>,
-    account_failures: Arc<tokio::sync::Mutex<HashMap<AccountKey, Vec<Instant>>>>,
+    account_failures: Arc<tokio::sync::Mutex<AccountLimiter>>,
     agent_polls: Arc<tokio::sync::Mutex<HashMap<String, Vec<Instant>>>>,
     agent_poll_limit: usize,
 }
@@ -95,8 +98,9 @@ impl AppState {
             notifier,
             fetcher: Arc::new(crate::follow::HttpFetcher),
             resolver: Arc::new(crate::dns::SystemResolver::default()),
+            log_streams: crate::streams::LogStreams::default(),
             login_failures: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
-            account_failures: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            account_failures: Arc::new(tokio::sync::Mutex::new(AccountLimiter::default())),
             agent_polls: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             agent_poll_limit: MAX_AGENT_POLLS,
         }
@@ -148,28 +152,25 @@ impl AppState {
     /// same way as [`Self::begin_login_attempt`]: at
     /// [`MAX_ACCOUNT_FAILURES`] inside [`ACCOUNT_RATE_WINDOW`] the attempt
     /// is rejected with 429 (S-M5). The key is a digest of the email as
-    /// typed, trimmed and lowercased, whether or not the account exists, so
-    /// the answer does not tell which emails are operators.
-    pub async fn begin_account_attempt(&self, email: &str) -> Result<(), AppError> {
-        let mut table = self.account_failures.lock().await;
-        count_attempt(
-            &mut table,
-            &account_key(email),
-            Instant::now(),
-            ACCOUNT_RATE_WINDOW,
-            MAX_ACCOUNT_FAILURES,
-            MAX_LOGIN_ACCOUNTS,
-        )
+    /// typed, trimmed and lowercased. `is_operator` (the email finds an
+    /// account) picks the table, see [`AccountLimiter`]; the answer is the
+    /// same 429 either way.
+    pub async fn begin_account_attempt(
+        &self,
+        email: &str,
+        is_operator: bool,
+    ) -> Result<(), AppError> {
+        self.account_failures
+            .lock()
+            .await
+            .count(email, is_operator, Instant::now())
     }
 
     /// Forget failures after a successful login: the address's and the
     /// account's.
     pub async fn clear_login_failures(&self, ip: IpAddr, email: &str) {
         self.login_failures.lock().await.remove(&ip);
-        self.account_failures
-            .lock()
-            .await
-            .remove(&account_key(email));
+        self.account_failures.lock().await.forget(email);
     }
 
     /// Take back the newest counted attempt after a successful re-auth
@@ -194,9 +195,10 @@ impl AppState {
 
     /// Attempts currently counted for the account (tests, diagnostics).
     pub async fn account_attempts(&self, email: &str) -> usize {
-        let mut table = self.account_failures.lock().await;
-        prune_table(&mut table, Instant::now(), ACCOUNT_RATE_WINDOW);
-        table.get(&account_key(email)).map_or(0, Vec::len)
+        self.account_failures
+            .lock()
+            .await
+            .attempts(email, Instant::now())
     }
 
     /// Count one `GET /agent/v1/commands` poll for the server, rejecting
@@ -277,6 +279,51 @@ fn count_attempt<K: std::hash::Hash + Eq + Clone>(
         }
     }
     Ok(())
+}
+
+/// The per-account login counters (S-M5). An email that finds an operator
+/// is counted in `operators`, which is never evicted: only real accounts
+/// get a key there, so it holds at most one per operator. Any other email
+/// is counted in `unknown`, capped at [`MAX_LOGIN_ACCOUNTS`] with
+/// [`count_attempt`]'s eviction, where losing a key costs nothing. One
+/// shared, capped table let a flood of junk keys with more hits than the
+/// owner's push the owner's key out and reset its count (review e8ded1a,
+/// 1).
+#[derive(Default)]
+struct AccountLimiter {
+    operators: HashMap<AccountKey, Vec<Instant>>,
+    unknown: HashMap<AccountKey, Vec<Instant>>,
+}
+
+impl AccountLimiter {
+    fn count(&mut self, email: &str, is_operator: bool, now: Instant) -> Result<(), AppError> {
+        let (table, cap) = if is_operator {
+            (&mut self.operators, usize::MAX)
+        } else {
+            (&mut self.unknown, MAX_LOGIN_ACCOUNTS)
+        };
+        count_attempt(
+            table,
+            &account_key(email),
+            now,
+            ACCOUNT_RATE_WINDOW,
+            MAX_ACCOUNT_FAILURES,
+            cap,
+        )
+    }
+
+    fn forget(&mut self, email: &str) {
+        let key = account_key(email);
+        self.operators.remove(&key);
+        self.unknown.remove(&key);
+    }
+
+    fn attempts(&mut self, email: &str, now: Instant) -> usize {
+        let key = account_key(email);
+        prune_table(&mut self.operators, now, ACCOUNT_RATE_WINDOW);
+        prune_table(&mut self.unknown, now, ACCOUNT_RATE_WINDOW);
+        self.operators.get(&key).map_or(0, Vec::len) + self.unknown.get(&key).map_or(0, Vec::len)
+    }
 }
 
 /// The account limiter's key: SHA-256 of the email, trimmed and lowercased
@@ -427,6 +474,39 @@ mod tests {
         assert!(
             count(&mut table, "owner@example.com").is_err(),
             "the owner's account is still refused"
+        );
+    }
+
+    /// Review e8ded1a, 1: a table full of two-hit junk keys, then the
+    /// owner's guesses alternating with new junk emails: the owner's key is
+    /// never evicted, so its last attempt is refused.
+    #[test]
+    fn alternating_junk_emails_do_not_reset_an_operators_count() {
+        let mut limiter = AccountLimiter::default();
+        let now = Instant::now();
+        for i in 0..MAX_LOGIN_ACCOUNTS {
+            for _ in 0..2 {
+                limiter
+                    .count(&format!("junk{i}@example.com"), false, now)
+                    .expect("two each");
+            }
+        }
+        for round in 0..MAX_ACCOUNT_FAILURES {
+            limiter
+                .count("owner@example.com", true, now)
+                .expect("under the limit");
+            limiter
+                .count(&format!("new{round}@example.com"), false, now)
+                .expect("a new junk email is counted");
+        }
+        assert_eq!(limiter.unknown.len(), MAX_LOGIN_ACCOUNTS);
+        assert_eq!(
+            limiter.attempts("owner@example.com", now),
+            MAX_ACCOUNT_FAILURES
+        );
+        assert!(
+            limiter.count("owner@example.com", true, now).is_err(),
+            "the owner's account is refused"
         );
     }
 

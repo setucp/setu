@@ -1298,7 +1298,8 @@ pub async fn env_reveal(
 /// fails, or the channel reports closed) and the agent is no longer
 /// called. The stream ends on disconnect, after an `error` event with a
 /// fixed message when the agent call fails (details are logged), or
-/// with a `reconnect` event after 30 minutes.
+/// with a `reconnect` event after 30 minutes. Open streams are capped
+/// at 4 per operator and 8 per server (429 past either, S-M3).
 #[utoipa::path(
     get,
     path = "/api/v1/sites/{id}/logs",
@@ -1307,6 +1308,7 @@ pub async fn env_reveal(
         (status = 200, description = "SSE log stream (`data: <line>` events)"),
         (status = 401, body = super::ErrorBody),
         (status = 404, body = super::ErrorBody),
+        (status = 429, body = super::ErrorBody),
     )
 )]
 pub async fn logs(
@@ -1315,14 +1317,17 @@ pub async fn logs(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
     use super::sse;
-    require_role(&session, Role::Viewer).await?;
+    let operator = require_role(&session, Role::Viewer).await?;
     let site = state.db.sites().get(&id).await?;
     let server_id = site.server_id.clone();
     let short = site.short_id.clone();
+    let slot = state.log_streams.open(&operator.id, &server_id)?;
 
     let (tx, rx) = mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(32);
     let agent = state.agent.clone();
     tokio::spawn(sse::with_lifetime(tx, move |mut tx| async move {
+        // Held until the stream task ends, however it ends.
+        let _slot = slot;
         let mut cursor: Option<String> = None;
         loop {
             if tx.is_closed() {

@@ -3478,7 +3478,7 @@
         "tags": [
           "super::sites"
         ],
-        "summary": "Live logs as SSE (viewer and above): `FetchLogs` every 2 s with the\njournal cursor of the previous page, so each line renders once as a\n`data: <line>` event (CR/LF inside a line escaped). Every poll also\nsends a `: keep-alive` comment, so a gone client is noticed (the send\nfails, or the channel reports closed) and the agent is no longer\ncalled. The stream ends on disconnect, after an `error` event with a\nfixed message when the agent call fails (details are logged), or\nwith a `reconnect` event after 30 minutes.",
+        "summary": "Live logs as SSE (viewer and above): `FetchLogs` every 2 s with the\njournal cursor of the previous page, so each line renders once as a\n`data: <line>` event (CR/LF inside a line escaped). Every poll also\nsends a `: keep-alive` comment, so a gone client is noticed (the send\nfails, or the channel reports closed) and the agent is no longer\ncalled. The stream ends on disconnect, after an `error` event with a\nfixed message when the agent call fails (details are logged), or\nwith a `reconnect` event after 30 minutes. Open streams are capped\nat 4 per operator and 8 per server (429 past either, S-M3).",
         "operationId": "logs",
         "parameters": [
           {
@@ -3506,6 +3506,16 @@
             }
           },
           "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
             "description": "",
             "content": {
               "application/json": {

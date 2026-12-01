@@ -344,7 +344,7 @@ async fn a_dump_that_shadows_the_catalog_never_runs_as_a_superuser() {
 /// Review 0adf3f9, 2: a dump whose `CHECK` function, run during the
 /// restore's `COPY` (as the site role, under the restore role's session),
 /// sets the database's `role` to the site role and its `statement_timeout`
-/// to 1 ms. The restore replaced the database, so only the dump can set
+/// to 1 ms (and on 17+ its `transaction_timeout`). The restore replaced the database, so only the dump can set
 /// these; it also leaves a table the restore role owns. `RESET ROLE` would
 /// land the cleanup on the site role, its `REASSIGN OWNED` would fail and
 /// the role could not be dropped; with `SET ROLE NONE` and the zero
@@ -375,6 +375,10 @@ async fn a_database_that_sets_its_role_and_a_timeout_still_restores_and_cleans_u
            IF session_user <> current_user THEN
              EXECUTE format('ALTER DATABASE %I SET role = %L', current_database(), current_user);
              EXECUTE format('ALTER DATABASE %I SET statement_timeout = %L', current_database(), '1ms');
+             -- 17+: the cleanup's DO block must clear this one too.
+             IF current_setting('server_version_num')::int >= 170000 THEN
+               EXECUTE format('ALTER DATABASE %I SET transaction_timeout = %L', current_database(), '1ms');
+             END IF;
              -- And something the restore role owns: only a REASSIGN OWNED
              -- in this database (as a superuser) lets the role be dropped.
              RESET ROLE;
@@ -392,13 +396,21 @@ async fn a_database_that_sets_its_role_and_a_timeout_still_restores_and_cleans_u
         .await
         .expect("the restore and its cleanup succeed");
     let admin_pg = admin(port, "postgres");
+    let version: u32 = query(&admin_pg, "SHOW server_version_num")
+        .parse()
+        .expect("version number");
+    let want = if version >= 170_000 {
+        "{role=site_sh1test3,statement_timeout=1ms,transaction_timeout=1ms}"
+    } else {
+        "{role=site_sh1test3,statement_timeout=1ms}"
+    };
     assert_eq!(
         query(
             &admin_pg,
             "SELECT setconfig::text FROM pg_db_role_setting s JOIN pg_database d ON d.oid = s.setdatabase \
              WHERE d.datname = 'site_sh1test3'"
         ),
-        "{role=site_sh1test3,statement_timeout=1ms}",
+        want,
         "the dump set the database's role and timeout during the restore"
     );
     assert_eq!(
