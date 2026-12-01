@@ -54,7 +54,10 @@ strategy = "replace"
 }
 
 fn unique(prefix: &str) -> String {
-    format!("{prefix}-{}", setu_common::new_id()[..8].to_lowercase())
+    // A ULID's first characters are its timestamp: take the random tail,
+    // so two names made in the same few hundred ms differ.
+    let id = setu_common::new_id();
+    format!("{prefix}-{}", id[id.len() - 8..].to_lowercase())
 }
 
 /// A joined server with `memory_mb` and 2 cores, its agent at `agent`.

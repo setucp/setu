@@ -98,7 +98,7 @@ strategy = "replace"
 }
 
 fn unique(prefix: &str) -> String {
-    format!("{prefix}-{}", setu_common::new_id()[..8].to_lowercase())
+    format!("{prefix}-{}", setu_common::new_id()[18..].to_lowercase())
 }
 
 /// Publish a manifest through the API (also covers `app.publish` audit).
