@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT a.ip AS \"ip!\"\n             FROM audit_log a JOIN operators o ON o.id = a.operator_id\n             WHERE o.email = $1 AND a.action = 'auth.login' AND a.at > $2\n               AND a.ip IS NOT NULL\n             ORDER BY a.at DESC LIMIT $3",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "ip!",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "audit_log",
+            "name": "ip"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "93f3d9fed562946024f840e783f425394a9e2318fd16f6ab15364221a6aaaa4f"
+}

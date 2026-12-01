@@ -365,6 +365,53 @@ async fn an_account_is_limited_across_addresses() {
     );
 }
 
+/// Review 0adf3f9, 5: others failing at the account from two addresses
+/// lock it for new addresses, not for the /64 its operator logged in from.
+#[tokio::test]
+async fn others_cannot_lock_an_operator_out_of_a_known_address() {
+    let tdb = TestDb::new().await;
+    let srv = TestServer::spawn(tdb, FakeAgent::new()).await;
+    let op = srv
+        .create_operator("owner", "correct-horse-1", "owner")
+        .await;
+    let login = |ip: &str, password: &'static str| {
+        new_client()
+            .post(srv.url("/api/v1/auth/login"))
+            .header("x-forwarded-for", ip.to_string())
+            .json(&json!({"email": op.email.clone(), "password": password}))
+            .send()
+    };
+    let home = login("2001:db8:1:2::5", "correct-horse-1")
+        .await
+        .expect("login");
+    assert_eq!(home.status(), reqwest::StatusCode::OK);
+    // 40 from one address (four windows' worth, here at once: the second
+    // address is a second /64) and 10 from another.
+    for (ip, n) in [
+        ("198.51.100.1", 10),
+        ("198.51.100.2", 10),
+        ("198.51.100.3", 10),
+        ("198.51.100.4", 10),
+        ("203.0.113.7", 10),
+    ] {
+        for i in 0..n {
+            let r = login(ip, "wrong-password").await.expect("login");
+            assert_eq!(r.status(), reqwest::StatusCode::UNAUTHORIZED, "{ip}/{i}");
+        }
+    }
+    assert_eq!(srv.state.account_attempts(&op.email).await, 50);
+    let fresh = login("192.0.2.44", "correct-horse-1").await.expect("login");
+    assert_eq!(fresh.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+    let again = login("2001:db8:1:2::99", "correct-horse-1")
+        .await
+        .expect("login");
+    assert_eq!(
+        again.status(),
+        reqwest::StatusCode::OK,
+        "the operator's /64 still logs in"
+    );
+}
+
 async fn audit_ip_of_login(srv: &TestServer, email: &str) -> Option<String> {
     srv.db
         .audit()

@@ -17,7 +17,8 @@ use crate::notifier::Notifier;
 const MAX_LOGIN_FAILURES: usize = 10;
 const RATE_LIMIT_WINDOW: Duration = Duration::from_mins(15);
 /// Hard cap on tracked IPs so a distributed scan cannot grow the map
-/// without bound; the oldest entry is evicted first.
+/// without bound; the entry with the fewest live hits is evicted first
+/// (ties: the one whose newest hit is oldest), never the one just counted.
 const MAX_LOGIN_IPS: usize = 10_000;
 /// Failed logins per account (email) within [`ACCOUNT_RATE_WINDOW`], from
 /// any address (security review S-M5): a guesser rotating addresses gets
@@ -25,7 +26,10 @@ const MAX_LOGIN_IPS: usize = 10_000;
 /// address (10 per 15 minutes) cannot reach it alone.
 const MAX_ACCOUNT_FAILURES: usize = 50;
 const ACCOUNT_RATE_WINDOW: Duration = Duration::from_hours(1);
-/// Hard cap on tracked accounts, same eviction policy as the IP table.
+/// Hard cap on tracked accounts, same eviction policy as the IP table: junk
+/// emails with one hit each go before an account near its limit (review
+/// 0adf3f9, 4). Keys are SHA-256 digests, 32 bytes whatever was sent
+/// (review 0adf3f9, 3).
 const MAX_LOGIN_ACCOUNTS: usize = 10_000;
 /// Long-poll ceiling per server on `GET /agent/v1/commands` (spec §7).
 /// A well-behaved agent holds one `?wait=30` request open at a time
@@ -53,7 +57,7 @@ pub struct AppState {
     /// Looks domains up for the pre-check (tests swap in a fake).
     pub resolver: Arc<dyn crate::dns::DomainResolver>,
     login_failures: Arc<tokio::sync::Mutex<HashMap<IpAddr, Vec<Instant>>>>,
-    account_failures: Arc<tokio::sync::Mutex<HashMap<String, Vec<Instant>>>>,
+    account_failures: Arc<tokio::sync::Mutex<HashMap<AccountKey, Vec<Instant>>>>,
     agent_polls: Arc<tokio::sync::Mutex<HashMap<String, Vec<Instant>>>>,
     agent_poll_limit: usize,
 }
@@ -132,7 +136,7 @@ impl AppState {
         let mut table = self.login_failures.lock().await;
         count_attempt(
             &mut table,
-            ip,
+            &ip,
             Instant::now(),
             RATE_LIMIT_WINDOW,
             MAX_LOGIN_FAILURES,
@@ -143,14 +147,14 @@ impl AppState {
     /// Count one login attempt for the account, from any address, the
     /// same way as [`Self::begin_login_attempt`]: at
     /// [`MAX_ACCOUNT_FAILURES`] inside [`ACCOUNT_RATE_WINDOW`] the attempt
-    /// is rejected with 429 (S-M5). The key is the email as typed, trimmed
-    /// and lowercased, whether or not the account exists, so the answer
-    /// does not tell which emails are operators.
+    /// is rejected with 429 (S-M5). The key is a digest of the email as
+    /// typed, trimmed and lowercased, whether or not the account exists, so
+    /// the answer does not tell which emails are operators.
     pub async fn begin_account_attempt(&self, email: &str) -> Result<(), AppError> {
         let mut table = self.account_failures.lock().await;
         count_attempt(
             &mut table,
-            account_key(email),
+            &account_key(email),
             Instant::now(),
             ACCOUNT_RATE_WINDOW,
             MAX_ACCOUNT_FAILURES,
@@ -237,18 +241,22 @@ fn prune_table<K>(table: &mut HashMap<K, Vec<Instant>>, now: Instant, window: Du
 }
 
 /// The check-and-record step of the login limiters: prune, refuse at
-/// `limit` hits inside `window` (not counted), else record `now` and evict
-/// the key whose newest hit is oldest past `cap` keys.
+/// `limit` hits inside `window` (not counted), else record `now`; past
+/// `cap` keys evict, among the other keys, the one with the fewest live
+/// hits (ties: whose newest hit is oldest). Evicting by age alone let a
+/// flood of one-hit keys push out a key near its limit (review 0adf3f9, 4);
+/// the key just counted is never the one evicted, or a full table would
+/// stop counting newcomers at all.
 fn count_attempt<K: std::hash::Hash + Eq + Clone>(
     table: &mut HashMap<K, Vec<Instant>>,
-    key: K,
+    key: &K,
     now: Instant,
     window: Duration,
     limit: usize,
     cap: usize,
 ) -> Result<(), AppError> {
     prune_table(table, now, window);
-    let entry = table.entry(key).or_default();
+    let entry = table.entry(key.clone()).or_default();
     if entry.len() >= limit {
         return Err(AppError::rate_limited(
             "too many failed login attempts; try again later",
@@ -258,7 +266,8 @@ fn count_attempt<K: std::hash::Hash + Eq + Clone>(
     while table.len() > cap {
         let oldest = table
             .iter()
-            .min_by_key(|(_, hits)| hits.iter().max().copied())
+            .filter(|(k, _)| *k != key)
+            .min_by_key(|(_, hits)| (hits.len(), hits.iter().max().copied()))
             .map(|(k, _)| k.clone());
         match oldest {
             Some(k) => {
@@ -270,9 +279,14 @@ fn count_attempt<K: std::hash::Hash + Eq + Clone>(
     Ok(())
 }
 
-/// The account limiter's key.
-fn account_key(email: &str) -> String {
-    email.trim().to_lowercase()
+/// The account limiter's key: SHA-256 of the email, trimmed and lowercased
+/// (`by_email` matches the lowercased email, so every spelling that finds
+/// an account has the same key).
+type AccountKey = [u8; 32];
+
+fn account_key(email: &str) -> AccountKey {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(email.trim().to_lowercase().as_bytes()).into()
 }
 
 /// Same pruning for the per-server agent poll table (1-minute window).
@@ -294,12 +308,12 @@ mod tests {
 
     #[test]
     fn the_account_limit_refuses_without_counting_and_keys_by_lowercase_email() {
-        let mut table: HashMap<String, Vec<Instant>> = HashMap::new();
+        let mut table: HashMap<AccountKey, Vec<Instant>> = HashMap::new();
         let now = Instant::now();
         for _ in 0..MAX_ACCOUNT_FAILURES {
             count_attempt(
                 &mut table,
-                account_key(" Owner@Example.com "),
+                &account_key(" Owner@Example.com "),
                 now,
                 ACCOUNT_RATE_WINDOW,
                 MAX_ACCOUNT_FAILURES,
@@ -309,7 +323,7 @@ mod tests {
         }
         let refused = count_attempt(
             &mut table,
-            account_key("owner@example.com"),
+            &account_key("owner@example.com"),
             now,
             ACCOUNT_RATE_WINDOW,
             MAX_ACCOUNT_FAILURES,
@@ -317,7 +331,7 @@ mod tests {
         );
         assert!(refused.is_err(), "the 51st attempt is refused");
         assert_eq!(
-            table.get("owner@example.com").map(Vec::len),
+            table.get(&account_key("owner@example.com")).map(Vec::len),
             Some(MAX_ACCOUNT_FAILURES),
             "a refused attempt is not counted"
         );
@@ -325,7 +339,7 @@ mod tests {
         let later = now + ACCOUNT_RATE_WINDOW;
         assert!(count_attempt(
             &mut table,
-            account_key("owner@example.com"),
+            &account_key("owner@example.com"),
             later,
             ACCOUNT_RATE_WINDOW,
             MAX_ACCOUNT_FAILURES,
@@ -363,27 +377,64 @@ mod tests {
 
     #[test]
     #[allow(clippy::cast_possible_truncation)] // reviewed: kept as-is (R150)
-    fn oldest_ip_is_the_eviction_candidate() {
+    fn among_one_hit_ips_the_oldest_is_evicted() {
         let now = Instant::now();
         let mut table: HashMap<IpAddr, Vec<Instant>> = HashMap::new();
-        for i in 0..MAX_LOGIN_IPS + 5 {
-            let a = (i / 256) as u8;
-            let b = (i % 256) as u8;
-            // Stagger hits so `ip(0,0)` is oldest, higher octets newer
-            // (microsecond span: total ~10 ms, well within monotonic range).
-            let age = (MAX_LOGIN_IPS + 5 - i) as u64;
+        for i in 0..MAX_LOGIN_IPS {
+            // `ip(0,0)` oldest, higher octets newer (a ~10 ms span).
+            let age = (MAX_LOGIN_IPS - i) as u64;
             let at = now.checked_sub(Duration::from_micros(age)).unwrap_or(now);
-            table.insert(ip(a, b), vec![at]);
+            table.insert(ip((i / 256) as u8, (i % 256) as u8), vec![at]);
         }
-        while table.len() > MAX_LOGIN_IPS {
-            let oldest = table
-                .iter()
-                .min_by_key(|(_, hits)| hits.iter().max().copied())
-                .map(|(addr, _)| *addr)
-                .expect("non-empty table has an oldest entry");
-            table.remove(&oldest);
-        }
+        let newcomer = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 0));
+        count_attempt(
+            &mut table,
+            &newcomer,
+            now,
+            RATE_LIMIT_WINDOW,
+            MAX_LOGIN_FAILURES,
+            MAX_LOGIN_IPS,
+        )
+        .expect("counted");
         assert_eq!(table.len(), MAX_LOGIN_IPS);
-        assert!(!table.contains_key(&ip(0, 0)), "oldest IP is evicted first");
+        assert!(!table.contains_key(&ip(0, 0)), "the oldest IP is evicted");
+        assert!(table.contains_key(&newcomer), "the newcomer is kept");
+    }
+
+    /// Review 0adf3f9, 4: an account at its limit survives a flood of
+    /// one-shot junk emails, and is still refused after it.
+    #[test]
+    fn junk_emails_do_not_evict_an_account_at_its_limit() {
+        let mut table: HashMap<AccountKey, Vec<Instant>> = HashMap::new();
+        let now = Instant::now();
+        let count = |table: &mut HashMap<AccountKey, Vec<Instant>>, email: &str| {
+            count_attempt(
+                table,
+                &account_key(email),
+                now,
+                ACCOUNT_RATE_WINDOW,
+                MAX_ACCOUNT_FAILURES,
+                MAX_LOGIN_ACCOUNTS,
+            )
+        };
+        for _ in 0..MAX_ACCOUNT_FAILURES {
+            count(&mut table, "owner@example.com").expect("under the limit");
+        }
+        for i in 0..MAX_LOGIN_ACCOUNTS {
+            count(&mut table, &format!("junk{i}@example.com")).expect("one each");
+        }
+        assert_eq!(table.len(), MAX_LOGIN_ACCOUNTS);
+        assert!(
+            count(&mut table, "owner@example.com").is_err(),
+            "the owner's account is still refused"
+        );
+    }
+
+    /// Review 0adf3f9, 3: the key is 32 bytes whatever the email's length.
+    #[test]
+    fn a_long_email_is_a_fixed_size_key() {
+        let long = "a".repeat(2 << 20);
+        assert_eq!(account_key(&long).len(), 32);
+        assert_eq!(account_key(" A@B.c "), account_key("a@b.c"));
     }
 }

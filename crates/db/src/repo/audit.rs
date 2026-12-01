@@ -51,6 +51,29 @@ impl<'a> Audit<'a> {
         .map_err(map_db_error)
     }
 
+    /// Addresses (`audit_log.ip`) of the account's logins since `since`,
+    /// newest first, at most `limit`: the login limiter's known addresses.
+    pub async fn login_ips_since(
+        &self,
+        email: &str,
+        since: DateTime<Utc>,
+        limit: i64,
+    ) -> Result<Vec<String>, AppError> {
+        sqlx::query_scalar!(
+            r#"SELECT a.ip AS "ip!"
+             FROM audit_log a JOIN operators o ON o.id = a.operator_id
+             WHERE o.email = $1 AND a.action = 'auth.login' AND a.at > $2
+               AND a.ip IS NOT NULL
+             ORDER BY a.at DESC LIMIT $3"#,
+            email.to_lowercase(),
+            since,
+            limit,
+        )
+        .fetch_all(self.pool)
+        .await
+        .map_err(map_db_error)
+    }
+
     pub async fn list_recent(&self, limit: i64) -> Result<Vec<AuditEntry>, AppError> {
         sqlx::query_as!(
             AuditEntry,

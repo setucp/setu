@@ -414,3 +414,40 @@ async fn symlinks_in_the_backup_directory_are_not_followed() {
     );
     assert_eq!(rec.file.as_deref(), Some("setu-20261010T030100Z.dump"));
 }
+
+/// Review 0adf3f9, 1: `<data_dir>/backups` swapped for a symlink to a
+/// directory that holds a `setu` directory. The run is a recorded failure;
+/// that directory keeps its mode and its files.
+#[tokio::test]
+async fn a_symlinked_backups_directory_is_a_recorded_failure() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tdb = TestDb::new().await;
+    let db = setu_db::Db::new(tdb.pool.clone());
+    let data = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let victim = elsewhere.path().join("setu");
+    std::fs::create_dir(&victim).unwrap();
+    std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for day in 1..=9 {
+        std::fs::write(
+            victim.join(format!("setu-202610{day:02}T030000Z.dump")),
+            b"theirs",
+        )
+        .unwrap();
+    }
+    let before = dumps(&victim);
+    std::os::unix::fs::symlink(elsewhere.path(), data.path().join("backups")).unwrap();
+    let runner = Arc::new(FakeDump {
+        fail: false,
+        seen: Mutex::new(vec![]),
+    });
+    let now = Utc.with_ymd_and_hms(2026, 10, 10, 3, 1, 0).unwrap();
+    let rec = self_backup::run_once(&db, runner.clone(), DB_URL, data.path(), now)
+        .await
+        .unwrap();
+    assert!(rec.last_error.is_some(), "a recorded failure");
+    assert!(runner.seen.lock().unwrap().is_empty(), "pg_dump never ran");
+    assert_eq!(dumps(&victim), before, "nothing written or pruned there");
+    let mode = std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o755);
+}

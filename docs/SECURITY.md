@@ -167,8 +167,18 @@ password).
   reveal count in the same limiter. An unknown client IP shares one
   bucket. Each account (the email as typed, any letter case) also takes
   at most 50 failed logins an hour from all addresses together, then
-  429; one address alone (40 an hour) cannot reach that. At most 4
-  argon2 runs at once; past 32 waiting, a password check answers 429.
+  429; one address alone (40 an hour) cannot reach that. An address (an
+  IPv6 /64) the account logged in from in the last 30 days (`audit_log`)
+  is not counted per account and is not refused by it, so others
+  guessing cannot lock the operator out where they usually log in.
+  Remaining lockout: two or more addresses failing at the account keep
+  it at 429 from any *new* address for as long as they keep at it. The
+  way out is on the host: `systemctl restart setu` empties the in-memory
+  limiter, and `setu operator create` makes another operator. The table
+  keys are SHA-256 digests of the email (32 bytes whatever is sent); past
+  10,000 keys the one with the fewest live failures goes first, so junk
+  emails cannot push out an account near its limit. At most 4 argon2
+  runs at once; past 32 waiting, a password check answers 429.
 - Sessions live in the `sessions` table: the cookie `setu_session`
   carries 32 random bytes, only their SHA-256 is stored; `HttpOnly`,
   `SameSite=Lax`, `Secure` when `public_url` is https; 7 days, sliding.

@@ -36,9 +36,10 @@ fn the_preamble_pins_the_path_and_resets_role_and_timeouts() {
     assert_eq!(
         PIN,
         "SET search_path = pg_catalog, pg_temp;\n\
-         RESET ROLE;\n\
+         SET ROLE NONE;\n\
          SET statement_timeout = 0;\n\
-         SET lock_timeout = 0;\n"
+         SET lock_timeout = 0;\n\
+         DO $$BEGIN IF current_setting('server_version_num')::int >= 170000 THEN SET transaction_timeout = 0; END IF; END$$;\n"
     );
 }
 

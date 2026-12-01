@@ -97,7 +97,8 @@ pw=$(openssl rand -hex 24)
 # system catalog, and the role and timeouts a site set on its database are
 # reset.
 sudo -u postgres psql -X -q -v ON_ERROR_STOP=1 <<SQL
-SET search_path = pg_catalog, pg_temp; RESET ROLE; SET statement_timeout = 0; SET lock_timeout = 0;
+SET search_path = pg_catalog, pg_temp; SET ROLE NONE; SET statement_timeout = 0; SET lock_timeout = 0;
+DO \$\$BEGIN IF current_setting('server_version_num')::int >= 170000 THEN SET transaction_timeout = 0; END IF; END\$\$;
 \set pw '$pw'
 CREATE ROLE setu_restore_NEW LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
   CONNECTION LIMIT 1 PASSWORD :'pw';
@@ -113,7 +114,8 @@ PGPASSFILE=$pf pg_restore -h 127.0.0.1 -U setu_restore_NEW --clean --if-exists \
 rm -f "$pf"; unset pw
 sudo -u postgres psql -X -q -c 'ALTER ROLE setu_restore_NEW NOLOGIN PASSWORD NULL'
 sudo -u postgres psql -X -q -v ON_ERROR_STOP=1 -d site_NEW \
-  -c 'SET search_path = pg_catalog, pg_temp; RESET ROLE; SET statement_timeout = 0; SET lock_timeout = 0' \
+  -c 'SET search_path = pg_catalog, pg_temp; SET ROLE NONE; SET statement_timeout = 0; SET lock_timeout = 0' \
+  -c "DO \$\$BEGIN IF current_setting('server_version_num')::int >= 170000 THEN SET transaction_timeout = 0; END IF; END\$\$" \
   -c 'SET default_transaction_read_only = off' \
   -c 'REASSIGN OWNED BY setu_restore_NEW TO site_NEW' \
   -c 'DROP OWNED BY setu_restore_NEW' -c 'DROP ROLE setu_restore_NEW'
@@ -217,6 +219,23 @@ publishes any new version, which then appears in each site's Updates
 tab. **Check now** on the Apps page checks at once. Sites are never
 updated on their own, and a version already published is never
 replaced by a check (publish by hand to replace it).
+
+## Locked out of the panel login
+
+Past 50 failed logins for one account in an hour (from two or more
+addresses together) the login answers 429 for that account from every
+address it has not logged in from in the last 30 days; the operator's
+usual address (an IPv6 /64) still logs in. The counter is in memory, so on
+the panel host:
+
+```sh
+sudo systemctl restart setu          # empties the login limiter
+```
+
+If the attack goes on, block its addresses at the proxy or firewall, or log
+in from an address the account used recently. `setu operator create
+--email <new>` (password from `SETU_OPERATOR_PASSWORD` or stdin) makes
+another operator; Setu has no CLI password reset.
 
 ## Aliases and noindex
 

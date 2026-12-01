@@ -244,11 +244,15 @@ fn restore_role_sql(tmp: &str, role: &str) -> String {
 /// create objects in `public` of the `postgres` database). The session is
 /// the superuser again and has no timeouts, whatever a site set on its
 /// database (`ALTER DATABASE ... SET role` or a 1 ms `statement_timeout`
-/// would otherwise make a cleanup fail; review 363518fa6).
+/// would otherwise make a cleanup fail; review 363518fa6). `SET ROLE NONE`,
+/// not `RESET ROLE`: a reset goes back to the role the database's own
+/// settings name (review 0adf3f9, 2). `transaction_timeout` exists from
+/// Postgres 17 only, so it is turned off in a `DO` block on 17 and later.
 pub const SUPERUSER_PREAMBLE: &str = "SET search_path = pg_catalog, pg_temp;\n\
-     RESET ROLE;\n\
+     SET ROLE NONE;\n\
      SET statement_timeout = 0;\n\
-     SET lock_timeout = 0;\n";
+     SET lock_timeout = 0;\n\
+     DO $$BEGIN IF current_setting('server_version_num')::int >= 170000 THEN SET transaction_timeout = 0; END IF; END$$;\n";
 
 /// What [`lock_restore_role_sql`] prints when the restore role exists.
 const RESTORE_ROLE_PRESENT: &str = "setu-restore-role-present";

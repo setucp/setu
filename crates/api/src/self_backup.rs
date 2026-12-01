@@ -104,60 +104,42 @@ pub enum LockError {
     Failed(String),
 }
 
-/// The (uid, gid) a missing `dir` should get: those of its nearest existing
-/// parent. `None` when `dir` exists already (nothing is created).
-fn inherited_owner(dir: &Path) -> Option<(u32, u32)> {
-    use std::os::unix::fs::MetadataExt as _;
-    if dir.exists() {
-        return None;
-    }
-    let parent = dir.ancestors().skip(1).find(|p| p.exists())?;
-    let meta = std::fs::metadata(parent).ok()?;
-    Some((meta.uid(), meta.gid()))
-}
-
 /// Holds the exclusive backup lock until dropped. It is an `flock` on the
 /// backup directory itself (`<data_dir>/backups/setu`), opened read-only, so
 /// it needs no lock file whose owner could differ from the service user
 /// (`setu upgrade` and `sudo setu backup` run as root), and it serialises
 /// the scheduler's dump, `setu backup` and the upgrade's pre-dump whether
 /// they run in one process or in two (#15).
+///
+/// The directory is reached from `data_dir` one level at a time, each
+/// opened `O_DIRECTORY | O_NOFOLLOW` in the one above (review 0adf3f9, 1:
+/// `<data_dir>` and `<data_dir>/backups` belong to `setu`, and root
+/// resolving `backups/setu` by path followed a symlink swapped in at
+/// `backups`). A level this call makes is handed to the owner of the level
+/// above with `fchown` on its handle; the mode is set on the handle. The
+/// dump, the prune and the cleanup all work in [`Self::dir`], so nothing
+/// opens the directory by path again.
 #[derive(Debug)]
 pub struct BackupLock {
-    _dir: std::fs::File,
+    dir: std::fs::File,
 }
 
 impl BackupLock {
     /// The lock, or [`LockError::Busy`] when another dump holds it.
     pub fn acquire(data_dir: &Path) -> Result<Self, LockError> {
-        use std::os::unix::fs::PermissionsExt as _;
-        let dir = backup_dir(data_dir);
-        let owner = inherited_owner(&dir);
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| LockError::Failed(format!("cannot create {}: {e}", dir.display())))?;
-        if let Some((uid, gid)) = owner {
-            // Created by this call (maybe as root): hand every new level to
-            // the owner of the nearest existing parent, so the service user
-            // can still open and lock it. Fails quietly when not root.
-            for d in dir
-                .ancestors()
-                .take_while(|d| d.starts_with(data_dir) && *d != data_dir)
-            {
-                // lchown: a level swapped for a symlink is not followed.
-                let _ = std::os::unix::fs::lchown(d, Some(uid), Some(gid));
-            }
-        }
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        let handle = std::fs::File::open(&dir).map_err(|e| {
-            LockError::Failed(format!("cannot open {} to lock it: {e}", dir.display()))
-        })?;
-        match handle.try_lock() {
-            Ok(()) => Ok(Self { _dir: handle }),
+        let dir = open_backup_dir(data_dir).map_err(LockError::Failed)?;
+        match dir.try_lock() {
+            Ok(()) => Ok(Self { dir }),
             Err(std::fs::TryLockError::WouldBlock) => Err(LockError::Busy),
             Err(std::fs::TryLockError::Error(e)) => Err(LockError::Failed(format!(
                 "cannot take the backup lock: {e}"
             ))),
         }
+    }
+
+    /// The backup directory's handle (the one the lock is on).
+    pub fn dir(&self) -> &std::fs::File {
+        &self.dir
     }
 
     /// [`acquire`](Self::acquire) as an API error: `conflict` ("another
@@ -170,6 +152,66 @@ impl BackupLock {
                 AppError::internal()
             }
         })
+    }
+}
+
+/// `<data_dir>/backups/setu` (see [`backup_dir`]), opened level by level
+/// from `data_dir` without following a symlink, made where missing; mode
+/// 0700 set on the handle.
+fn open_backup_dir(data_dir: &Path) -> Result<std::fs::File, String> {
+    use nix::fcntl::OFlag;
+    use nix::sys::stat::Mode;
+    use std::os::unix::fs::PermissionsExt as _;
+    // `data_dir` itself is the operator's choice (its parent is root's);
+    // only the levels below it are walked by handle.
+    std::fs::create_dir_all(data_dir)
+        .map_err(|e| format!("cannot create {}: {e}", data_dir.display()))?;
+    let top = nix::fcntl::open(
+        data_dir,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("cannot open {}: {e}", data_dir.display()))?;
+    let mut dir = std::fs::File::from(top);
+    for level in ["backups", "setu"] {
+        dir = open_level(&dir, level)
+            .map_err(|e| format!("cannot open {}: {e}", backup_dir(data_dir).display()))?;
+    }
+    dir.set_permissions(std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("cannot restrict {}: {e}", backup_dir(data_dir).display()))?;
+    Ok(dir)
+}
+
+/// `name` in `parent`, a directory and not a symlink; made 0700 when
+/// missing and then, when root, given to `parent`'s owner on its handle.
+fn open_level(parent: &std::fs::File, name: &str) -> Result<std::fs::File, String> {
+    use nix::errno::Errno;
+    use nix::fcntl::OFlag;
+    use nix::sys::stat::Mode;
+    use std::os::unix::fs::MetadataExt as _;
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let open = || nix::fcntl::openat(parent, name, flags, Mode::empty());
+    match open() {
+        Ok(fd) => Ok(std::fs::File::from(fd)),
+        Err(Errno::ENOENT) => {
+            match nix::sys::stat::mkdirat(parent, name, Mode::from_bits_truncate(0o700)) {
+                Ok(()) | Err(Errno::EEXIST) => {}
+                Err(e) => return Err(format!("{name}: {e}")),
+            }
+            let made = std::fs::File::from(open().map_err(|e| format!("{name}: {e}"))?);
+            if nix::unistd::geteuid().is_root() {
+                let up = parent.metadata().map_err(|e| e.to_string())?;
+                let me = made.metadata().map_err(|e| e.to_string())?;
+                if (me.uid(), me.gid()) != (up.uid(), up.gid()) {
+                    // Made by this call as root: the service user must
+                    // still open and lock it.
+                    std::os::unix::fs::fchown(&made, Some(up.uid()), Some(up.gid()))
+                        .map_err(|e| format!("{name}: {e}"))?;
+                }
+            }
+            Ok(made)
+        }
+        Err(e) => Err(format!("{name}: {e}")),
     }
 }
 
@@ -204,13 +246,11 @@ pub async fn run_once(
             return Ok(rec);
         }
     };
-    let _lock = lock;
     let mut rec = load(db).await?;
     rec.last_attempt_at = Some(now);
-    let dir = backup_dir(data_dir);
     let name = format!("setu-{}.dump", now.format("%Y%m%dT%H%M%SZ"));
-    let partial = dir.join(format!("{name}.partial"));
-    let outcome = dump(runner, database_url, &dir, &name).await;
+    let partial = format!("{name}.partial");
+    let outcome = dump(runner, database_url, lock.dir(), &name).await;
     match outcome {
         Ok(size) => {
             rec.last_success_at = Some(now);
@@ -224,10 +264,14 @@ pub async fn run_once(
                 rec.last_outage = None;
                 rec.outage_ended_at = None;
             }
-            prune(&dir);
+            prune(lock.dir());
         }
         Err(e) => {
-            let _ = std::fs::remove_file(&partial);
+            let _ = nix::unistd::unlinkat(
+                lock.dir(),
+                partial.as_str(),
+                nix::unistd::UnlinkatFlags::NoRemoveDir,
+            );
             tracing::error!(error = %e, "control-plane self-backup failed");
             rec.last_error = Some(e);
         }
@@ -240,8 +284,8 @@ pub async fn run_once(
 /// dump's size.
 ///
 /// Root runs this too (`setu upgrade`, `sudo setu backup`), in a directory
-/// the service user owns. So no step resolves a path there (S-M4): the
-/// directory is opened without following a symlink, the file is created
+/// the service user owns. So no step resolves a path there (S-M4): `dir`
+/// is the locked handle from [`open_backup_dir`], the file is created
 /// in it with `O_EXCL | O_NOFOLLOW` and handed to `pg_dump` as stdout (no
 /// `-f`, which `pg_dump` would reopen), handed to the directory's owner
 /// with `fchown` on the open file, and renamed with `renameat`. A rename
@@ -250,34 +294,23 @@ pub async fn run_once(
 async fn dump(
     runner: Arc<dyn Runner + Send + Sync>,
     database_url: &str,
-    dir: &Path,
+    dir_fd: &std::fs::File,
     name: &str,
 ) -> Result<i64, String> {
     use nix::fcntl::{AtFlags, OFlag};
     use nix::sys::stat::Mode;
     use nix::unistd::UnlinkatFlags;
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let dir_fd = nix::fcntl::open(
-        dir,
-        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|e| format!("cannot open {}: {e}", dir.display()))?;
-    let dir_fd = std::fs::File::from(dir_fd);
-    dir_fd
-        .set_permissions(std::fs::Permissions::from_mode(0o700))
-        .map_err(|e| format!("cannot restrict {}: {e}", dir.display()))?;
+    use std::os::unix::fs::MetadataExt as _;
     let owner = dir_fd
         .metadata()
-        .map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+        .map_err(|e| format!("cannot read the backup directory: {e}"))?;
     let inv = pg_dump_invocation(database_url)?;
     let partial = format!("{name}.partial");
     // Created 0600 before pg_dump writes into it. A leftover of the same
     // name is replaced (unlinkat removes a symlink, not its target).
-    let _ = nix::unistd::unlinkat(&dir_fd, partial.as_str(), UnlinkatFlags::NoRemoveDir);
+    let _ = nix::unistd::unlinkat(dir_fd, partial.as_str(), UnlinkatFlags::NoRemoveDir);
     let file = nix::fcntl::openat(
-        &dir_fd,
+        dir_fd,
         partial.as_str(),
         OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
         Mode::from_bits_truncate(0o600),
@@ -301,57 +334,67 @@ async fn dump(
     .await
     .map_err(|_| format!("pg_dump did not finish within {} s", DUMP_TIMEOUT.as_secs()))?
     .map_err(|e| format!("pg_dump task: {e}"))??;
-    nix::fcntl::renameat(&dir_fd, partial.as_str(), &dir_fd, name)
+    nix::fcntl::renameat(dir_fd, partial.as_str(), dir_fd, name)
         .map_err(|e| format!("cannot finish the dump: {e}"))?;
     let meta = kept
         .metadata()
         .map_err(|e| format!("cannot read the dump file: {e}"))?;
-    let moved = nix::sys::stat::fstatat(&dir_fd, name, AtFlags::AT_SYMLINK_NOFOLLOW)
+    let moved = nix::sys::stat::fstatat(dir_fd, name, AtFlags::AT_SYMLINK_NOFOLLOW)
         .map_err(|e| format!("cannot read the dump file: {e}"))?;
     if (moved.st_dev, moved.st_ino) != (meta.dev(), meta.ino()) {
-        let _ = nix::unistd::unlinkat(&dir_fd, name, UnlinkatFlags::NoRemoveDir);
+        let _ = nix::unistd::unlinkat(dir_fd, name, UnlinkatFlags::NoRemoveDir);
         return Err("the dump file was replaced while pg_dump ran".to_string());
     }
     Ok(i64::try_from(meta.len()).unwrap_or(i64::MAX))
 }
 
 /// Keep the newest [`KEEP`] `setu-*.dump` files (names sort by time), and
-/// remove `setu-*.dump.partial` files over [`PARTIAL_MAX_AGE`] old.
-fn prune(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+/// remove `setu-*.dump.partial` files over [`PARTIAL_MAX_AGE`] old. Lists
+/// and removes in `dir` (the locked handle), never by path; an entry's age
+/// is its own (`AT_SYMLINK_NOFOLLOW`).
+fn prune(dir: &std::fs::File) {
+    use nix::fcntl::{AtFlags, OFlag};
+    use nix::sys::stat::Mode;
+    use nix::unistd::UnlinkatFlags;
+    let listing = nix::fcntl::openat(
+        dir,
+        ".",
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .and_then(nix::dir::Dir::from_fd);
+    let Ok(mut listing) = listing else {
         return;
     };
-    let now = std::time::SystemTime::now();
-    let mut dumps: Vec<PathBuf> = Vec::new();
-    for entry in entries.filter_map(Result::ok) {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+    let now = chrono::Utc::now().timestamp();
+    let max_age = i64::try_from(PARTIAL_MAX_AGE.as_secs()).unwrap_or(i64::MAX);
+    let mut dumps: Vec<String> = Vec::new();
+    for entry in listing.iter().filter_map(Result::ok) {
+        let Ok(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
         if !name.starts_with("setu-") {
             continue;
         }
         if name.ends_with(".dump.partial") {
-            let old = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| now.duration_since(t).ok())
-                .is_some_and(|age| age >= PARTIAL_MAX_AGE);
+            let old = nix::sys::stat::fstatat(dir, name.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW)
+                .is_ok_and(|st| now - st.st_mtime >= max_age);
             if old {
-                if let Err(e) = std::fs::remove_file(&path) {
-                    tracing::warn!(error = %e, file = %path.display(), "pruning a partial dump failed");
+                if let Err(e) =
+                    nix::unistd::unlinkat(dir, name.as_str(), UnlinkatFlags::NoRemoveDir)
+                {
+                    tracing::warn!(error = %e, file = %name, "pruning a partial dump failed");
                 }
             }
-        } else if Path::new(name).extension().is_some_and(|e| e == "dump") {
-            dumps.push(path);
+        } else if Path::new(&name).extension().is_some_and(|e| e == "dump") {
+            dumps.push(name);
         }
     }
     dumps.sort();
     let excess = dumps.len().saturating_sub(KEEP);
     for old in dumps.into_iter().take(excess) {
-        if let Err(e) = std::fs::remove_file(&old) {
-            tracing::warn!(error = %e, file = %old.display(), "pruning a self-backup failed");
+        if let Err(e) = nix::unistd::unlinkat(dir, old.as_str(), UnlinkatFlags::NoRemoveDir) {
+            tracing::warn!(error = %e, file = %old, "pruning a self-backup failed");
         }
     }
 }
@@ -497,14 +540,45 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_directory_inherits_its_nearest_parents_owner() {
-        use std::os::unix::fs::MetadataExt as _;
+    fn missing_levels_are_made_0700() {
+        use std::os::unix::fs::PermissionsExt as _;
         let tmp = tempfile::tempdir().unwrap();
-        let meta = std::fs::metadata(tmp.path()).unwrap();
-        let missing = tmp.path().join("backups").join("setu");
-        assert_eq!(inherited_owner(&missing), Some((meta.uid(), meta.gid())));
-        std::fs::create_dir_all(&missing).unwrap();
-        assert_eq!(inherited_owner(&missing), None, "nothing is created");
+        let lock = BackupLock::try_acquire(tmp.path()).unwrap();
+        let meta = std::fs::symlink_metadata(backup_dir(tmp.path())).unwrap();
+        assert!(meta.is_dir());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        assert!(lock.dir().metadata().unwrap().is_dir());
+    }
+
+    /// Review 0adf3f9, 1: a symlink at either level below `data_dir` is
+    /// refused, and the directory it points at is left as it was.
+    #[test]
+    fn a_symlinked_level_is_refused_and_its_target_untouched() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for level in ["backups", "backups/setu"] {
+            let data = tempfile::tempdir().unwrap();
+            let elsewhere = tempfile::tempdir().unwrap();
+            std::fs::create_dir(elsewhere.path().join("setu")).unwrap();
+            std::fs::set_permissions(
+                elsewhere.path().join("setu"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            let target = if level == "backups" {
+                elsewhere.path().to_path_buf()
+            } else {
+                std::fs::create_dir(data.path().join("backups")).unwrap();
+                elsewhere.path().join("setu")
+            };
+            std::os::unix::fs::symlink(&target, data.path().join(level)).unwrap();
+            let err = BackupLock::acquire(data.path()).unwrap_err();
+            assert!(matches!(err, LockError::Failed(_)), "{level}: {err:?}");
+            let mode = std::fs::metadata(elsewhere.path().join("setu"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o755, "{level}: target's mode unchanged");
+        }
     }
 
     #[test]

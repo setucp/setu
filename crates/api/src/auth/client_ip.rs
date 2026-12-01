@@ -91,19 +91,25 @@ impl ClientIp {
     /// guesser cannot take a fresh address for every ten tries (security
     /// review S-M5). An IPv4-mapped address counts as its IPv4 address.
     pub fn limiter_key(&self) -> IpAddr {
-        match self.ip.map(|ip| ip.to_canonical()) {
-            Some(IpAddr::V6(v6)) => {
-                let prefix = u128::from(v6) & !((1u128 << 64) - 1);
-                IpAddr::V6(std::net::Ipv6Addr::from(prefix))
-            }
-            Some(v4) => v4,
-            None => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-        }
+        limiter_key_of(self.ip)
     }
 
     /// The text form for `audit_log.ip`.
     pub fn as_deref(&self) -> Option<&str> {
         self.text.as_deref()
+    }
+}
+
+/// [`ClientIp::limiter_key`] of an address (also of one read back from
+/// `audit_log.ip`).
+pub fn limiter_key_of(ip: Option<IpAddr>) -> IpAddr {
+    match ip.map(|ip| ip.to_canonical()) {
+        Some(IpAddr::V6(v6)) => {
+            let prefix = u128::from(v6) & !((1u128 << 64) - 1);
+            IpAddr::V6(std::net::Ipv6Addr::from(prefix))
+        }
+        Some(v4) => v4,
+        None => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
     }
 }
 

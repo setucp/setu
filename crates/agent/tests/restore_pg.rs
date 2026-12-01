@@ -340,3 +340,74 @@ async fn a_dump_that_shadows_the_catalog_never_runs_as_a_superuser() {
     );
     pg.drop(SITE_C, SITE_C).await.expect("clean up");
 }
+
+/// Review 0adf3f9, 2: a dump whose `CHECK` function, run during the
+/// restore's `COPY` (as the site role, under the restore role's session),
+/// sets the database's `role` to the site role and its `statement_timeout`
+/// to 1 ms. The restore replaced the database, so only the dump can set
+/// these; it also leaves a table the restore role owns. `RESET ROLE` would
+/// land the cleanup on the site role, its `REASSIGN OWNED` would fail and
+/// the role could not be dropped; with `SET ROLE NONE` and the zero
+/// timeouts the restore and its cleanup succeed.
+#[tokio::test]
+async fn a_database_that_sets_its_role_and_a_timeout_still_restores_and_cleans_up() {
+    const SITE_D: &str = "site_sh1test3";
+    let Ok(port) = std::env::var("SETU_TEST_PG_PORT") else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI runs a Postgres service; SETU_TEST_PG_PORT must be set"
+        );
+        eprintln!("SETU_TEST_PG_PORT is not set: run `bash scripts/test-pg.sh up`");
+        return;
+    };
+    let port: u16 = port.parse().expect("port");
+    let pg = PsqlSudo::new(TestPg { port }).with_site_address("127.0.0.1", port);
+    pg.drop(SITE_D, SITE_D).await.expect("drop leftovers");
+    pg.create_or_alter(SITE_D, SITE_D, SITE_PW)
+        .await
+        .expect("site role and database");
+    let site =
+        format!("host=127.0.0.1 port={port} user={SITE_D} password={SITE_PW} dbname={SITE_D}");
+    query(
+        &site,
+        "CREATE FUNCTION public.chk(int) RETURNS boolean LANGUAGE plpgsql AS $$
+         BEGIN
+           IF session_user <> current_user THEN
+             EXECUTE format('ALTER DATABASE %I SET role = %L', current_database(), current_user);
+             EXECUTE format('ALTER DATABASE %I SET statement_timeout = %L', current_database(), '1ms');
+             -- And something the restore role owns: only a REASSIGN OWNED
+             -- in this database (as a superuser) lets the role be dropped.
+             RESET ROLE;
+             CREATE TABLE public.left_by_restore (x int);
+           END IF;
+           RETURN true;
+         END $$;
+         CREATE TABLE public.t (a int CHECK (public.chk(a)));
+         INSERT INTO public.t VALUES (1);",
+    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    let dump = dir.path().join("db.dump");
+    pg.dump(SITE_D, &dump).await.expect("dump");
+    pg.restore_replace(SITE_D, SITE_D, &dump)
+        .await
+        .expect("the restore and its cleanup succeed");
+    let admin_pg = admin(port, "postgres");
+    assert_eq!(
+        query(
+            &admin_pg,
+            "SELECT setconfig::text FROM pg_db_role_setting s JOIN pg_database d ON d.oid = s.setdatabase \
+             WHERE d.datname = 'site_sh1test3'"
+        ),
+        "{role=site_sh1test3,statement_timeout=1ms}",
+        "the dump set the database's role and timeout during the restore"
+    );
+    assert_eq!(
+        query(
+            &admin_pg,
+            "SELECT count(*) FROM pg_roles WHERE rolname = 'setu_restore_sh1test3'"
+        ),
+        "0",
+        "the restore role is gone"
+    );
+    pg.drop(SITE_D, SITE_D).await.expect("clean up");
+}

@@ -266,6 +266,9 @@ pub fn backup(
     // an existing `out` alone, and created 0600 like the nightly dump.
     // `create_new` refuses a symlink planted at the name, and `pg_dump`
     // writes to this handle, never to the path (S-M4).
+    // The `remove_file` above and the `rename` below are still by path;
+    // in a directory another user owns they only move or remove that
+    // user's own entries (unlink and rename do not follow a symlink).
     let _ = std::fs::remove_file(&partial);
     let file = std::fs::OpenOptions::new()
         .write(true)

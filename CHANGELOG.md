@@ -29,9 +29,11 @@ matching the tag.
   database was replaced, also in the automatic restore after a failed
   update. OPERATIONS.md ("Restore") has the manual way out.
 - **Every superuser script resets what a site set on its database**
-  (review of S-H1): after the `search_path` pin it runs `RESET ROLE` and
-  turns off `statement_timeout` and `lock_timeout`, so an `ALTER DATABASE
-  ... SET role` or a 1 ms timeout cannot make the restore cleanup fail.
+  (review of S-H1): after the `search_path` pin it runs `SET ROLE NONE`
+  (`RESET ROLE` would go back to a role the database's settings name) and
+  turns off `statement_timeout`, `lock_timeout` and, on Postgres 17 and
+  later, `transaction_timeout`, so an `ALTER DATABASE ... SET role` or a
+  1 ms timeout cannot make the restore cleanup fail.
   The install's `REVOKE CONNECT` script and the manual restore steps in
   OPERATIONS.md start the same way.
 - **`setu agent doctor` warns when the server's Postgres is below 17.6,
@@ -44,6 +46,12 @@ matching the tag.
   logins an hour from all addresses together; at most 4 argon2 runs go
   at once and more than 32 waiting answer 429 (before, concurrent logins
   could hold the blocking pool's 512 threads, ~9.7 GiB).
+  An address (an IPv6 /64) the account logged in from in the last 30
+  days is exempt from the account limit, so others cannot lock the
+  operator out there; the account table is keyed by a SHA-256 digest of
+  the email (a 2 MB email no longer takes 2 MB) and, when full, evicts
+  the key with the fewest failures first (one-shot junk emails can no
+  longer push out an account near its limit).
 - **`setu upgrade` and `sudo setu backup` no longer follow a symlink in
   the backup directory (S-M4, medium).** Root dumped the control plane
   into `<data_dir>/backups/setu`, which `setu` owns, then `chown`ed the
@@ -53,7 +61,12 @@ matching the tag.
   created in an open directory handle with `O_EXCL | O_NOFOLLOW`,
   written by `pg_dump` to stdout (no `-f`), handed to the directory's
   owner with `fchown` and renamed with `renameat`; a dump whose name was
-  swapped while it ran fails and is removed.
+  swapped while it ran fails and is removed. The directory itself is
+  reached from `data_dir` one level at a time (`openat` with
+  `O_NOFOLLOW`, `mkdirat` and `fchown` for a level it makes), and the
+  lock, the prune and the cleanup use that handle, so a symlink at
+  `backups` or `backups/setu` is a recorded failure, not a path into
+  another directory.
 
 ### Fixed
 
