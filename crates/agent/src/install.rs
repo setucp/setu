@@ -550,7 +550,8 @@ async fn ensure_dirs(sys: &dyn SystemCommands) -> Result<(), InstallError> {
 
 /// SQL piped to `psql` as `postgres` on a fresh box (spec §4 Postgres):
 /// the `postgres` database always, the control plane's `setu` database
-/// when it exists (single-node install).
+/// when it exists (single-node install). Sent after
+/// [`crate::postgres::SUPERUSER_PREAMBLE`], like every superuser script.
 pub const REVOKE_SQL: &str = "REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;\n\
 SELECT 'REVOKE CONNECT ON DATABASE setu FROM PUBLIC' \
 WHERE EXISTS (SELECT 1 FROM pg_database WHERE datname = 'setu')\\gexec\n";
@@ -575,7 +576,7 @@ async fn ensure_postgres() -> Result<(), InstallError> {
         .map_err(|e| InstallError::Step("postgres revoke", e.to_string()))?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
-            .write_all(REVOKE_SQL.as_bytes())
+            .write_all(format!("{}{REVOKE_SQL}", crate::postgres::SUPERUSER_PREAMBLE).as_bytes())
             .await
             .map_err(|e| InstallError::Step("postgres revoke", e.to_string()))?;
     }

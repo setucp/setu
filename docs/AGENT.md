@@ -153,7 +153,7 @@ autosave gets its routes back (e2e assertion 14).
 ## `doctor`
 
 `setu agent doctor` prints one row per check and exits 1 on any
-failure:
+failure. A `WARN` row is printed but does not fail it:
 
 | Row | Check |
 |---|---|
@@ -166,6 +166,7 @@ failure:
 | `caddy-tcp-2019` | nothing listens on `127.0.0.1:2019` |
 | `nftables` | `nft list table inet setu` |
 | `postgres` | `sudo -n -u postgres psql -X -c 'select 1'` (peer auth) |
+| `postgres-version` | WARN below 17.6, 16.10, 15.14, 14.19 or 13.22 (CVE-2025-8714 and CVE-2025-8715: object names carried by `pg_dump` into a restore), on a major older than 13, or when `SHOW server_version_num` cannot be read |
 | `state-file` | `state.json` loads |
 | `server-token` | `agent.toml` holds a token |
 | `control-plane` | `GET <control_plane>/healthz` answers 2xx |

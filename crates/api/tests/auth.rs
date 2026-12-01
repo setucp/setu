@@ -266,6 +266,105 @@ async fn login_rate_limited_after_10_per_ip() {
     );
 }
 
+/// S-M5: an IPv6 client counts by its /64, so ten tries from ten addresses
+/// of one /64 use up its budget; another /64 is not limited.
+#[tokio::test]
+async fn ipv6_clients_are_limited_per_64() {
+    let tdb = TestDb::new().await;
+    let srv = TestServer::spawn(tdb, FakeAgent::new()).await;
+    let op = srv
+        .create_operator("owner", "correct-horse-1", "owner")
+        .await;
+    let login = |ip: String, password: &'static str| {
+        new_client()
+            .post(srv.url("/api/v1/auth/login"))
+            .header("x-forwarded-for", ip)
+            .json(&json!({"email": op.email, "password": password}))
+            .send()
+    };
+    for i in 1..=10 {
+        let resp = login(format!("2001:db8:5:6::{i:x}"), "wrong-password")
+            .await
+            .expect("login");
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED, "try {i}");
+    }
+    let limited = login("2001:db8:5:6:ffff::b".into(), "correct-horse-1")
+        .await
+        .expect("login");
+    assert_eq!(
+        limited.status(),
+        reqwest::StatusCode::TOO_MANY_REQUESTS,
+        "the 11th address of the /64 is 429"
+    );
+    let other = login("2001:db8:5:7::1".into(), "correct-horse-1")
+        .await
+        .expect("login");
+    assert_eq!(
+        other.status(),
+        reqwest::StatusCode::OK,
+        "another /64 is not"
+    );
+}
+
+/// S-M5: an account takes 50 failures an hour from any address, then 429,
+/// whichever address asks; a refused try costs the address nothing, and a
+/// different account is not affected.
+#[tokio::test]
+async fn an_account_is_limited_across_addresses() {
+    let tdb = TestDb::new().await;
+    let srv = TestServer::spawn(tdb, FakeAgent::new()).await;
+    let op = srv
+        .create_operator("owner", "correct-horse-1", "owner")
+        .await;
+    let login = |ip: String, email: String, password: &'static str| {
+        new_client()
+            .post(srv.url("/api/v1/auth/login"))
+            .header("x-forwarded-for", ip)
+            .json(&json!({"email": email, "password": password}))
+            .send()
+    };
+    // Five addresses, ten failures each: none of them hits its own limit.
+    for a in 1..=5u8 {
+        for i in 1..=10 {
+            let resp = login(
+                format!("198.51.100.{a}"),
+                op.email.clone(),
+                "wrong-password",
+            )
+            .await
+            .expect("login");
+            assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED, "{a}/{i}");
+        }
+    }
+    assert_eq!(srv.state.account_attempts(&op.email).await, 50);
+    let limited = login(
+        "198.51.100.9".into(),
+        op.email.to_uppercase(),
+        "correct-horse-1",
+    )
+    .await
+    .expect("login");
+    assert_eq!(
+        limited.status(),
+        reqwest::StatusCode::TOO_MANY_REQUESTS,
+        "the account is limited from a fresh address, in any letter case"
+    );
+    let ip: std::net::IpAddr = "198.51.100.9".parse().expect("ip");
+    assert_eq!(
+        srv.state.login_attempts(ip).await,
+        0,
+        "not charged to the address"
+    );
+    let unknown = login("198.51.100.9".into(), "nobody@example.com".into(), "x")
+        .await
+        .expect("login");
+    assert_eq!(
+        unknown.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "other accounts are not"
+    );
+}
+
 async fn audit_ip_of_login(srv: &TestServer, email: &str) -> Option<String> {
     srv.db
         .audit()

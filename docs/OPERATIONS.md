@@ -93,7 +93,11 @@ systemctl stop setu-site@NEW
 # pg_restore from a 0600 password file.
 umask 077
 pw=$(openssl rand -hex 24)
+# Every superuser session starts like the agent's: names resolve in the
+# system catalog, and the role and timeouts a site set on its database are
+# reset.
 sudo -u postgres psql -X -q -v ON_ERROR_STOP=1 <<SQL
+SET search_path = pg_catalog, pg_temp; RESET ROLE; SET statement_timeout = 0; SET lock_timeout = 0;
 \set pw '$pw'
 CREATE ROLE setu_restore_NEW LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
   CONNECTION LIMIT 1 PASSWORD :'pw';
@@ -108,7 +112,9 @@ PGPASSFILE=$pf pg_restore -h 127.0.0.1 -U setu_restore_NEW --clean --if-exists \
 # Run the rest whether or not pg_restore succeeded: the role goes.
 rm -f "$pf"; unset pw
 sudo -u postgres psql -X -q -c 'ALTER ROLE setu_restore_NEW NOLOGIN PASSWORD NULL'
-sudo -u postgres psql -X -q -d site_NEW -c 'SET default_transaction_read_only = off' \
+sudo -u postgres psql -X -q -v ON_ERROR_STOP=1 -d site_NEW \
+  -c 'SET search_path = pg_catalog, pg_temp; RESET ROLE; SET statement_timeout = 0; SET lock_timeout = 0' \
+  -c 'SET default_transaction_read_only = off' \
   -c 'REASSIGN OWNED BY setu_restore_NEW TO site_NEW' \
   -c 'DROP OWNED BY setu_restore_NEW' -c 'DROP ROLE setu_restore_NEW'
 # dirs: unpack into /srv/setu/sites/NEW/data/ and give them to the site user

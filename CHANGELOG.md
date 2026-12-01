@@ -28,6 +28,22 @@ matching the tag.
   hand, an event trigger, a subscription): `pg_restore` fails after the
   database was replaced, also in the automatic restore after a failed
   update. OPERATIONS.md ("Restore") has the manual way out.
+- **Every superuser script resets what a site set on its database**
+  (review of S-H1): after the `search_path` pin it runs `RESET ROLE` and
+  turns off `statement_timeout` and `lock_timeout`, so an `ALTER DATABASE
+  ... SET role` or a 1 ms timeout cannot make the restore cleanup fail.
+  The install's `REVOKE CONNECT` script and the manual restore steps in
+  OPERATIONS.md start the same way.
+- **`setu agent doctor` warns when the server's Postgres is below 17.6,
+  16.10, 15.14, 14.19 or 13.22** (CVE-2025-8714, CVE-2025-8715: object
+  names `pg_dump` carries into a restore). The new `postgres-version` row
+  prints `WARN` and does not fail `doctor`.
+- **The login limiter holds against IPv6 clients and rotating addresses
+  (S-M5, medium).** An IPv6 client is counted by its /64 (each address
+  got its own 10 tries before); each account takes at most 50 failed
+  logins an hour from all addresses together; at most 4 argon2 runs go
+  at once and more than 32 waiting answer 429 (before, concurrent logins
+  could hold the blocking pool's 512 threads, ~9.7 GiB).
 
 ### Fixed
 

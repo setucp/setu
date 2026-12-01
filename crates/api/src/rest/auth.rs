@@ -60,7 +60,9 @@ impl OperatorOut {
 /// Log in: verify the argon2id hash, start a fresh session (a new random
 /// cookie, never the one the request carried: fixation guard) and return
 /// the operator. Failures count per client IP (spec §7, behind Caddy or a
-/// trusted proxy the forwarded address): 10 within 15 minutes → 429.
+/// trusted proxy the forwarded address; an IPv6 client by its /64): 10
+/// within 15 minutes → 429; and per account from any address: 50 within
+/// an hour → 429 (S-M5).
 #[utoipa::path(
     post,
     path = "/api/v1/auth/login",
@@ -81,6 +83,12 @@ pub async fn login(
     let key = ip.limiter_key();
     // Counted before the verify, under the limiter's lock (I4).
     state.begin_login_attempt(key).await?;
+    // And per account, from any address (S-M5). A refusal here takes the
+    // address's count back: the password was not tried.
+    if let Err(e) = state.begin_account_attempt(&body.email).await {
+        state.forgive_login_attempt(key).await;
+        return Err(e);
+    }
     tracing::debug!("login attempt for {:?}", body.email);
 
     let fail = || AppError::unauthorized("invalid email or password");
@@ -98,7 +106,7 @@ pub async fn login(
         return Err(fail());
     }
 
-    state.clear_login_failures(key).await;
+    state.clear_login_failures(key, &body.email).await;
     // A session the browser already held ends here.
     if let Some(old) = session.cookie() {
         state.db.sessions().destroy(old).await?;

@@ -163,8 +163,12 @@ password).
 - Passwords are argon2id. An unknown email is verified against a dummy
   hash, so its timing and its 401 match a wrong password.
 - Login rate limit: 10 failures per client IP per 15 minutes → 429
-  `rate_limited`. Wrong passwords on reveal count in the same limiter.
-  An unknown client IP shares one bucket.
+  `rate_limited`; an IPv6 client counts by its /64. Wrong passwords on
+  reveal count in the same limiter. An unknown client IP shares one
+  bucket. Each account (the email as typed, any letter case) also takes
+  at most 50 failed logins an hour from all addresses together, then
+  429; one address alone (40 an hour) cannot reach that. At most 4
+  argon2 runs at once; past 32 waiting, a password check answers 429.
 - Sessions live in the `sessions` table: the cookie `setu_session`
   carries 32 random bytes, only their SHA-256 is stored; `HttpOnly`,
   `SameSite=Lax`, `Secure` when `public_url` is https; 7 days, sliding.

@@ -19,6 +19,14 @@ const RATE_LIMIT_WINDOW: Duration = Duration::from_mins(15);
 /// Hard cap on tracked IPs so a distributed scan cannot grow the map
 /// without bound; the oldest entry is evicted first.
 const MAX_LOGIN_IPS: usize = 10_000;
+/// Failed logins per account (email) within [`ACCOUNT_RATE_WINDOW`], from
+/// any address (security review S-M5): a guesser rotating addresses gets
+/// this many tries an hour, not ten per address. High enough that one
+/// address (10 per 15 minutes) cannot reach it alone.
+const MAX_ACCOUNT_FAILURES: usize = 50;
+const ACCOUNT_RATE_WINDOW: Duration = Duration::from_hours(1);
+/// Hard cap on tracked accounts, same eviction policy as the IP table.
+const MAX_LOGIN_ACCOUNTS: usize = 10_000;
 /// Long-poll ceiling per server on `GET /agent/v1/commands` (spec §7).
 /// A well-behaved agent holds one `?wait=30` request open at a time
 /// (~2 polls/min); 600/min only bites a spinning client, which gets 429.
@@ -45,6 +53,7 @@ pub struct AppState {
     /// Looks domains up for the pre-check (tests swap in a fake).
     pub resolver: Arc<dyn crate::dns::DomainResolver>,
     login_failures: Arc<tokio::sync::Mutex<HashMap<IpAddr, Vec<Instant>>>>,
+    account_failures: Arc<tokio::sync::Mutex<HashMap<String, Vec<Instant>>>>,
     agent_polls: Arc<tokio::sync::Mutex<HashMap<String, Vec<Instant>>>>,
     agent_poll_limit: usize,
 }
@@ -83,6 +92,7 @@ impl AppState {
             fetcher: Arc::new(crate::follow::HttpFetcher),
             resolver: Arc::new(crate::dns::SystemResolver::default()),
             login_failures: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            account_failures: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             agent_polls: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             agent_poll_limit: MAX_AGENT_POLLS,
         }
@@ -120,34 +130,42 @@ impl AppState {
     /// and evicts the oldest IP past [`MAX_LOGIN_IPS`].
     pub async fn begin_login_attempt(&self, ip: IpAddr) -> Result<(), AppError> {
         let mut table = self.login_failures.lock().await;
-        let now = Instant::now();
-        prune_login_table(&mut table, now);
-        let entry = table.entry(ip).or_default();
-        if entry.len() >= MAX_LOGIN_FAILURES {
-            return Err(AppError::rate_limited(
-                "too many failed login attempts; try again later",
-            ));
-        }
-        entry.push(now);
-        while table.len() > MAX_LOGIN_IPS {
-            let oldest = table
-                .iter()
-                .min_by_key(|(_, hits)| hits.iter().max().copied())
-                .map(|(addr, _)| *addr);
-            match oldest {
-                Some(addr) => {
-                    table.remove(&addr);
-                }
-                None => break,
-            }
-        }
-        Ok(())
+        count_attempt(
+            &mut table,
+            ip,
+            Instant::now(),
+            RATE_LIMIT_WINDOW,
+            MAX_LOGIN_FAILURES,
+            MAX_LOGIN_IPS,
+        )
     }
 
-    /// Forget failures after a successful login.
-    pub async fn clear_login_failures(&self, ip: IpAddr) {
-        let mut table = self.login_failures.lock().await;
-        table.remove(&ip);
+    /// Count one login attempt for the account, from any address, the
+    /// same way as [`Self::begin_login_attempt`]: at
+    /// [`MAX_ACCOUNT_FAILURES`] inside [`ACCOUNT_RATE_WINDOW`] the attempt
+    /// is rejected with 429 (S-M5). The key is the email as typed, trimmed
+    /// and lowercased, whether or not the account exists, so the answer
+    /// does not tell which emails are operators.
+    pub async fn begin_account_attempt(&self, email: &str) -> Result<(), AppError> {
+        let mut table = self.account_failures.lock().await;
+        count_attempt(
+            &mut table,
+            account_key(email),
+            Instant::now(),
+            ACCOUNT_RATE_WINDOW,
+            MAX_ACCOUNT_FAILURES,
+            MAX_LOGIN_ACCOUNTS,
+        )
+    }
+
+    /// Forget failures after a successful login: the address's and the
+    /// account's.
+    pub async fn clear_login_failures(&self, ip: IpAddr, email: &str) {
+        self.login_failures.lock().await.remove(&ip);
+        self.account_failures
+            .lock()
+            .await
+            .remove(&account_key(email));
     }
 
     /// Take back the newest counted attempt after a successful re-auth
@@ -166,8 +184,15 @@ impl AppState {
     /// Attempts currently counted for the IP (tests, diagnostics).
     pub async fn login_attempts(&self, ip: IpAddr) -> usize {
         let mut table = self.login_failures.lock().await;
-        prune_login_table(&mut table, Instant::now());
+        prune_table(&mut table, Instant::now(), RATE_LIMIT_WINDOW);
         table.get(&ip).map_or(0, Vec::len)
+    }
+
+    /// Attempts currently counted for the account (tests, diagnostics).
+    pub async fn account_attempts(&self, email: &str) -> usize {
+        let mut table = self.account_failures.lock().await;
+        prune_table(&mut table, Instant::now(), ACCOUNT_RATE_WINDOW);
+        table.get(&account_key(email)).map_or(0, Vec::len)
     }
 
     /// Count one `GET /agent/v1/commands` poll for the server, rejecting
@@ -204,11 +229,50 @@ impl AppState {
 
 /// Drop timestamps outside the rate-limit window, then drop IPs with no
 /// live timestamps, so the table cannot accumulate dead entries.
-fn prune_login_table(table: &mut HashMap<IpAddr, Vec<Instant>>, now: Instant) {
+fn prune_table<K>(table: &mut HashMap<K, Vec<Instant>>, now: Instant, window: Duration) {
     table.retain(|_, hits| {
-        hits.retain(|t| now.duration_since(*t) < RATE_LIMIT_WINDOW);
+        hits.retain(|t| now.duration_since(*t) < window);
         !hits.is_empty()
     });
+}
+
+/// The check-and-record step of the login limiters: prune, refuse at
+/// `limit` hits inside `window` (not counted), else record `now` and evict
+/// the key whose newest hit is oldest past `cap` keys.
+fn count_attempt<K: std::hash::Hash + Eq + Clone>(
+    table: &mut HashMap<K, Vec<Instant>>,
+    key: K,
+    now: Instant,
+    window: Duration,
+    limit: usize,
+    cap: usize,
+) -> Result<(), AppError> {
+    prune_table(table, now, window);
+    let entry = table.entry(key).or_default();
+    if entry.len() >= limit {
+        return Err(AppError::rate_limited(
+            "too many failed login attempts; try again later",
+        ));
+    }
+    entry.push(now);
+    while table.len() > cap {
+        let oldest = table
+            .iter()
+            .min_by_key(|(_, hits)| hits.iter().max().copied())
+            .map(|(k, _)| k.clone());
+        match oldest {
+            Some(k) => {
+                table.remove(&k);
+            }
+            None => break,
+        }
+    }
+    Ok(())
+}
+
+/// The account limiter's key.
+fn account_key(email: &str) -> String {
+    email.trim().to_lowercase()
 }
 
 /// Same pruning for the per-server agent poll table (1-minute window).
@@ -229,6 +293,57 @@ mod tests {
     }
 
     #[test]
+    fn the_account_limit_refuses_without_counting_and_keys_by_lowercase_email() {
+        let mut table: HashMap<String, Vec<Instant>> = HashMap::new();
+        let now = Instant::now();
+        for _ in 0..MAX_ACCOUNT_FAILURES {
+            count_attempt(
+                &mut table,
+                account_key(" Owner@Example.com "),
+                now,
+                ACCOUNT_RATE_WINDOW,
+                MAX_ACCOUNT_FAILURES,
+                MAX_LOGIN_ACCOUNTS,
+            )
+            .expect("under the limit");
+        }
+        let refused = count_attempt(
+            &mut table,
+            account_key("owner@example.com"),
+            now,
+            ACCOUNT_RATE_WINDOW,
+            MAX_ACCOUNT_FAILURES,
+            MAX_LOGIN_ACCOUNTS,
+        );
+        assert!(refused.is_err(), "the 51st attempt is refused");
+        assert_eq!(
+            table.get("owner@example.com").map(Vec::len),
+            Some(MAX_ACCOUNT_FAILURES),
+            "a refused attempt is not counted"
+        );
+        // An hour later the account is free again.
+        let later = now + ACCOUNT_RATE_WINDOW;
+        assert!(count_attempt(
+            &mut table,
+            account_key("owner@example.com"),
+            later,
+            ACCOUNT_RATE_WINDOW,
+            MAX_ACCOUNT_FAILURES,
+            MAX_LOGIN_ACCOUNTS,
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn one_address_cannot_lock_an_account_alone() {
+        // 10 per 15 minutes from one address is 40 an hour, below 50.
+        let per_hour = MAX_LOGIN_FAILURES
+            * usize::try_from(ACCOUNT_RATE_WINDOW.as_secs() / RATE_LIMIT_WINDOW.as_secs())
+                .expect("small");
+        assert!(per_hour < MAX_ACCOUNT_FAILURES, "{per_hour}");
+    }
+
+    #[test]
     fn prune_drops_expired_hits_and_empty_ips() {
         let mut table: HashMap<IpAddr, Vec<Instant>> = HashMap::new();
         let now = Instant::now();
@@ -237,7 +352,7 @@ mod tests {
             .unwrap_or_else(|| now.checked_sub(Duration::from_secs(1)).unwrap());
         table.insert(ip(0, 1), vec![old]);
         table.insert(ip(0, 2), vec![old, now]);
-        prune_login_table(&mut table, now);
+        prune_table(&mut table, now, RATE_LIMIT_WINDOW);
         assert!(!table.contains_key(&ip(0, 1)), "expired-only IP is dropped");
         assert_eq!(
             table.get(&ip(0, 2)).map(Vec::len),

@@ -29,7 +29,48 @@ pub const SITE_TEMPLATE_PATH: &str = "/etc/systemd/system/setu-site@.service";
 pub struct DoctorRow {
     pub name: &'static str,
     pub ok: bool,
+    /// A row that is not ok prints `WARN` and does not fail `doctor`.
+    pub warn_only: bool,
     pub detail: String,
+}
+
+/// The first minor release of each Postgres major that fixes CVE-2025-8714
+/// and CVE-2025-8715 (newline injection in object names that `pg_dump`
+/// carries into a restore; security review S-H1, fix item 3).
+const POSTGRES_FIXED_MINOR: [(u32, u32); 5] = [(17, 6), (16, 10), (15, 14), (14, 19), (13, 22)];
+
+/// The `postgres-version` row from `SHOW server_version_num` (`170006` is
+/// 17.6): ok from the fixed minor of its major on, and on any major newer
+/// than the table; a warning below it, on an older major, or when the
+/// number cannot be read.
+pub fn postgres_version_check(server_version_num: Option<&str>) -> (bool, String) {
+    let Some(num) = server_version_num.and_then(|s| s.trim().parse::<u32>().ok()) else {
+        return (false, "cannot read server_version_num".to_string());
+    };
+    let (major, minor) = (num / 10_000, num % 10_000);
+    let newest = POSTGRES_FIXED_MINOR[0].0;
+    let fixed = POSTGRES_FIXED_MINOR
+        .iter()
+        .find(|(m, _)| *m == major)
+        .map(|(_, f)| *f);
+    match fixed {
+        _ if major > newest => (true, format!("Postgres {major}.{minor}")),
+        Some(f) if minor >= f => (true, format!("Postgres {major}.{minor} (>= {major}.{f})")),
+        Some(f) => (
+            false,
+            format!(
+                "Postgres {major}.{minor}: upgrade to {major}.{f} or later \
+                 (CVE-2025-8714, CVE-2025-8715 affect restores)"
+            ),
+        ),
+        None => (
+            false,
+            format!(
+                "Postgres {major}.{minor}: unsupported major; upgrade \
+                 (CVE-2025-8714, CVE-2025-8715 affect restores)"
+            ),
+        ),
+    }
 }
 
 /// Owner, group and mode of a path (not following a final symlink).
@@ -138,6 +179,7 @@ pub async fn doctor_rows(
         rows.push(DoctorRow {
             name,
             ok,
+            warn_only: false,
             detail: detail.to_string(),
         });
     };
@@ -209,6 +251,24 @@ pub async fn doctor_rows(
         .is_ok(),
         "peer auth: sudo -n -u postgres psql",
     );
+    let version = sys
+        .run(
+            "sudo",
+            &[
+                "-n",
+                "-u",
+                "postgres",
+                "psql",
+                "-X",
+                "-At",
+                "-c",
+                "SHOW server_version_num",
+            ],
+        )
+        .await
+        .ok();
+    let (version_ok, version_detail) = postgres_version_check(version.as_deref());
+    row("postgres-version", version_ok, &version_detail);
     row(
         "state-file",
         crate::state::State::load(&config.state_path).is_ok(),
@@ -228,6 +288,10 @@ pub async fn doctor_rows(
         probe.control_plane_ok(config).await,
         &format!("{}/healthz", config.base_url()),
     );
+    // An old minor is for the operator to schedule, not a broken install.
+    for r in &mut rows {
+        r.warn_only = r.name == "postgres-version";
+    }
     rows
 }
 
@@ -244,13 +308,13 @@ pub async fn doctor(config_path: Option<&Path>) -> Result<(), InstallError> {
     .await;
     let mut failures = 0;
     for r in &rows {
-        println!(
-            "{:<16} {:<4} {}",
-            r.name,
-            if r.ok { "ok" } else { "FAIL" },
-            r.detail
-        );
-        if !r.ok {
+        let status = match (r.ok, r.warn_only) {
+            (true, _) => "ok",
+            (false, true) => "WARN",
+            (false, false) => "FAIL",
+        };
+        println!("{:<16} {:<4} {}", r.name, status, r.detail);
+        if !r.ok && !r.warn_only {
             failures += 1;
         }
     }
@@ -275,6 +339,8 @@ mod tests {
     #[derive(Default)]
     struct Sys {
         fail: Vec<&'static str>,
+        /// stdout of a command line, by prefix; empty otherwise.
+        out: Vec<(&'static str, &'static str)>,
         calls: Mutex<Vec<String>>,
     }
 
@@ -289,7 +355,12 @@ mod tests {
             if self.fail.iter().any(|p| line.starts_with(p)) {
                 anyhow::bail!("failed: {line}");
             }
-            Ok(String::new())
+            Ok(self
+                .out
+                .iter()
+                .find(|(p, _)| line.starts_with(p))
+                .map(|(_, o)| (*o).to_string())
+                .unwrap_or_default())
         }
     }
 
@@ -339,7 +410,7 @@ mod tests {
         }
     }
 
-    const NAMES: [&str; 13] = [
+    const NAMES: [&str; 14] = [
         "helper",
         "distro",
         "sudoers",
@@ -350,6 +421,7 @@ mod tests {
         "caddy-tcp-2019",
         "nftables",
         "postgres",
+        "postgres-version",
         "state-file",
         "server-token",
         "control-plane",
@@ -363,7 +435,10 @@ mod tests {
             server_token: "t".into(),
             ..AgentConfig::default()
         };
-        let sys = Sys::default();
+        let sys = Sys {
+            out: vec![(VERSION_LINE, "170006\n")],
+            ..Sys::default()
+        };
         let caddy = FakeCaddy::new();
         let rows = doctor_rows(&config, &sys, &caddy, &healthy()).await;
         let names: Vec<&str> = rows.iter().map(|r| r.name).collect();
@@ -375,6 +450,7 @@ mod tests {
             "systemctl is-active --quiet caddy-api.service",
             "nft list table inet setu",
             "sudo -n -u postgres psql -X -c select 1",
+            VERSION_LINE,
         ] {
             assert!(calls.contains(&want.to_string()), "{want}: {calls:?}");
         }
@@ -401,6 +477,47 @@ mod tests {
         let rows = doctor_rows(&config, &sys, &caddy, &probe).await;
         let failed: Vec<&str> = rows.iter().filter(|r| !r.ok).map(|r| r.name).collect();
         assert_eq!(failed, NAMES, "{rows:?}");
+        let warned: Vec<&str> = rows
+            .iter()
+            .filter(|r| r.warn_only)
+            .map(|r| r.name)
+            .collect();
+        assert_eq!(warned, ["postgres-version"]);
+    }
+
+    const VERSION_LINE: &str = "sudo -n -u postgres psql -X -At -c SHOW server_version_num";
+
+    #[test]
+    fn postgres_below_the_cve_fix_minor_warns() {
+        for (num, ok) in [
+            ("180001", true),
+            ("170006", true),
+            ("170005", false),
+            ("160010", true),
+            ("160009", false),
+            ("150014", true),
+            ("150013", false),
+            ("140019", true),
+            ("140018", false),
+            ("130022", true),
+            ("130021", false),
+            ("120022", false),
+        ] {
+            let (got, detail) = postgres_version_check(Some(num));
+            assert_eq!(got, ok, "{num}: {detail}");
+        }
+        let (ok, detail) = postgres_version_check(Some("160009\n"));
+        assert!(!ok);
+        assert_eq!(
+            detail,
+            "Postgres 16.9: upgrade to 16.10 or later (CVE-2025-8714, CVE-2025-8715 affect restores)"
+        );
+        assert_eq!(
+            postgres_version_check(Some("170006\n")).1,
+            "Postgres 17.6 (>= 17.6)"
+        );
+        assert!(!postgres_version_check(None).0);
+        assert!(!postgres_version_check(Some("17.6")).0);
     }
 
     #[test]

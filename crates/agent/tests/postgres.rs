@@ -27,8 +27,20 @@ fn stdin(call: &(Vec<String>, Vec<u8>)) -> String {
     String::from_utf8(call.1.clone()).expect("utf8 stdin")
 }
 
-/// Every superuser script starts with this (review b6a23a6, 1).
-const PIN: &str = "SET search_path = pg_catalog, pg_temp;\n";
+/// Every superuser script starts with this (review b6a23a6, 1; review
+/// 363518fa6: the role and timeouts a site set on its database are reset).
+const PIN: &str = setu_agent::postgres::SUPERUSER_PREAMBLE;
+
+#[test]
+fn the_preamble_pins_the_path_and_resets_role_and_timeouts() {
+    assert_eq!(
+        PIN,
+        "SET search_path = pg_catalog, pg_temp;\n\
+         RESET ROLE;\n\
+         SET statement_timeout = 0;\n\
+         SET lock_timeout = 0;\n"
+    );
+}
 
 /// A success with no output.
 fn ok() -> RunOutput {

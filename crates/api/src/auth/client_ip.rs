@@ -86,10 +86,19 @@ impl ClientIp {
         self.ip
     }
 
-    /// The limiter key: unknown clients share one bucket.
+    /// The limiter key: unknown clients share one bucket, and an IPv6
+    /// client counts by its /64, the block one host normally holds, so a
+    /// guesser cannot take a fresh address for every ten tries (security
+    /// review S-M5). An IPv4-mapped address counts as its IPv4 address.
     pub fn limiter_key(&self) -> IpAddr {
-        self.ip
-            .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+        match self.ip.map(|ip| ip.to_canonical()) {
+            Some(IpAddr::V6(v6)) => {
+                let prefix = u128::from(v6) & !((1u128 << 64) - 1);
+                IpAddr::V6(std::net::Ipv6Addr::from(prefix))
+            }
+            Some(v4) => v4,
+            None => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+        }
     }
 
     /// The text form for `audit_log.ip`.
@@ -119,6 +128,23 @@ impl FromRequestParts<AppState> for ClientIp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_limiter_keys_ipv6_by_its_64_and_mapped_ipv4_as_ipv4() {
+        let key = |s: &str| ClientIp::new(Some(s.parse().expect("ip"))).limiter_key();
+        assert_eq!(key("2001:db8:1:2:aaaa::1"), key("2001:db8:1:2:ffff:1:2:3"));
+        assert_eq!(
+            key("2001:db8:1:2::9"),
+            "2001:db8:1:2::".parse::<IpAddr>().expect("ip")
+        );
+        assert_ne!(key("2001:db8:1:2::1"), key("2001:db8:1:3::1"));
+        assert_eq!(key("::ffff:203.0.113.7"), key("203.0.113.7"));
+        assert_ne!(key("203.0.113.7"), key("203.0.113.8"));
+        assert_eq!(
+            ClientIp::new(None).limiter_key(),
+            IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+        );
+    }
 
     fn xff(values: &[&str]) -> HeaderMap {
         let mut h = HeaderMap::new();

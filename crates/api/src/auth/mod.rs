@@ -77,27 +77,64 @@ pub fn verify_password(hash: &str, password: &str) -> Result<(), AppError> {
         .map_err(|_| AppError::unauthorized("invalid email or password"))
 }
 
-/// [`hash_password`] on the blocking pool (argon2 takes ~tens of ms of
-/// CPU; it must not stall a runtime worker).
-pub async fn hash_password_blocking(password: &str) -> Result<String, AppError> {
-    let password = password.to_string();
-    tokio::task::spawn_blocking(move || hash_password(&password))
-        .await
-        .map_err(|e| {
-            tracing::error!("password hashing task failed: {e}");
-            AppError::internal()
-        })?
+/// Argon2 runs at once (19 MiB each); the rest wait (security review
+/// S-M5: unbounded, the blocking pool's 512 threads could hold ~9.7 GiB).
+const ARGON2_PERMITS: usize = 4;
+/// Callers that may wait for a permit; one more is answered 429 at once.
+const ARGON2_QUEUE: usize = 32;
+
+static ARGON2: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(ARGON2_PERMITS);
+static ARGON2_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Run `f` (one argon2 call) on the blocking pool under [`ARGON2`]. More
+/// than [`ARGON2_QUEUE`] callers already waiting → 429.
+async fn run_argon2<T: Send + 'static>(
+    what: &'static str,
+    f: impl FnOnce() -> Result<T, AppError> + Send + 'static,
+) -> Result<T, AppError> {
+    use std::sync::atomic::Ordering;
+    /// Takes the caller off the waiting count however the wait ends.
+    struct Waiting;
+    impl Drop for Waiting {
+        fn drop(&mut self) {
+            ARGON2_WAITING.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    if ARGON2_WAITING.fetch_add(1, Ordering::AcqRel) >= ARGON2_QUEUE {
+        ARGON2_WAITING.fetch_sub(1, Ordering::AcqRel);
+        return Err(AppError::rate_limited(
+            "too many password checks at once; try again shortly",
+        ));
+    }
+    let waiting = Waiting;
+    let permit = ARGON2.acquire().await.map_err(|_| AppError::internal())?;
+    drop(waiting);
+    // The permit lives as long as the hash, even when the request that
+    // asked for it is dropped first.
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        f()
+    })
+    .await
+    .map_err(|e| {
+        tracing::error!("{what} task failed: {e}");
+        AppError::internal()
+    })?
 }
 
-/// [`verify_password`] on the blocking pool.
+/// [`hash_password`] on the blocking pool (argon2 takes ~tens of ms of
+/// CPU; it must not stall a runtime worker), at most [`ARGON2_PERMITS`]
+/// at once.
+pub async fn hash_password_blocking(password: &str) -> Result<String, AppError> {
+    let password = password.to_string();
+    run_argon2("password hashing", move || hash_password(&password)).await
+}
+
+/// [`verify_password`] on the blocking pool, at most [`ARGON2_PERMITS`]
+/// at once.
 pub async fn verify_password_blocking(hash: &str, password: &str) -> Result<(), AppError> {
     let (hash, password) = (hash.to_string(), password.to_string());
-    tokio::task::spawn_blocking(move || verify_password(&hash, &password))
-        .await
-        .map_err(|e| {
-            tracing::error!("password verify task failed: {e}");
-            AppError::internal()
-        })?
+    run_argon2("password verify", move || verify_password(&hash, &password)).await
 }
 
 /// CSRF guard (spec §7): every POST/PUT/DELETE/PATCH under `/api/v1`

@@ -238,11 +238,17 @@ fn restore_role_sql(tmp: &str, role: &str) -> String {
     )
 }
 
-/// The first line of every superuser script: names resolve in the system
+/// The first lines of every superuser script. Names resolve in the system
 /// catalog only, never in a schema a site can write to (a site can set its
 /// database's `search_path`, and on Postgres 14 and below any role can
-/// create objects in `public` of the `postgres` database).
-const PIN_SEARCH_PATH: &str = "SET search_path = pg_catalog, pg_temp;\n";
+/// create objects in `public` of the `postgres` database). The session is
+/// the superuser again and has no timeouts, whatever a site set on its
+/// database (`ALTER DATABASE ... SET role` or a 1 ms `statement_timeout`
+/// would otherwise make a cleanup fail; review 363518fa6).
+pub const SUPERUSER_PREAMBLE: &str = "SET search_path = pg_catalog, pg_temp;\n\
+     RESET ROLE;\n\
+     SET statement_timeout = 0;\n\
+     SET lock_timeout = 0;\n";
 
 /// What [`lock_restore_role_sql`] prints when the restore role exists.
 const RESTORE_ROLE_PRESENT: &str = "setu-restore-role-present";
@@ -424,9 +430,9 @@ impl<R: CommandRunner> PsqlSudo<R> {
         anyhow::bail!("{prog} failed: {line}")
     }
 
-    /// `script` as the superuser, after [`PIN_SEARCH_PATH`]; its stdout.
+    /// `script` as the superuser, after [`SUPERUSER_PREAMBLE`]; its stdout.
     async fn psql_out(&self, script: &str, secret: Option<&str>) -> anyhow::Result<Vec<u8>> {
-        let script = format!("{PIN_SEARCH_PATH}{script}");
+        let script = format!("{SUPERUSER_PREAMBLE}{script}");
         self.exec(
             "psql",
             &["-v", "ON_ERROR_STOP=1", "-X", "-q"],
@@ -442,7 +448,7 @@ impl<R: CommandRunner> PsqlSudo<R> {
 
     /// [`Self::psql`] connected to the database `db`.
     async fn psql_in(&self, db: &str, script: &str) -> anyhow::Result<()> {
-        let script = format!("{PIN_SEARCH_PATH}{script}");
+        let script = format!("{SUPERUSER_PREAMBLE}{script}");
         self.exec(
             "psql",
             &["-v", "ON_ERROR_STOP=1", "-X", "-q", "-d", db],
@@ -605,8 +611,10 @@ impl<R: CommandRunner> PostgresAdmin for PsqlSudo<R> {
                     "-q",
                     "-At",
                     "-c",
-                    "SET search_path = pg_catalog, pg_temp; \
-                     SELECT datname FROM pg_database WHERE datname LIKE 'site\\_%' ORDER BY 1",
+                    &format!(
+                        "{SUPERUSER_PREAMBLE}SELECT datname FROM pg_database \
+                         WHERE datname LIKE 'site\\_%' ORDER BY 1"
+                    ),
                 ],
                 &[],
                 None,
