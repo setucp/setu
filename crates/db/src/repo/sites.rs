@@ -152,9 +152,14 @@ fn db_err(e: sqlx::Error) -> CreateError {
     CreateError::Db(map_db_error(e))
 }
 
-/// Capacity rule: other sites' plan memory + this site + 256 MB
+/// Capacity rule: other sites' effective memory (override, else plan) + this site + 256 MB
 /// (+ 512 MB on the control plane's server) ≤ 85 % of memory.
-fn fits(memory_mb: Option<i64>, used_mb: i64, need_mb: i64, is_control_plane: bool) -> bool {
+pub(crate) fn fits(
+    memory_mb: Option<i64>,
+    used_mb: i64,
+    need_mb: i64,
+    is_control_plane: bool,
+) -> bool {
     let Some(mem) = memory_mb.filter(|m| *m > 0) else {
         return false;
     };
@@ -167,7 +172,7 @@ fn fits(memory_mb: Option<i64>, used_mb: i64, need_mb: i64, is_control_plane: bo
 }
 
 /// Memory left under the 85 % line (overheads excluded), for ranking.
-fn free_mb(memory_mb: Option<i64>, used_mb: i64, is_control_plane: bool) -> i64 {
+pub(crate) fn free_mb(memory_mb: Option<i64>, used_mb: i64, is_control_plane: bool) -> i64 {
     let cp = if is_control_plane {
         CONTROL_PLANE_OVERHEAD_MB
     } else {
@@ -255,8 +260,9 @@ impl<'a> Sites<'a> {
                 // locked and re-checked below.
                 let candidates = sqlx::query!(
                     "SELECT s.id, s.memory_mb, s.is_control_plane,
-                            COALESCE((SELECT SUM(p.memory_mb) FROM sites x
+                            COALESCE((SELECT SUM(COALESCE(l.memory_mb, p.memory_mb)) FROM sites x
                                       JOIN plans p ON p.id = x.plan_id
+                                      LEFT JOIN site_limits l ON l.site_id = x.id
                                       WHERE x.server_id = s.id), 0)::BIGINT AS \"used!\"
                      FROM servers s
                      WHERE s.joined_at IS NOT NULL AND NOT s.cordoned
@@ -298,15 +304,12 @@ impl<'a> Sites<'a> {
         if !server.online {
             return Err(CreateError::ServerOffline);
         }
-        let used: i64 = sqlx::query_scalar!(
-            "SELECT COALESCE(SUM(p.memory_mb), 0)::BIGINT AS \"used!\"
-             FROM sites s JOIN plans p ON p.id = s.plan_id
-             WHERE s.server_id = $1",
-            server.id,
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        let used: i64 = sqlx::query_scalar(crate::repo::limits::USED_MB_SQL)
+            .bind(&server.id)
+            .bind(None::<String>)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
         if !fits(
             server.memory_mb,
             used,

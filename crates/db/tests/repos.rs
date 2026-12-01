@@ -8,7 +8,10 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use setu_common::{ErrorCode, Sealer};
-use setu_db::{CreateError, Db, JoinError, JoinInput, NewPlan, NewSite, WaitError};
+use setu_db::{
+    CreateError, Db, JoinError, JoinInput, LimitsChange, NewPlan, NewSite, SiteLimits, WaitError,
+    LIMITS_JOB,
+};
 use setu_proto::{Command, CommandResult, EnvVar};
 use setu_testkit::TestDb;
 
@@ -1669,4 +1672,161 @@ async fn readiness_probes_do_not_count_towards_the_watchdog() {
     )
     .await;
     assert!(early.is_err(), "the watchdog used the shared counter");
+}
+
+fn change(plan_id: &str, memory_mb: Option<i32>, cpu_percent: Option<i32>) -> LimitsChange {
+    LimitsChange {
+        plan_id: plan_id.to_string(),
+        overrides: SiteLimits {
+            memory_mb,
+            cpu_percent,
+        },
+    }
+}
+
+#[tokio::test]
+async fn limits_follow_the_plan_until_overridden() {
+    let (_test, db) = test_db().await;
+    let site = site(&db).await;
+    let eff = db.limits().effective(&site.id).await.expect("effective");
+    assert_eq!(
+        (eff.memory_mb, eff.cpu_percent, eff.disk_mb),
+        (512, 100, 1024)
+    );
+    assert_eq!(eff.overrides, SiteLimits::default());
+
+    let job = db
+        .limits()
+        .change_with_job(&site.id, &change(&site.plan_id, Some(768), None))
+        .await
+        .expect("change");
+    assert_eq!(job.kind, LIMITS_JOB);
+    assert_eq!(job.site_id.as_deref(), Some(site.id.as_str()));
+    assert_eq!(job.server_id.as_deref(), Some(site.server_id.as_str()));
+    let eff = db.limits().effective(&site.id).await.expect("effective");
+    assert_eq!((eff.memory_mb, eff.cpu_percent), (768, 100));
+    assert_eq!(
+        db.limits().overrides(&site.id).await.expect("overrides"),
+        SiteLimits {
+            memory_mb: Some(768),
+            cpu_percent: None
+        }
+    );
+}
+
+#[tokio::test]
+async fn limits_change_moves_plan_and_clears_overrides() {
+    let (test, db) = test_db().await;
+    let site = site(&db).await;
+    exec(
+        &test,
+        "UPDATE jobs SET status = 'done' WHERE site_id = $1",
+        &site.id,
+    )
+    .await;
+    db.limits()
+        .change_with_job(&site.id, &change(&site.plan_id, Some(600), Some(50)))
+        .await
+        .expect("override");
+    exec(
+        &test,
+        "UPDATE jobs SET status = 'done' WHERE site_id = $1",
+        &site.id,
+    )
+    .await;
+    let bigger = catalogue(&db, 1024).await;
+    db.limits()
+        .change_with_job(&site.id, &change(&bigger, None, None))
+        .await
+        .expect("move plan");
+    let eff = db.limits().effective(&site.id).await.expect("effective");
+    assert_eq!((eff.memory_mb, eff.cpu_percent), (1024, 100));
+    assert_eq!(eff.overrides, SiteLimits::default());
+    let moved = db.sites().get(&site.id).await.expect("get");
+    assert_eq!(moved.plan_id, bigger);
+}
+
+#[tokio::test]
+async fn limits_change_refuses_unknown_plan_and_active_job() {
+    let (test, db) = test_db().await;
+    let site = site(&db).await;
+    exec(
+        &test,
+        "UPDATE jobs SET status = 'done' WHERE site_id = $1",
+        &site.id,
+    )
+    .await;
+    let err = db
+        .limits()
+        .change_with_job(&site.id, &change("nope", None, None))
+        .await
+        .expect_err("unknown plan");
+    assert_eq!(err.code, ErrorCode::NotFound, "{err:?}");
+    db.limits()
+        .change_with_job(&site.id, &change(&site.plan_id, Some(600), None))
+        .await
+        .expect("first");
+    let err = db
+        .limits()
+        .change_with_job(&site.id, &change(&site.plan_id, Some(700), None))
+        .await
+        .expect_err("active job");
+    assert_eq!(err.code, ErrorCode::Conflict, "{err:?}");
+    // Nothing of the refused change was stored.
+    let eff = db.limits().effective(&site.id).await.expect("effective");
+    assert_eq!(eff.memory_mb, 600);
+}
+
+#[tokio::test]
+async fn capacity_counts_overrides_not_plan_memory() {
+    let (test, db) = test_db().await;
+    // 85 % of 2000 = 1700.
+    let server = online_server(&db, 2000, false).await;
+    let plan = catalogue(&db, 256).await;
+    let a = db
+        .sites()
+        .create(&new_site(Some(&server.id), &plan, "a.example.com", 256))
+        .await
+        .expect("a");
+    exec(
+        &test,
+        "UPDATE jobs SET status = 'done' WHERE site_id = $1",
+        &a.id,
+    )
+    .await;
+    // a grows to 1100: 1100 + 256 overhead ≤ 1700 (its own 256 is not counted twice).
+    db.limits()
+        .change_with_job(&a.id, &change(&plan, Some(1100), None))
+        .await
+        .expect("a fits alone");
+    exec(
+        &test,
+        "UPDATE jobs SET status = 'done' WHERE site_id = $1",
+        &a.id,
+    )
+    .await;
+    // b at 512: 1100 + 512 + 256 = 1868 > 1700, so create counts a's override.
+    let err = db
+        .sites()
+        .create(&new_site(Some(&server.id), &plan, "b.example.com", 512))
+        .await
+        .expect_err("override counted");
+    assert!(matches!(err, CreateError::NoCapacity), "{err:?}");
+    // b at 256 fits: 1100 + 256 + 256 = 1612.
+    db.sites()
+        .create(&new_site(Some(&server.id), &plan, "b.example.com", 256))
+        .await
+        .expect("b fits");
+    // a cannot grow to 1300 now: 256 + 1300 + 256 = 1812 > 1700.
+    let err = db
+        .limits()
+        .change_with_job(&a.id, &change(&plan, Some(1300), None))
+        .await
+        .expect_err("no room");
+    assert_eq!(err.code, ErrorCode::Conflict, "{err:?}");
+    assert!(err.message.contains("MB free"), "{err:?}");
+    assert_eq!(
+        db.limits().effective(&a.id).await.expect("eff").memory_mb,
+        1100
+    );
 }
