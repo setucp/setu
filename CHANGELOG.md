@@ -3,7 +3,9 @@
 All notable changes to Setu. Release notes are cut from the section
 matching the tag.
 
-## Unreleased
+## 0.1.9 — 2026-12-01
+
+0.1.8 was never tagged or released; this release follows 0.1.7.
 
 ### Security
 
