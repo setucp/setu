@@ -221,6 +221,17 @@ where
             Ok(()) => ok(cmd_id, serde_json::json!({}), "restart ok"),
             Err(e) => err(cmd_id, "restart failed", e),
         },
+        Command::ApplyLimits { site, limits } => match rt.apply_limits_inner(site, limits).await {
+            Ok(()) => ok(
+                cmd_id,
+                serde_json::json!({
+                    "memory_mb": limits.memory_mb,
+                    "cpu_percent": limits.cpu_percent,
+                }),
+                "apply_limits ok",
+            ),
+            Err(e) => err(cmd_id, "apply_limits failed", e),
+        },
         Command::Status { site } => match rt.status_inner(site).await {
             Ok(st) => ok(
                 cmd_id,

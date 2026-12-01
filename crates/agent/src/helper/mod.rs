@@ -30,7 +30,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 pub use ownership::{OwnOp, Ownership, RealOwnership, Recording};
-pub use unit::{FakeSystemctl, RealSystemctl, Systemctl, UnitInput, Workdir};
+pub use unit::{FakeSystemctl, LimitsInput, RealSystemctl, Systemctl, UnitInput, Workdir};
 pub use users::{FakeUsers, RealUsers, Users};
 
 /// Sites root, relative to the helper root (`/` in production).
@@ -49,6 +49,7 @@ pub enum Verb {
     Install,
     SwitchVersion,
     Unit,
+    ApplyLimits,
     Backup,
     Restore,
     SiteRemove,
@@ -64,6 +65,7 @@ impl Verb {
             Self::Install => "install",
             Self::SwitchVersion => "switch-version",
             Self::Unit => "unit",
+            Self::ApplyLimits => "apply-limits",
             Self::Backup => "backup",
             Self::Restore => "restore",
             Self::SiteRemove => "site-remove",
@@ -187,6 +189,7 @@ pub fn run(
         Verb::Install => install::install(ctx, short, parse(input)?),
         Verb::SwitchVersion => install::switch_version(ctx, short, parse(input)?),
         Verb::Unit => unit::unit_op(ctx, short, parse(input)?),
+        Verb::ApplyLimits => unit::apply_limits(ctx, short, parse(input)?),
         Verb::Backup => backup::backup(ctx, short, parse(input)?, stdout),
         Verb::Restore => backup::restore(ctx, short, parse(input)?, stdin),
         Verb::SiteRemove => remove::site_remove(ctx, short, parse(input)?),

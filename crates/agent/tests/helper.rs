@@ -239,6 +239,10 @@ fn helper_rejects_bad_site_id() {
         ),
         (Verb::SwitchVersion, json!({"version": "0.1.0"})),
         (Verb::Unit, json!({"op": "start"})),
+        (
+            Verb::ApplyLimits,
+            json!({"memory_mb": 256, "cpu_percent": 50}),
+        ),
         (Verb::Backup, json!({"dirs": []})),
         (Verb::Restore, json!({"dirs": []})),
         (Verb::SiteRemove, json!({})),
@@ -1325,6 +1329,49 @@ fn unit_show_reports_props_and_data_bytes() {
         .run(Verb::Unit, S, json!({"op": "reboot"}))
         .expect_err("bad op");
     assert!(matches!(err, HelperError::Invalid(_)));
+}
+
+#[test]
+fn apply_limits_sets_runtime_properties() {
+    let t = setup();
+    let out = t
+        .run(
+            Verb::ApplyLimits,
+            S,
+            json!({"memory_mb": 384, "cpu_percent": 150}),
+        )
+        .expect("apply");
+    assert_eq!(out, json!({}));
+    assert_eq!(
+        t.units.calls(),
+        vec![format!(
+            "set-property --runtime setu-site@{S}.service MemoryMax=384M CPUQuota=150%"
+        )]
+    );
+    assert_eq!(
+        t.units.reloads(),
+        0,
+        "no daemon-reload for a runtime change"
+    );
+}
+
+#[test]
+fn apply_limits_refuses_bad_limits() {
+    let t = setup();
+    for bad in [
+        json!({"memory_mb": 0, "cpu_percent": 50}),
+        json!({"memory_mb": 256, "cpu_percent": 0}),
+        json!({"memory_mb": 256}),
+        json!({"memory_mb": 256, "cpu_percent": 50, "disk_mb": 1}),
+        json!({"memory_mb": -1, "cpu_percent": 50}),
+        json!({"memory_mb": "256M", "cpu_percent": 50}),
+    ] {
+        let err = t
+            .run(Verb::ApplyLimits, S, bad.clone())
+            .expect_err("bad limits");
+        assert!(matches!(err, HelperError::Invalid(_)), "{bad}: {err:?}");
+    }
+    assert!(t.units.calls().is_empty(), "nothing applied");
 }
 
 /// Paths of the regular files in a backup archive.

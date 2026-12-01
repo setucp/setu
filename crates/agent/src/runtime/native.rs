@@ -11,12 +11,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::json;
-use setu_proto::{BinaryFormat, BinaryRef, EnvVar, SiteSpec};
+use setu_proto::{BinaryFormat, BinaryRef, EnvVar, Limits, SiteSpec};
 
 use crate::caddy::CaddyAdmin;
 use crate::config::AgentConfig;
 use crate::download::DownloadPolicy;
-use crate::helper::{UnitInput, Verb};
+use crate::helper::{LimitsInput, UnitInput, Verb};
 use crate::helper_client::{Helper, HelperIo};
 use crate::paths::check_short;
 use crate::postgres::PostgresAdmin;
@@ -209,6 +209,19 @@ impl<H: Helper, P, C> NativeRuntime<H, P, C> {
 
     pub async fn restart_inner(&self, short: &str) -> anyhow::Result<()> {
         self.unit(short, "restart").await.map(|_| ())
+    }
+
+    /// Helper `apply-limits`: the unit's new memory and CPU limits, now,
+    /// without a restart (`disk_mb` is not a unit property).
+    pub async fn apply_limits_inner(&self, short: &str, limits: &Limits) -> anyhow::Result<()> {
+        check_short(short)?;
+        let input = LimitsInput {
+            memory_mb: limits.memory_mb,
+            cpu_percent: limits.cpu_percent,
+        };
+        self.call(Verb::ApplyLimits, short, serde_json::to_value(input)?)
+            .await
+            .map(|_| ())
     }
 
     pub async fn status_inner(&self, short: &str) -> anyhow::Result<RuntimeStatus> {

@@ -30,9 +30,9 @@ pub async fn run(
     let site = ctx.db.sites().get(site_id).await?;
     let steps = Steps::run_from(ctx.cursor().await.as_deref(), STEPS);
     let manifest = load_manifest(&ctx.db, &site.app_id, &site.app_version).await?;
-    let plan = ctx.db.plans().get(&site.plan_id).await?;
     let target = crate::server_target(&ctx.db, &site.server_id).await?;
-    let spec = build_spec(&plan, &site, &manifest, target)?;
+    let limits = crate::site_limits(&ctx.db, &site.id).await?;
+    let spec = build_spec(limits, &site, &manifest, target)?;
     let server = site.server_id.as_str();
     let short = site.short_id.clone();
 

@@ -254,6 +254,14 @@ async fn every_command_kind_is_handled() {
         },
         Command::Inventory,
         Command::Restart { site: s() },
+        Command::ApplyLimits {
+            site: s(),
+            limits: setu_proto::Limits {
+                memory_mb: 384,
+                cpu_percent: 150,
+                disk_mb: 1024,
+            },
+        },
         Command::RemoveRoute {
             site_short_id: s(),
             domain: "example.com".to_string(),
@@ -268,7 +276,7 @@ async fn every_command_kind_is_handled() {
             role: "site_00000001".to_string(),
         },
     ];
-    assert_eq!(commands.len(), 20, "test must cover every Command variant");
+    assert_eq!(commands.len(), 21, "test must cover every Command variant");
 
     let backup_dir = root
         .join("var/lib/setu/backups")
@@ -367,6 +375,12 @@ async fn every_command_kind_is_handled() {
             Command::RemoveRoute { .. } => {
                 let domain = rt.state().read(|st| st.sites[short].domain.clone());
                 assert_eq!(domain, None, "domain cleared");
+            }
+            Command::ApplyLimits { .. } => {
+                assert_eq!(result.output["memory_mb"], 384);
+                assert!(units.calls().contains(&format!(
+                    "set-property --runtime setu-site@{short}.service MemoryMax=384M CPUQuota=150%"
+                )));
             }
             Command::DeleteBackup { .. } => {
                 assert!(!backup_dir.exists(), "delete_backup removes the dir");

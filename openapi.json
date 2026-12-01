@@ -5187,6 +5187,29 @@
           },
           {
             "type": "object",
+            "description": "Give a running unit new `MemoryMax`/`CPUQuota` now (systemd\n`set-property --runtime`, no restart); the persistent values are\nthe drop-in `WriteUnit` wrote first. `disk_mb` is not applied.\nOlder agents cannot decode it (the whole poll fails), so the\ncontrol plane never queues it for one (`agent_at_least`).",
+            "required": [
+              "site",
+              "limits",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "apply_limits"
+                ]
+              },
+              "limits": {
+                "$ref": "#/components/schemas/Limits"
+              },
+              "site": {
+                "type": "string"
+              }
+            }
+          },
+          {
+            "type": "object",
             "required": [
               "site",
               "kind"
