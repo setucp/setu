@@ -533,7 +533,12 @@ export interface paths {
         };
         /** One plan (viewer and above). */
         get: operations["get"];
-        /** Update a plan (owner only). */
+        /**
+         * Update a plan (owner only). A memory or CPU change queues a
+         *     `limits_update` for every running or stopped site that follows the
+         *     plan; a memory raise that would overfill one of their servers, or a
+         *     following site with an active job, is a 409 and nothing is stored.
+         */
         put: operations["update"];
         post?: never;
         delete?: never;
@@ -929,6 +934,34 @@ export interface paths {
          *     limiter of the client IP.
          */
         post: operations["env_reveal"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/sites/{id}/limits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * A site's limits (viewer and above), its server's room and its 24 h
+         *     memory peak.
+         */
+        get: operations["get"];
+        /**
+         * Change a site's plan and overrides (operator and above); queues a
+         *     `limits_update` that applies them without a restart. 409 when the site
+         *     is not running or stopped, has an active job, or the new memory does
+         *     not fit its server; 404 for an unknown plan; 400 when the plan does not
+         *     allow the site's app or an override is out of range (memory
+         *     64..=server memory, CPU 1..=100 per core).
+         */
+        put: operations["put"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1402,6 +1435,11 @@ export interface components {
             site: string;
         } | {
             /** @enum {string} */
+            kind: "apply_limits";
+            limits: components["schemas"]["Limits"];
+            site: string;
+        } | {
+            /** @enum {string} */
             kind: "health";
             site: components["schemas"]["SiteSpec"];
         } | {
@@ -1713,6 +1751,55 @@ export interface components {
             /** Format: int32 */
             memory_mb: number;
         };
+        /** @description `GET /sites/{id}/limits`: the limits, and what the change form needs. */
+        LimitsDetailOut: components["schemas"]["LimitsOut"] & {
+            /**
+             * Format: int32
+             * @description The highest CPU override the server allows (100 per core).
+             */
+            max_cpu_percent: number;
+            /**
+             * Format: int64
+             * @description The site's highest sampled memory in the last 24 hours, in MB.
+             */
+            peak_memory_mb_24h?: number | null;
+            /**
+             * Format: int64
+             * @description The most memory the site could have on its server (its own current
+             *     memory counted as free), in MB.
+             */
+            room_mb: number;
+        };
+        /**
+         * @description A site's limits as applied, and which of them are its own overrides
+         *     (`null`: the plan's value).
+         */
+        LimitsOut: {
+            /** Format: int32 */
+            cpu_override?: number | null;
+            /** Format: int32 */
+            cpu_percent: number;
+            /** Format: int32 */
+            disk_mb: number;
+            /** Format: int32 */
+            memory_mb: number;
+            /** Format: int32 */
+            memory_override?: number | null;
+            plan_id: string;
+        };
+        /** @description `PUT /sites/{id}/limits` body; a `null` override follows the plan. */
+        LimitsPutRequest: {
+            /** Format: int32 */
+            cpu_percent?: number | null;
+            /** Format: int32 */
+            memory_mb?: number | null;
+            plan_id: string;
+        };
+        /** @description The stored limits and the job that applies them. */
+        LimitsPutResponse: {
+            job: components["schemas"]["JobOut"];
+            limits: components["schemas"]["LimitsOut"];
+        };
         LocalServerRequest: {
             /** @description Explicit server name; defaults to the machine's hostname. */
             name?: string | null;
@@ -1779,6 +1866,13 @@ export interface components {
             name: string;
             /** Format: date-time */
             updated_at: string;
+        };
+        /**
+         * @description `PUT /plans/{id}` result: the plan and how many sites that follow it
+         *     had a `limits_update` queued (0 when memory and CPU did not change).
+         */
+        PlanUpdateOut: components["schemas"]["PlanOut"] & {
+            sites_updated: number;
         };
         PromptListOut: {
             prompts: components["schemas"]["PromptOut"][];
@@ -1946,6 +2040,8 @@ export interface components {
              *     names no usable path (or the version row is missing).
              */
             admin_url?: string | null;
+            /** @description The limits the site runs with (plan values, overrides on top). */
+            limits: components["schemas"]["LimitsOut"];
             metrics?: null | components["schemas"]["SiteMetricOut"];
         };
         SiteJobResponse: {
@@ -3329,7 +3425,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["PlanOut"];
+                    "application/json": components["schemas"]["PlanUpdateOut"];
                 };
             };
             400: {
@@ -4719,6 +4815,110 @@ export interface operations {
                 };
             };
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Site id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LimitsDetailOut"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Site id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LimitsPutRequest"];
+            };
+        };
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LimitsPutResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

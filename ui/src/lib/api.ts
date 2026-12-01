@@ -7,6 +7,7 @@ import {
   type EnvPutBody,
   type Operator,
   type PlanInput,
+  type SiteLimitsInput,
 } from "./client";
 
 export function useMe() {
@@ -305,6 +306,25 @@ export function useSetNoindex(siteId: string) {
     mutationFn: (enabled: boolean) => api.putNoindex(siteId, enabled),
     onSuccess: (res) => {
       queryClient.setQueryData(["sites", siteId, "noindex"], res.enabled);
+      void queryClient.invalidateQueries({ queryKey: ["jobs"] });
+    },
+  });
+}
+
+export function useSiteLimits(siteId: string) {
+  return useQuery({
+    queryKey: ["sites", siteId, "limits"],
+    queryFn: () => api.getSiteLimits(siteId),
+  });
+}
+
+/** Changes a site's plan or overrides; the caller follows the returned job. */
+export function useSetSiteLimits(siteId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: SiteLimitsInput) => api.putSiteLimits(siteId, input),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ["sites", siteId] });
       void queryClient.invalidateQueries({ queryKey: ["jobs"] });
     },
   });
