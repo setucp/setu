@@ -53,8 +53,9 @@ What `agent install` does, idempotently and in this order:
 3. **Directories**: `/var/lib/setu`, `/var/lib/setu/downloads`,
    `/var/lib/setu/backups` (`setu` 0750); `/etc/setu`, `/srv/setu`,
    `/srv/setu/sites` (`root` 0755).
-4. **Postgres**: `REVOKE CONNECT ON DATABASE postgres FROM PUBLIC`, and
-   on the control plane's `setu` database when it exists.
+4. **Postgres**: `REVOKE CONNECT ON DATABASE postgres, template1 FROM
+   PUBLIC` (a site role cannot list the other sites' databases and roles),
+   and on the control plane's `setu` database when it exists.
 5. **`install-system`**: the site template unit, `setu-agent.service`,
    `/etc/sudoers.d/setu` (0440, `visudo -cf` before it is installed);
    the firewall (`/etc/setu/nftables.conf` and `setu-nftables.service`,
@@ -184,8 +185,15 @@ else `offline`).
 ## Privilege model
 
 Each site runs as its own `setu-site-<short>` user (uid 30000–39999)
-under `ProtectSystem=strict`, `NoNewPrivileges=yes` and the plan's
-memory and CPU limits. The agent's only root path is `sudo -n
+under `ProtectSystem=strict`, `NoNewPrivileges=yes`, `ProtectProc=invisible`
+(it sees no other user's processes), no capabilities, a `@system-service`
+syscall filter without `@privileged` and `@resources` (a refused call
+returns `EPERM`), `RemoveIPC=yes` (nothing in `/dev/shm` outlives the
+site's user) and the plan's memory and CPU limits; the template unit has
+the full list. `MemoryDenyWriteExecute` is not set: it breaks JIT
+runtimes. `ProcSubset=pid` is not set either: it hides `/proc/meminfo`,
+`/proc/cpuinfo` and `/proc/stat`, which runtimes read to size heaps and
+thread pools. The agent's only root path is `sudo -n
 /opt/setu/setu helper <verb> --site <short>` with typed JSON on stdin;
 the verbs are `site-create`, `write-unit`, `write-env`, `install`,
 `switch-version`, `unit`, `backup`, `restore` and `site-remove`.
@@ -196,9 +204,10 @@ Logs are read with `journalctl` as `setu` (group `systemd-journal`),
 not through the helper. The full model, verb table and sudoers file
 are in [SECURITY.md](SECURITY.md#the-helper).
 
-`setu-agent.service` runs as `setu` with `Restart=always` and without
-`NoNewPrivileges` (it needs sudo) or `ProtectSystem=` (sudo children
-share its mount namespace, and the helper writes under `/etc`).
+`setu-agent.service` runs as `setu` with `Restart=always`, `ProtectHome`,
+`PrivateTmp`, `ProtectKernelTunables` and `ProtectControlGroups`, and
+without `NoNewPrivileges` (it needs sudo) or `ProtectSystem=` (sudo
+children share its mount namespace, and the helper writes under `/etc`).
 
 ## What a site looks like
 

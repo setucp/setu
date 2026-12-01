@@ -438,3 +438,87 @@ async fn a_database_that_sets_its_role_and_a_timeout_still_restores_and_cleans_u
     );
     pg.drop(SITE_D, SITE_D).await.expect("clean up");
 }
+
+/// S-L2: after `install`'s revoke a site role reaches only its own
+/// database: `postgres` and `template1` refuse it, so it cannot list the
+/// other sites' databases and roles, and its own database still works.
+#[tokio::test]
+async fn a_site_role_cannot_connect_to_postgres_or_template1_after_install() {
+    const SITE_C: &str = "site_sl2test0";
+    let Ok(port) = std::env::var("SETU_TEST_PG_PORT") else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI runs a Postgres service; SETU_TEST_PG_PORT must be set"
+        );
+        eprintln!("SETU_TEST_PG_PORT is not set: run `bash scripts/test-pg.sh up`");
+        return;
+    };
+    let port: u16 = port.parse().expect("port");
+    let pg = PsqlSudo::new(TestPg { port }).with_site_address("127.0.0.1", port);
+    pg.drop(SITE_C, SITE_C).await.expect("drop leftovers");
+    pg.create_or_alter(SITE_C, SITE_C, SITE_PW)
+        .await
+        .expect("site role and database");
+    // Exactly what `install` pipes to `psql` as `postgres`.
+    let script = format!(
+        "{}{}",
+        setu_agent::postgres::SUPERUSER_PREAMBLE,
+        setu_agent::install::REVOKE_SQL
+    );
+    let out = std::process::Command::new("psql")
+        .args([
+            "-X",
+            "-q",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-d",
+            &admin(port, "postgres"),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write as _;
+            child
+                .stdin
+                .take()
+                .expect("stdin")
+                .write_all(script.as_bytes())?;
+            child.wait_with_output()
+        })
+        .expect("psql runs");
+    assert!(
+        out.status.success(),
+        "revoke: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for db in ["postgres", "template1"] {
+        let out = std::process::Command::new("psql")
+            .args([
+                "-X",
+                "-q",
+                "-At",
+                "-d",
+                &format!("host=127.0.0.1 port={port} user={SITE_C} password={SITE_PW} dbname={db}"),
+                "-c",
+                "SELECT count(*) FROM pg_database",
+            ])
+            .output()
+            .expect("psql runs");
+        assert!(!out.status.success(), "{db} let the site role in");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("permission denied for database"),
+            "{db}: {err}"
+        );
+    }
+    let own =
+        format!("host=127.0.0.1 port={port} user={SITE_C} password={SITE_PW} dbname={SITE_C}");
+    assert_eq!(
+        query(&own, "SELECT 1"),
+        "1",
+        "its own database still connects"
+    );
+    pg.drop(SITE_C, SITE_C).await.expect("clean up");
+}

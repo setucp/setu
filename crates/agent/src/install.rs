@@ -549,10 +549,13 @@ async fn ensure_dirs(sys: &dyn SystemCommands) -> Result<(), InstallError> {
 }
 
 /// SQL piped to `psql` as `postgres` on a fresh box (spec §4 Postgres):
-/// the `postgres` database always, the control plane's `setu` database
-/// when it exists (single-node install). Sent after
+/// the `postgres` and `template1` databases always, so a site role
+/// cannot connect there and list every site's database and role (S-L2),
+/// and the control plane's `setu` database when it exists (single-node
+/// install). `CREATE DATABASE` still copies `template1`: only `CONNECT` is
+/// revoked, and the agent creates databases as `postgres`. Sent after
 /// [`crate::postgres::SUPERUSER_PREAMBLE`], like every superuser script.
-pub const REVOKE_SQL: &str = "REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;\n\
+pub const REVOKE_SQL: &str = "REVOKE CONNECT ON DATABASE postgres, template1 FROM PUBLIC;\n\
 SELECT 'REVOKE CONNECT ON DATABASE setu FROM PUBLIC' \
 WHERE EXISTS (SELECT 1 FROM pg_database WHERE datname = 'setu')\\gexec\n";
 
@@ -1146,7 +1149,9 @@ mod tests {
 
     #[test]
     fn revoke_sql_targets_the_postgres_and_setu_databases() {
-        assert!(REVOKE_SQL.starts_with("REVOKE CONNECT ON DATABASE postgres FROM PUBLIC;\n"));
+        assert!(
+            REVOKE_SQL.starts_with("REVOKE CONNECT ON DATABASE postgres, template1 FROM PUBLIC;\n")
+        );
         assert!(REVOKE_SQL.contains("'REVOKE CONNECT ON DATABASE setu FROM PUBLIC'"));
         assert!(REVOKE_SQL.contains("datname = 'setu'"));
         assert!(REVOKE_SQL.trim_end().ends_with("\\gexec"));

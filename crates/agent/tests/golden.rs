@@ -48,6 +48,23 @@ NoNewPrivileges=yes
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+RemoveIPC=yes
 ReadWritePaths=/srv/setu/sites/%i/data /srv/setu/sites/%i/run
 UMask=0027
 
@@ -76,7 +93,8 @@ fn agent_unit_is_golden() {
     // No `ProtectSystem=`/`ReadWritePaths=` (ledger R69): sudo children
     // share this unit's mount namespace and the helper writes under /etc;
     // file modes already stop the `setu` user. No `NoNewPrivileges`: it
-    // would make sudo refuse.
+    // would make sudo refuse. Only the directives that leave sudo and the
+    // helper working (S-M1): sudo children share this mount namespace.
     assert_eq!(
         AGENT_UNIT,
         "[Unit]
@@ -91,6 +109,10 @@ Group=setu
 ExecStart=/opt/setu/setu agent run
 Restart=always
 RestartSec=2
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
 
 [Install]
 WantedBy=multi-user.target

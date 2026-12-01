@@ -129,13 +129,17 @@ users can see the socket's name, not use it.
 ## What hosted sites share
 
 Sites are isolated by user, unit hardening (`ProtectSystem=strict`,
-`ProtectHome`, `PrivateTmp`, `NoNewPrivileges`, `RestrictSUIDSGID`,
-`UMask=0027`) and cgroup limits, but they share:
+`ProtectHome`, `PrivateTmp`, `PrivateDevices`, `ProtectProc=invisible`,
+no capabilities, a syscall filter, `RemoveIPC`, `NoNewPrivileges`,
+`RestrictSUIDSGID`, `UMask=0027`; the full list is in
+`crates/agent/assets/setu-site@.service`) and cgroup limits, but they share:
 
 - **the kernel**: a kernel exploit in one site is every site's;
 - **the Postgres instance**: each site has its own role and database
   with `REVOKE CONNECT … FROM PUBLIC` (a test asserts another site's
-  role cannot connect), but one site can load the shared server;
+  role cannot connect; `postgres` and `template1` are closed the same
+  way, so a site cannot list the others), but one site can load the
+  shared server;
 - **loopback**: any site can connect to another site's port on
   127.0.0.1 (the firewall only blocks other interfaces), and can send
   forged `X-Forwarded-For` headers to apps that trust 127.0.0.1 as a
