@@ -26,8 +26,8 @@ export function SiteLogs({ siteId }: { siteId: string }) {
           data-testid="site-logs-refused"
           className="mt-2 text-sm text-muted-foreground"
         >
-          The log stream was not opened. Too many log streams may be open: close another Logs tab.
-          Retrying in {REFUSED_RETRY_MS / 1000} seconds.
+          The log stream was refused (too many may be open: close another Logs tab). Retrying
+          every {REFUSED_RETRY_MS / 1000} seconds.
         </p>
       )}
     </>

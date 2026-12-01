@@ -390,7 +390,10 @@ async fn a_database_that_sets_its_role_and_a_timeout_still_restores_and_cleans_u
            IF session_user <> current_user THEN
              EXECUTE format('ALTER DATABASE %I SET role = %L', current_database(), current_user);
              EXECUTE format('ALTER DATABASE %I SET statement_timeout = %L', current_database(), '1ms');
-             -- 17+: the cleanup's DO block must clear this one too.
+             -- Idle between the cleanup's statements (review 0642593, 2).
+             EXECUTE format('ALTER DATABASE %I SET idle_session_timeout = %L', current_database(), '1ms');
+             EXECUTE format('ALTER DATABASE %I SET idle_in_transaction_session_timeout = %L', current_database(), '1ms');
+             -- 17+: the startup options must clear this one too.
              IF current_setting('server_version_num')::int >= 170000 THEN
                EXECUTE format('ALTER DATABASE %I SET transaction_timeout = %L', current_database(), '1ms');
              END IF;
@@ -415,9 +418,9 @@ async fn a_database_that_sets_its_role_and_a_timeout_still_restores_and_cleans_u
         .parse()
         .expect("version number");
     let want = if version >= 170_000 {
-        "{role=site_sh1test3,statement_timeout=1ms,transaction_timeout=1ms}"
+        "{role=site_sh1test3,statement_timeout=1ms,idle_session_timeout=1ms,idle_in_transaction_session_timeout=1ms,transaction_timeout=1ms}"
     } else {
-        "{role=site_sh1test3,statement_timeout=1ms}"
+        "{role=site_sh1test3,statement_timeout=1ms,idle_session_timeout=1ms,idle_in_transaction_session_timeout=1ms}"
     };
     assert_eq!(
         query(

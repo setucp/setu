@@ -256,13 +256,21 @@ pub const SUPERUSER_PREAMBLE: &str = "SET search_path = pg_catalog, pg_temp;\n\
      SET lock_timeout = 0;\n";
 
 /// The `psql -d` connection string for a superuser script in `db`, with
-/// every timeout off in the startup options. Startup options (source
-/// `client`) outrank a database's own settings (source `database`), so
-/// nothing a site set on its database is in force at any point of the
-/// session. `transaction_timeout` exists from Postgres 17 only: without it
-/// when `with_transaction_timeout` is false.
+/// every session timeout off in the startup options: `statement_timeout`,
+/// `lock_timeout`, `idle_session_timeout` and
+/// `idle_in_transaction_session_timeout` (a script sends several statements,
+/// and the backend is idle between two of them; review 0642593, 2), and from
+/// Postgres 17 `transaction_timeout`. Startup options (source `client`)
+/// outrank a database's own settings (source `database`), so no timeout a
+/// site set on its database is in force at any point of the session. Only
+/// the timeouts: the `role` and `search_path` a site set are reset by
+/// [`SUPERUSER_PREAMBLE`]. Without `transaction_timeout` when
+/// `with_transaction_timeout` is false (it does not exist before 17).
 pub fn superuser_conninfo(db: &str, with_transaction_timeout: bool) -> String {
-    let mut options = String::from("-c statement_timeout=0 -c lock_timeout=0");
+    let mut options = String::from(
+        "-c statement_timeout=0 -c lock_timeout=0 -c idle_session_timeout=0 \
+         -c idle_in_transaction_session_timeout=0",
+    );
     if with_transaction_timeout {
         options.push_str(" -c transaction_timeout=0");
     }
@@ -404,7 +412,10 @@ impl<R: CommandRunner> PsqlSudo<R> {
     }
 
     /// `SHOW server_version_num`, asked once per `PsqlSudo` (clones share
-    /// the answer) in the `postgres` database, which a site cannot alter,
+    /// the answer; the agent builds one at start, so an in-place Postgres
+    /// upgrade is seen after the agent restarts, which the upgrade's own
+    /// restart of the cluster's clients already asks for) in the `postgres`
+    /// database, which a site cannot alter,
     /// with only the timeouts every version knows off. The version is never
     /// guessed from an error: the server translates its messages
     /// (`lc_messages`), so a failed or unreadable answer fails the call

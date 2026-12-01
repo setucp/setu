@@ -75,7 +75,7 @@ describe("site detail", () => {
       expect(screen.queryByTestId("site-logs-refused")).not.toBeInTheDocument();
       MockEventSource.latest().refuse();
       expect(await screen.findByTestId("site-logs-refused")).toHaveTextContent(
-        /too many log streams/i,
+        /refused \(too many may be open/i,
       );
       expect(MockEventSource.instances).toHaveLength(1);
       await vi.advanceTimersByTimeAsync(REFUSED_RETRY_MS);

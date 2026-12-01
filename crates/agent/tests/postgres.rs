@@ -136,7 +136,8 @@ fn version_query() -> Vec<String> {
         "-c",
         "SHOW server_version_num",
         "-d",
-        "dbname='postgres' options='-c statement_timeout=0 -c lock_timeout=0'",
+        "dbname='postgres' options='-c statement_timeout=0 -c lock_timeout=0 -c idle_session_timeout=0 \
+         -c idle_in_transaction_session_timeout=0'",
     ]
     .map(String::from)
     .to_vec()
@@ -174,7 +175,8 @@ async fn a_server_before_17_never_gets_transaction_timeout() {
     }
     assert_eq!(
         calls[1].0.last().map(String::as_str),
-        Some("dbname='postgres' options='-c statement_timeout=0 -c lock_timeout=0'")
+        Some("dbname='postgres' options='-c statement_timeout=0 -c lock_timeout=0 -c idle_session_timeout=0 \
+         -c idle_in_transaction_session_timeout=0'")
     );
 }
 
@@ -225,11 +227,13 @@ async fn an_unreadable_server_version_fails_the_call() {
 fn the_conninfo_turns_every_timeout_off_and_quotes_the_name() {
     assert_eq!(
         superuser_conninfo("site_abcd1234", true),
-        "dbname='site_abcd1234' options='-c statement_timeout=0 -c lock_timeout=0 -c transaction_timeout=0'"
+        "dbname='site_abcd1234' options='-c statement_timeout=0 -c lock_timeout=0 -c idle_session_timeout=0 \
+         -c idle_in_transaction_session_timeout=0 -c transaction_timeout=0'"
     );
     assert_eq!(
         superuser_conninfo("a'b\\c", false),
-        "dbname='a\\'b\\\\c' options='-c statement_timeout=0 -c lock_timeout=0'"
+        "dbname='a\\'b\\\\c' options='-c statement_timeout=0 -c lock_timeout=0 -c idle_session_timeout=0 \
+         -c idle_in_transaction_session_timeout=0'"
     );
 }
 

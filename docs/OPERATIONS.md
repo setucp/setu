@@ -97,7 +97,7 @@ pw=$(openssl rand -hex 24)
 # the connection's start (startup options outrank what a site set on its
 # database; transaction_timeout exists from Postgres 17), names resolve in
 # the system catalog, and the role a site set is reset.
-opts='-c statement_timeout=0 -c lock_timeout=0'
+opts='-c statement_timeout=0 -c lock_timeout=0 -c idle_session_timeout=0 -c idle_in_transaction_session_timeout=0'
 [ "$(sudo -u postgres psql -X -At -c 'SHOW server_version_num')" -ge 170000 ] &&
   opts="$opts -c transaction_timeout=0"
 sudo -u postgres psql -X -q -v ON_ERROR_STOP=1 -d "dbname=postgres options='$opts'" <<SQL

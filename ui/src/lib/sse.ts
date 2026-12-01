@@ -72,6 +72,8 @@ export class LineMerger {
 const CLOSED = 2;
 /** Wait before a refused stream is opened again. */
 export const REFUSED_RETRY_MS = 10_000;
+/** Refusals in a row after which a job log stops retrying (a 404 stays one). */
+export const JOB_LOG_MAX_REFUSALS = 3;
 
 /** Lines so far, and whether the last connection was refused. */
 export interface SseStream {
@@ -91,20 +93,29 @@ export interface SseStream {
  * (see `LineMerger`). The subscription closes when `enabled` turns false
  * or the URL changes; buffered lines are kept so a pause/resume cycle
  * does not lose what is already on screen. A refused connection is
- * reported (`refused`) and retried after `REFUSED_RETRY_MS`.
+ * reported (`refused`) and retried after `REFUSED_RETRY_MS`, until
+ * `maxRefusals` refusals in a row (an open, a pause or another URL starts
+ * the count again).
  */
-export function useSseStream(url: string | null, enabled = true): SseStream {
+export function useSseStream(
+  url: string | null,
+  enabled = true,
+  maxRefusals = Number.POSITIVE_INFINITY,
+): SseStream {
   const merger = React.useRef<{ url: string | null; m: LineMerger } | null>(null);
   const [lines, setLines] = React.useState<string[]>([]);
   const [refused, setRefused] = React.useState(false);
   const [attempt, setAttempt] = React.useState(0);
+  const refusals = React.useRef({ url, count: 0 });
 
   React.useEffect(() => {
     if (url === null || !enabled) {
       // Paused or gone: no retry is pending, so nothing to report.
       setRefused(false);
+      refusals.current = { url, count: 0 };
       return;
     }
+    if (refusals.current.url !== url) refusals.current = { url, count: 0 };
     // Another stream (a different site or job): start a fresh buffer.
     if (merger.current === null || merger.current.url !== url) {
       merger.current = { url, m: new LineMerger() };
@@ -117,6 +128,7 @@ export function useSseStream(url: string | null, enabled = true): SseStream {
     let retry: ReturnType<typeof setTimeout> | null = null;
     source.onopen = () => {
       setRefused(false);
+      refusals.current.count = 0;
       // The first open belongs to the connect() above; later ones are
       // the browser's automatic reconnects, which replay.
       if (opened) m.connect();
@@ -131,6 +143,8 @@ export function useSseStream(url: string | null, enabled = true): SseStream {
       // refused one ends CLOSED.
       if (source.readyState !== CLOSED) return;
       setRefused(true);
+      refusals.current.count += 1;
+      if (refusals.current.count >= maxRefusals) return;
       retry = setTimeout(() => setAttempt((n) => n + 1), REFUSED_RETRY_MS);
     };
     // The job log ends with `event: end` once the job finished: stop
@@ -142,12 +156,15 @@ export function useSseStream(url: string | null, enabled = true): SseStream {
       if (retry !== null) clearTimeout(retry);
       source.close();
     };
-  }, [url, enabled, attempt]);
+  }, [url, enabled, attempt, maxRefusals]);
 
   return { lines, refused };
 }
 
-/** `useSseStream`'s lines alone. */
+/**
+ * `useSseStream`'s lines alone, for a job log: a refused one (a 404, say)
+ * is retried `JOB_LOG_MAX_REFUSALS` times at most, not forever.
+ */
 export function useSseLines(url: string | null, enabled = true): string[] {
-  return useSseStream(url, enabled).lines;
+  return useSseStream(url, enabled, JOB_LOG_MAX_REFUSALS).lines;
 }
