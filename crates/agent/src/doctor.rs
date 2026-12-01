@@ -167,6 +167,27 @@ fn distro_check(probe: &dyn Probe) -> (bool, String) {
     }
 }
 
+/// [`postgres_version_check`] of the running server.
+async fn postgres_version(sys: &dyn SystemCommands) -> (bool, String) {
+    let num = sys
+        .run(
+            "sudo",
+            &[
+                "-n",
+                "-u",
+                "postgres",
+                "psql",
+                "-X",
+                "-At",
+                "-c",
+                "SHOW server_version_num",
+            ],
+        )
+        .await
+        .ok();
+    postgres_version_check(num.as_deref())
+}
+
 /// Every check, in table order.
 pub async fn doctor_rows(
     config: &AgentConfig,
@@ -251,23 +272,7 @@ pub async fn doctor_rows(
         .is_ok(),
         "peer auth: sudo -n -u postgres psql",
     );
-    let version = sys
-        .run(
-            "sudo",
-            &[
-                "-n",
-                "-u",
-                "postgres",
-                "psql",
-                "-X",
-                "-At",
-                "-c",
-                "SHOW server_version_num",
-            ],
-        )
-        .await
-        .ok();
-    let (version_ok, version_detail) = postgres_version_check(version.as_deref());
+    let (version_ok, version_detail) = postgres_version(sys).await;
     row("postgres-version", version_ok, &version_detail);
     row(
         "state-file",
