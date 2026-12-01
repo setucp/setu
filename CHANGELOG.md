@@ -3,6 +3,22 @@
 All notable changes to Setu. Release notes are cut from the section
 matching the tag.
 
+## Unreleased
+
+### Added
+
+- **A site's limits can be changed after it is created.** `GET` and
+  `PUT /sites/{id}/limits` read and set the site's plan and per-site
+  overrides (memory, CPU); the panel's site page has a form for
+  them that shows the room left on the server and warns when the new
+  memory is below the site's 24 h peak. A change runs a
+  `limits_update` job: the agent applies memory and CPU at once
+  (`setu helper apply-limits`, `systemctl set-property --runtime`) and
+  rewrites the unit's drop-in so they survive a restart. Editing a plan
+  re-applies its limits to every site that follows it, and the plan
+  form says how many sites that is. Server capacity counts each site's
+  effective memory.
+
 ## 0.1.9 — 2026-12-01
 
 0.1.8 was never tagged or released; this release follows 0.1.7.
@@ -27,8 +43,9 @@ matching the tag.
   `--tls internal` where it uses Caddy's internal CA (a run without it
   switches the server to ACME certificates), and on the control plane
   `--panel-host`/`--upstream` as at install
-  ([OPERATIONS.md](docs/OPERATIONS.md#changing-the-tls-mode-or-the-panel-host)). The manual restore in OPERATIONS.md follows the
-  same pattern and keeps the password off every command line.
+  ([OPERATIONS.md](docs/OPERATIONS.md#changing-the-tls-mode-or-the-panel-host)).
+  The manual restore in OPERATIONS.md follows the same pattern and keeps
+  the password off every command line.
 - **A dump with an object only a superuser can create no longer
   restores** (an extension that is not trusted and was installed by
   hand, an event trigger, a subscription): `pg_restore` fails after the
