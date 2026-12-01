@@ -17,7 +17,7 @@ fail() {
 [[ -f "${ASSET}" ]] || fail "missing ${ASSET}"
 
 EXPECTED='setu ALL=(root) NOPASSWD: /opt/setu/setu helper *
-setu ALL=(postgres) NOPASSWD: /usr/bin/psql, /usr/bin/pg_dump, /usr/bin/pg_restore'
+setu ALL=(postgres) NOPASSWD: /usr/bin/psql, /usr/bin/pg_dump'
 [[ "$(cat "${ASSET}")" == "${EXPECTED}" ]] || fail "asset differs from the spec §4 golden text"
 
 # Prefer classic sudo's visudo (Ubuntu 24.04 ships it); Ubuntu >= 25.10

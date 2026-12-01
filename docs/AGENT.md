@@ -188,7 +188,9 @@ memory and CPU limits. The agent's only root path is `sudo -n
 /opt/setu/setu helper <verb> --site <short>` with typed JSON on stdin;
 the verbs are `site-create`, `write-unit`, `write-env`, `install`,
 `switch-version`, `unit`, `backup`, `restore` and `site-remove`.
-Postgres admin is `psql`, `pg_dump` and `pg_restore` as `postgres`.
+Postgres admin is `psql` and `pg_dump` as `postgres`; `pg_restore` runs as
+`setu`, logged in as a throwaway member of the site role (never a
+superuser session: a site's dump is site code).
 Logs are read with `journalctl` as `setu` (group `systemd-journal`),
 not through the helper. The full model, verb table and sudoers file
 are in [SECURITY.md](SECURITY.md#the-helper).

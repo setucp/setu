@@ -369,7 +369,7 @@ rejects `requiretty` (R70):
 
 ```
 setu ALL=(root) NOPASSWD: /opt/setu/setu helper *
-setu ALL=(postgres) NOPASSWD: /usr/bin/psql, /usr/bin/pg_dump, /usr/bin/pg_restore
+setu ALL=(postgres) NOPASSWD: /usr/bin/psql, /usr/bin/pg_dump
 ```
 
 `helper *` is safe because every verb's only arguments are `--site
@@ -598,8 +598,12 @@ do not survive: psql `DROP DATABASE … WITH (FORCE)`, then
 create-role-if-absent / create-database-if-absent / `REVOKE` without a
 `\set pw` (the role and its password survive the drop; a missing role
 is created `LOGIN` without a password until the next
-`create_database`), then `pg_restore --no-owner --role=<site role> -d
-<db>` from stdin (R81). Dirs are restored by the helper (fresh staging,
+`create_database`), then `pg_restore --no-owner --no-privileges
+--role=<site role>` from stdin (R81), run as `setu` (not through sudo)
+and logged in over TCP as `setu_restore_<short>`, a role made for that
+restore (one connection, a day's validity, membership in the site role
+only), locked and dropped after (S-H1: a dump is site code and must not
+run in a superuser session). Dirs are restored by the helper (fresh staging,
 swap), with the unit stopped.
 
 ## 5. Agent protocol

@@ -2596,6 +2596,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "nix",
+ "rand 0.9.5",
  "rcgen",
  "reqwest",
  "rustls",

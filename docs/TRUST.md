@@ -37,7 +37,7 @@ The sudoers file is these two lines and nothing else:
 
 ```
 setu ALL=(root) NOPASSWD: /opt/setu/setu helper *
-setu ALL=(postgres) NOPASSWD: /usr/bin/psql, /usr/bin/pg_dump, /usr/bin/pg_restore
+setu ALL=(postgres) NOPASSWD: /usr/bin/psql, /usr/bin/pg_dump
 ```
 
 `helper *` is safe because the verbs take no free-form arguments.
