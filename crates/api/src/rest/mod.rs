@@ -10,6 +10,7 @@ pub mod certificate;
 pub mod docs;
 pub mod domain_check;
 pub mod jobs;
+pub mod limits;
 pub mod noindex;
 pub mod operators;
 pub mod panel;
@@ -120,6 +121,7 @@ pub fn router(state: AppState) -> Router {
         .route("/sites/{id}/certificate", get(certificate::get))
         .route("/sites/{id}/certificate/retry", post(certificate::retry))
         .route("/sites/{id}/www-redirect", put(www_redirect::set))
+        .route("/sites/{id}/limits", get(limits::get).put(limits::put))
         .route("/sites/{id}/aliases", get(aliases::get).put(aliases::put))
         .route("/sites/{id}/noindex", get(noindex::get).put(noindex::put))
         .route(

@@ -41,6 +41,7 @@ async fn store_overrides(db: &setu_db::Db, site_id: &str, memory_mb: i32, cpu_pe
                     cpu_percent: Some(cpu_percent),
                 },
             },
+            None,
         )
         .await
         .unwrap();

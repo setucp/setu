@@ -5,6 +5,7 @@
 use sqlx::PgPool;
 
 use crate::repo::jobs::{self, Job};
+use crate::repo::plans::{NewPlan, Plan};
 use crate::repo::sites::fits;
 use crate::{map_db_error, AppError};
 
@@ -41,6 +42,30 @@ pub(crate) const USED_MB_SQL: &str =
      FROM sites s JOIN plans p ON p.id = s.plan_id \
      LEFT JOIN site_limits l ON l.site_id = s.id \
      WHERE s.server_id = $1 AND s.id IS DISTINCT FROM $2";
+
+/// Memory a site may still take on a server holding `used_mb` (the
+/// site's own memory left out): the capacity rule of `fits` solved for
+/// the need, never below 0.
+fn room(memory_mb: Option<i64>, used_mb: i64, is_control_plane: bool) -> i64 {
+    (crate::repo::sites::free_mb(memory_mb, used_mb, is_control_plane)
+        - crate::repo::sites::SITE_OVERHEAD_MB)
+        .max(0)
+}
+
+/// The SQL sum of the effective memory of the sites on server `$1` with
+/// plan `$2` at memory `$3` (the value a plan edit is about to store).
+const USED_MB_WITH_PLAN_SQL: &str = "SELECT COALESCE(SUM(COALESCE(l.memory_mb, \
+            CASE WHEN s.plan_id = $2 THEN $3 ELSE p.memory_mb END)), 0)::BIGINT \
+     FROM sites s JOIN plans p ON p.id = s.plan_id \
+     LEFT JOIN site_limits l ON l.site_id = s.id \
+     WHERE s.server_id = $1";
+
+/// A plan edit and the `limits_update` jobs it queued.
+#[derive(Debug)]
+pub struct PlanUpdate {
+    pub plan: Plan,
+    pub jobs: Vec<Job>,
+}
 
 /// Plan memory, CPU and disk, then the memory and CPU overrides.
 type EffectiveRow = (i32, i32, i32, Option<i32>, Option<i32>);
@@ -94,8 +119,49 @@ impl<'a> Limits<'a> {
         })
     }
 
+    /// The most memory the site could be given on its server: the free
+    /// memory with the site's own effective memory taken out, less the
+    /// per-site overhead, never below 0. `not_found` for an unknown site.
+    pub async fn room_mb(&self, site_id: &str) -> Result<i64, AppError> {
+        let row: Option<(String, Option<i64>, bool)> = sqlx::query_as(
+            "SELECT s.server_id, v.memory_mb, v.is_control_plane \
+             FROM sites s JOIN servers v ON v.id = s.server_id WHERE s.id = $1",
+        )
+        .bind(site_id)
+        .fetch_optional(self.pool)
+        .await
+        .map_err(map_db_error)?;
+        let (server_id, memory_mb, is_control_plane) =
+            row.ok_or_else(|| AppError::not_found("site not found"))?;
+        let used: i64 = sqlx::query_scalar(USED_MB_SQL)
+            .bind(&server_id)
+            .bind(site_id)
+            .fetch_one(self.pool)
+            .await
+            .map_err(map_db_error)?;
+        Ok(room(memory_mb, used, is_control_plane))
+    }
+
+    /// The site's highest sampled memory since `since`, in MB rounded up
+    /// (`None` without samples).
+    pub async fn peak_memory_mb(
+        &self,
+        site_id: &str,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<i64>, AppError> {
+        sqlx::query_scalar(
+            "SELECT CEIL(MAX(memory_bytes) / 1048576.0)::BIGINT FROM site_metrics \
+             WHERE site_id = $1 AND at >= $2",
+        )
+        .bind(site_id)
+        .bind(since)
+        .fetch_one(self.pool)
+        .await
+        .map_err(map_db_error)
+    }
+
     /// Stores the site's plan and overrides and queues the [`LIMITS_JOB`]
-    /// that applies them, in one transaction. The site's server row is
+    /// that applies them (with `payload`), in one transaction. The site's server row is
     /// locked and the capacity rule rechecked with the site's own current
     /// memory taken out: `conflict` naming the server's free memory when
     /// the new effective memory does not fit. `not_found` for an unknown
@@ -104,6 +170,7 @@ impl<'a> Limits<'a> {
         &self,
         site_id: &str,
         change: &LimitsChange,
+        payload: Option<&serde_json::Value>,
     ) -> Result<Job, AppError> {
         let mut tx = self.pool.begin().await.map_err(map_db_error)?;
         let server_id: String =
@@ -134,11 +201,9 @@ impl<'a> Limits<'a> {
             .map_err(map_db_error)?;
         let need = i64::from(change.overrides.memory_mb.unwrap_or(plan_memory));
         if !fits(memory_mb, used, need, is_control_plane) {
-            let free = crate::repo::sites::free_mb(memory_mb, used, is_control_plane)
-                - crate::repo::sites::SITE_OVERHEAD_MB;
             return Err(AppError::conflict(format!(
                 "server has insufficient capacity: {need} MB asked, {} MB free",
-                free.max(0)
+                room(memory_mb, used, is_control_plane)
             )));
         }
         sqlx::query("UPDATE sites SET plan_id = $2, updated_at = now() WHERE id = $1")
@@ -167,8 +232,123 @@ impl<'a> Limits<'a> {
             .await
             .map_err(map_db_error)?;
         }
-        let job = jobs::insert(&mut *tx, LIMITS_JOB, Some(site_id), Some(&server_id), None).await?;
+        let job = jobs::insert(
+            &mut *tx,
+            LIMITS_JOB,
+            Some(site_id),
+            Some(&server_id),
+            payload,
+        )
+        .await?;
         tx.commit().await.map_err(map_db_error)?;
         Ok(job)
+    }
+
+    /// Updates plan `id` and, when its memory or CPU changed, queues a
+    /// [`LIMITS_JOB`] for every `running` or `stopped` site that follows
+    /// it (sites overriding both values are left alone; a `failed` site
+    /// picks its limits up on retry), in one transaction. A memory raise
+    /// rechecks the capacity of every server holding a following site
+    /// (servers locked in id order): `conflict` naming the first that does
+    /// not fit. `conflict` naming a site that has an active job. Nothing
+    /// is stored on a refusal; `not_found` for an unknown plan.
+    pub async fn update_plan(&self, id: &str, plan: &NewPlan) -> Result<PlanUpdate, AppError> {
+        let mut tx = self.pool.begin().await.map_err(map_db_error)?;
+        let (old_memory, old_cpu): (i32, i32) =
+            sqlx::query_as("SELECT memory_mb, cpu_percent FROM plans WHERE id = $1 FOR UPDATE")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_db_error)?
+                .ok_or_else(|| AppError::not_found("plan not found"))?;
+        let changed = old_memory != plan.memory_mb || old_cpu != plan.cpu_percent;
+        let mut queued = Vec::new();
+        if changed {
+            let servers: Vec<(String, String, Option<i64>, bool)> = sqlx::query_as(
+                "SELECT v.id, v.name, v.memory_mb, v.is_control_plane FROM servers v \
+                 WHERE v.id IN (SELECT server_id FROM sites WHERE plan_id = $1) \
+                 ORDER BY v.id FOR UPDATE OF v",
+            )
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(map_db_error)?;
+            if plan.memory_mb > old_memory {
+                for (server_id, name, memory_mb, is_control_plane) in &servers {
+                    let used: i64 = sqlx::query_scalar(USED_MB_WITH_PLAN_SQL)
+                        .bind(server_id)
+                        .bind(id)
+                        .bind(plan.memory_mb)
+                        .fetch_one(&mut *tx)
+                        .await
+                        .map_err(map_db_error)?;
+                    if !fits(*memory_mb, used, 0, *is_control_plane) {
+                        return Err(AppError::conflict(format!(
+                            "server {name} has insufficient capacity for the plan's {} MB \
+                             ({} MB of sites would run there); nothing changed",
+                            plan.memory_mb, used
+                        )));
+                    }
+                }
+            }
+            queued = sqlx::query_as(
+                "SELECT s.id, s.name, s.server_id, \
+                        EXISTS (SELECT 1 FROM jobs j WHERE j.site_id = s.id \
+                                AND j.status IN ('queued', 'running')) \
+                 FROM sites s LEFT JOIN site_limits l ON l.site_id = s.id \
+                 WHERE s.plan_id = $1 AND s.status IN ('running', 'stopped') \
+                   AND (l.memory_mb IS NULL OR l.cpu_percent IS NULL) \
+                 ORDER BY s.id",
+            )
+            .bind(id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(map_db_error)?;
+        }
+        let rows: Vec<(String, String, String, bool)> = queued;
+        if let Some((_, name, _, _)) = rows.iter().find(|r| r.3) {
+            return Err(AppError::conflict(format!(
+                "site {name} follows this plan and has an active job; retry when it finishes"
+            )));
+        }
+        let updated = sqlx::query_as::<_, Plan>(
+            "UPDATE plans SET name = $2, memory_mb = $3, cpu_percent = $4, disk_mb = $5, \
+                              allowed_app_ids = $6, updated_at = now() \
+             WHERE id = $1 \
+             RETURNING id, name, memory_mb, cpu_percent, disk_mb, allowed_app_ids, \
+                       created_at, updated_at",
+        )
+        .bind(id)
+        .bind(&plan.name)
+        .bind(plan.memory_mb)
+        .bind(plan.cpu_percent)
+        .bind(plan.disk_mb)
+        .bind(plan.allowed_app_ids.as_deref())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_db_error)?;
+        let payload = serde_json::json!({
+            "from": { "plan_id": id, "memory_mb": old_memory, "cpu_percent": old_cpu },
+            "to": { "plan_id": id, "memory_mb": plan.memory_mb, "cpu_percent": plan.cpu_percent },
+            "reason": "plan edited",
+        });
+        let mut jobs_out = Vec::with_capacity(rows.len());
+        for (site_id, _, server_id, _) in &rows {
+            jobs_out.push(
+                jobs::insert(
+                    &mut *tx,
+                    LIMITS_JOB,
+                    Some(site_id),
+                    Some(server_id),
+                    Some(&payload),
+                )
+                .await?,
+            );
+        }
+        tx.commit().await.map_err(map_db_error)?;
+        Ok(PlanUpdate {
+            plan: updated,
+            jobs: jobs_out,
+        })
     }
 }

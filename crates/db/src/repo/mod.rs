@@ -25,7 +25,7 @@ pub use backups::{Backup, Backups};
 pub use basic_auth::{BasicAuths, SiteBasicAuth, ROUTE_JOB};
 pub use commands::{AgentCommand, Commands, WaitError, NOTIFY_CHANNEL};
 pub use jobs::{Job, Jobs};
-pub use limits::{EffectiveLimits, Limits, LimitsChange, SiteLimits, LIMITS_JOB};
+pub use limits::{EffectiveLimits, Limits, LimitsChange, PlanUpdate, SiteLimits, LIMITS_JOB};
 pub use metrics::{LatestMetric, Metrics};
 pub use operators::{Operator, Operators};
 pub use options::Options;
