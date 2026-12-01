@@ -664,7 +664,7 @@
         "tags": [
           "super::auth"
         ],
-        "summary": "Log in: verify the argon2id hash, start a fresh session (a new random\ncookie, never the one the request carried: fixation guard) and return\nthe operator. Failures count per client IP (spec §7, behind Caddy or a\ntrusted proxy the forwarded address): 10 within 15 minutes → 429.",
+        "summary": "Log in: verify the argon2id hash, start a fresh session (a new random\ncookie, never the one the request carried: fixation guard) and return\nthe operator. Failures count per client IP (spec §7, behind Caddy or a\ntrusted proxy the forwarded address; an IPv6 client by its /64): 10\nwithin 15 minutes → 429; and per account from any address: 50 within\nan hour → 429 (S-M5).",
         "operationId": "login",
         "requestBody": {
           "content": {

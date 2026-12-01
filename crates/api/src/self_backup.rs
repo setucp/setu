@@ -143,7 +143,8 @@ impl BackupLock {
                 .ancestors()
                 .take_while(|d| d.starts_with(data_dir) && *d != data_dir)
             {
-                let _ = std::os::unix::fs::chown(d, Some(uid), Some(gid));
+                // lchown: a level swapped for a symlink is not followed.
+                let _ = std::os::unix::fs::lchown(d, Some(uid), Some(gid));
             }
         }
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
@@ -209,8 +210,7 @@ pub async fn run_once(
     let dir = backup_dir(data_dir);
     let name = format!("setu-{}.dump", now.format("%Y%m%dT%H%M%SZ"));
     let partial = dir.join(format!("{name}.partial"));
-    let finished = dir.join(&name);
-    let outcome = dump(runner, database_url, &dir, &partial, &finished).await;
+    let outcome = dump(runner, database_url, &dir, &name).await;
     match outcome {
         Ok(size) => {
             rec.last_success_at = Some(now);
@@ -236,42 +236,83 @@ pub async fn run_once(
     Ok(rec)
 }
 
+/// `pg_dump` into `<dir>/<name>.partial`, renamed to `<dir>/<name>`; the
+/// dump's size.
+///
+/// Root runs this too (`setu upgrade`, `sudo setu backup`), in a directory
+/// the service user owns. So no step resolves a path there (S-M4): the
+/// directory is opened without following a symlink, the file is created
+/// in it with `O_EXCL | O_NOFOLLOW` and handed to `pg_dump` as stdout (no
+/// `-f`, which `pg_dump` would reopen), handed to the directory's owner
+/// with `fchown` on the open file, and renamed with `renameat`. A rename
+/// that moved something else (the `.partial` entry swapped while
+/// `pg_dump` ran) is undone and fails the dump.
 async fn dump(
     runner: Arc<dyn Runner + Send + Sync>,
     database_url: &str,
     dir: &Path,
-    partial: &Path,
-    finished: &Path,
+    name: &str,
 ) -> Result<i64, String> {
-    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    use nix::fcntl::{AtFlags, OFlag};
+    use nix::sys::stat::Mode;
+    use nix::unistd::UnlinkatFlags;
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    let dir_fd = nix::fcntl::open(
+        dir,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("cannot open {}: {e}", dir.display()))?;
+    let dir_fd = std::fs::File::from(dir_fd);
+    dir_fd
+        .set_permissions(std::fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("cannot restrict {}: {e}", dir.display()))?;
-    let inv = pg_dump_invocation(database_url, partial)?;
-    // Created 0600 before pg_dump writes into it: pg_dump keeps the mode
-    // of an existing file. A leftover of the same name is replaced.
-    let _ = std::fs::remove_file(partial);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(partial)
-        .map_err(|e| format!("cannot create the dump file: {e}"))?;
+    let owner = dir_fd
+        .metadata()
+        .map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    let inv = pg_dump_invocation(database_url)?;
+    let partial = format!("{name}.partial");
+    // Created 0600 before pg_dump writes into it. A leftover of the same
+    // name is replaced (unlinkat removes a symlink, not its target).
+    let _ = nix::unistd::unlinkat(&dir_fd, partial.as_str(), UnlinkatFlags::NoRemoveDir);
+    let file = nix::fcntl::openat(
+        &dir_fd,
+        partial.as_str(),
+        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::from_bits_truncate(0o600),
+    )
+    .map_err(|e| format!("cannot create the dump file: {e}"))?;
+    let file = std::fs::File::from(file);
+    if nix::unistd::geteuid().is_root() && owner.uid() != 0 {
+        std::os::unix::fs::fchown(&file, Some(owner.uid()), Some(owner.gid()))
+            .map_err(|e| format!("cannot hand the dump file to its directory's owner: {e}"))?;
+    }
+    let kept = file
+        .try_clone()
+        .map_err(|e| format!("cannot keep the dump file open: {e}"))?;
     // The runner kills pg_dump at DUMP_TIMEOUT; this backstop (a minute
     // later) only guards a runner that does not.
     let backstop = DUMP_TIMEOUT + std::time::Duration::from_secs(60);
     tokio::time::timeout(
         backstop,
-        tokio::task::spawn_blocking(move || runner.run(&inv)),
+        tokio::task::spawn_blocking(move || runner.run(&inv, Some(file))),
     )
     .await
     .map_err(|_| format!("pg_dump did not finish within {} s", DUMP_TIMEOUT.as_secs()))?
     .map_err(|e| format!("pg_dump task: {e}"))??;
-    std::fs::rename(partial, finished).map_err(|e| format!("cannot finish the dump: {e}"))?;
-    let len = std::fs::metadata(finished)
-        .map_err(|e| e.to_string())?
-        .len();
-    Ok(i64::try_from(len).unwrap_or(i64::MAX))
+    nix::fcntl::renameat(&dir_fd, partial.as_str(), &dir_fd, name)
+        .map_err(|e| format!("cannot finish the dump: {e}"))?;
+    let meta = kept
+        .metadata()
+        .map_err(|e| format!("cannot read the dump file: {e}"))?;
+    let moved = nix::sys::stat::fstatat(&dir_fd, name, AtFlags::AT_SYMLINK_NOFOLLOW)
+        .map_err(|e| format!("cannot read the dump file: {e}"))?;
+    if (moved.st_dev, moved.st_ino) != (meta.dev(), meta.ino()) {
+        let _ = nix::unistd::unlinkat(&dir_fd, name, UnlinkatFlags::NoRemoveDir);
+        return Err("the dump file was replaced while pg_dump ran".to_string());
+    }
+    Ok(i64::try_from(meta.len()).unwrap_or(i64::MAX))
 }
 
 /// Keep the newest [`KEEP`] `setu-*.dump` files (names sort by time), and

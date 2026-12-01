@@ -44,6 +44,16 @@ matching the tag.
   logins an hour from all addresses together; at most 4 argon2 runs go
   at once and more than 32 waiting answer 429 (before, concurrent logins
   could hold the blocking pool's 512 threads, ~9.7 GiB).
+- **`setu upgrade` and `sudo setu backup` no longer follow a symlink in
+  the backup directory (S-M4, medium).** Root dumped the control plane
+  into `<data_dir>/backups/setu`, which `setu` owns, then `chown`ed the
+  dump by path: `setu` could swap the finished dump for a symlink to
+  `/opt/setu/setu` and own the program its sudoers rule runs as root, or
+  swap the `.partial` so `pg_dump` overwrote any file. The dump is now
+  created in an open directory handle with `O_EXCL | O_NOFOLLOW`,
+  written by `pg_dump` to stdout (no `-f`), handed to the directory's
+  owner with `fchown` and renamed with `renameat`; a dump whose name was
+  swapped while it ran fails and is removed.
 
 ### Fixed
 

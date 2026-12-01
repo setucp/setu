@@ -83,7 +83,15 @@ impl std::fmt::Debug for Invocation {
 
 /// Runs an [`Invocation`] (the real one spawns; tests record).
 pub trait Runner {
-    fn run(&self, inv: &Invocation) -> Result<(), String>;
+    /// Runs `inv` with its stdout on `stdout` (the dump file, opened by
+    /// the caller so the child never resolves a path: S-M4), or on
+    /// `/dev/null` when `None`.
+    fn run(&self, inv: &Invocation, stdout: Option<std::fs::File>) -> Result<(), String>;
+}
+
+/// The child's stdout: the given file, or nothing.
+fn stdout_of(stdout: Option<std::fs::File>) -> std::process::Stdio {
+    stdout.map_or_else(std::process::Stdio::null, std::process::Stdio::from)
 }
 
 /// "`pg_dump` failed: exit status: 1: <its stderr, trimmed>" (#15).
@@ -102,11 +110,11 @@ fn failure(program: &str, status: std::process::ExitStatus, stderr: &[u8]) -> St
 pub struct ProcessRunner;
 
 impl Runner for ProcessRunner {
-    fn run(&self, inv: &Invocation) -> Result<(), String> {
+    fn run(&self, inv: &Invocation, stdout: Option<std::fs::File>) -> Result<(), String> {
         let out = std::process::Command::new(&inv.program)
             .args(&inv.args)
             .envs(inv.env.iter().map(|(k, v)| (k, v)))
-            .stdout(std::process::Stdio::null())
+            .stdout(stdout_of(stdout))
             .stderr(std::process::Stdio::piped())
             .output()
             .map_err(|e| format!("cannot run {}: {e}", inv.program))?;
@@ -126,11 +134,11 @@ pub struct TimedProcessRunner {
 }
 
 impl Runner for TimedProcessRunner {
-    fn run(&self, inv: &Invocation) -> Result<(), String> {
+    fn run(&self, inv: &Invocation, stdout: Option<std::fs::File>) -> Result<(), String> {
         let mut child = std::process::Command::new(&inv.program)
             .args(&inv.args)
             .envs(inv.env.iter().map(|(k, v)| (k, v)))
-            .stdout(std::process::Stdio::null())
+            .stdout(stdout_of(stdout))
             .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|e| format!("cannot run {}: {e}", inv.program))?;
@@ -184,9 +192,12 @@ fn decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// `pg_dump -Fc -w -f <out>` against `database_url`, the connection in
-/// the child's environment only.
-pub fn pg_dump_invocation(database_url: &str, out: &Path) -> Result<Invocation, String> {
+/// `pg_dump -Fc -w` against `database_url`, the connection in the child's
+/// environment only. The dump goes to stdout, which the caller points at
+/// a file it opened itself (no `-f`: `pg_dump` running as root would
+/// reopen the path, and follow a symlink planted there, S-M4). A regular
+/// file on stdout is seekable, so the archive keeps its data offsets.
+pub fn pg_dump_invocation(database_url: &str) -> Result<Invocation, String> {
     let url = url::Url::parse(database_url)
         .map_err(|_| "the configured database URL does not parse".to_string())?;
     if !matches!(url.scheme(), "postgres" | "postgresql") {
@@ -230,12 +241,7 @@ pub fn pg_dump_invocation(database_url: &str, out: &Path) -> Result<Invocation, 
     }
     Ok(Invocation {
         program: "pg_dump".to_string(),
-        args: vec![
-            "-Fc".to_string(),
-            "-w".to_string(),
-            "-f".to_string(),
-            out.display().to_string(),
-        ],
+        args: vec!["-Fc".to_string(), "-w".to_string()],
         env,
     })
 }
@@ -254,18 +260,20 @@ pub fn backup(
     let mut partial_name = out.as_os_str().to_owned();
     partial_name.push(".partial");
     let partial = std::path::PathBuf::from(partial_name);
-    let inv = pg_dump_invocation(database_url, &partial)?;
+    let inv = pg_dump_invocation(database_url)?;
     let _lock = crate::self_backup::BackupLock::try_acquire(data_dir).map_err(|e| e.message)?;
     // Written beside `out` and renamed on success, so a failed run leaves
     // an existing `out` alone, and created 0600 like the nightly dump.
+    // `create_new` refuses a symlink planted at the name, and `pg_dump`
+    // writes to this handle, never to the path (S-M4).
     let _ = std::fs::remove_file(&partial);
-    std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&partial)
         .map_err(|e| format!("cannot create {}: {e}", partial.display()))?;
-    let result = runner.run(&inv).and_then(|()| {
+    let result = runner.run(&inv, Some(file)).and_then(|()| {
         std::fs::rename(&partial, out).map_err(|e| format!("cannot move the dump into place: {e}"))
     });
     if result.is_err() {
@@ -283,7 +291,8 @@ mod tests {
     struct Recorder(Mutex<Vec<Invocation>>);
 
     impl Runner for Recorder {
-        fn run(&self, inv: &Invocation) -> Result<(), String> {
+        fn run(&self, inv: &Invocation, stdout: Option<std::fs::File>) -> Result<(), String> {
+            assert!(stdout.is_some(), "the dump goes to an open file");
             self.0.lock().unwrap().push(inv.clone());
             Ok(())
         }
@@ -304,15 +313,7 @@ mod tests {
         let calls = rec.0.lock().unwrap();
         let inv = &calls[0];
         assert_eq!(inv.program, "pg_dump");
-        assert_eq!(
-            inv.args,
-            [
-                "-Fc".to_string(),
-                "-w".into(),
-                "-f".into(),
-                format!("{}.partial", out.display())
-            ]
-        );
+        assert_eq!(inv.args, ["-Fc".to_string(), "-w".into()]);
         assert!(
             inv.args
                 .iter()
@@ -338,9 +339,9 @@ mod tests {
     struct Failing;
 
     impl Runner for Failing {
-        fn run(&self, inv: &Invocation) -> Result<(), String> {
-            // pg_dump creates its output before it fails.
-            std::fs::write(inv.args.last().unwrap(), b"").unwrap();
+        fn run(&self, _inv: &Invocation, stdout: Option<std::fs::File>) -> Result<(), String> {
+            // pg_dump writes part of its output before it fails.
+            std::io::Write::write_all(&mut stdout.unwrap(), b"PGDMP").unwrap();
             Err("pg_dump failed: exit status: 1: boom".into())
         }
     }
@@ -357,7 +358,7 @@ mod tests {
     struct Silent;
 
     impl Runner for Silent {
-        fn run(&self, _inv: &Invocation) -> Result<(), String> {
+        fn run(&self, _inv: &Invocation, _stdout: Option<std::fs::File>) -> Result<(), String> {
             Err("cannot run pg_dump".into())
         }
     }
@@ -395,23 +396,20 @@ mod tests {
             args: vec!["-c".into(), "echo 'no such table' >&2; exit 1".into()],
             env: vec![],
         };
-        let e = ProcessRunner.run(&inv).unwrap_err();
+        let e = ProcessRunner.run(&inv, None).unwrap_err();
         assert!(e.contains("no such table"), "{e}");
         let e = TimedProcessRunner {
             timeout: std::time::Duration::from_secs(5),
         }
-        .run(&inv)
+        .run(&inv, None)
         .unwrap_err();
         assert!(e.contains("no such table"), "{e}");
     }
 
     #[test]
     fn socket_host_from_the_query() {
-        let inv = pg_dump_invocation(
-            "postgresql:///setu?host=/var/run/postgresql&user=setu",
-            Path::new("o"),
-        )
-        .unwrap();
+        let inv =
+            pg_dump_invocation("postgresql:///setu?host=/var/run/postgresql&user=setu").unwrap();
         assert!(inv
             .env
             .contains(&("PGHOST".to_string(), "/var/run/postgresql".to_string())));
@@ -419,7 +417,7 @@ mod tests {
             .env
             .contains(&("PGUSER".to_string(), "setu".to_string())));
         assert!(!inv.env.iter().any(|(k, _)| k == "PGPASSWORD"));
-        assert!(pg_dump_invocation("mysql://x@y/z", Path::new("o")).is_err());
+        assert!(pg_dump_invocation("mysql://x@y/z").is_err());
     }
 
     #[test]

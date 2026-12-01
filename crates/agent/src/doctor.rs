@@ -200,7 +200,8 @@ pub async fn doctor_rows(
         rows.push(DoctorRow {
             name,
             ok,
-            warn_only: false,
+            // An old minor is for the operator to schedule, not a broken install.
+            warn_only: name == "postgres-version",
             detail: detail.to_string(),
         });
     };
@@ -293,10 +294,6 @@ pub async fn doctor_rows(
         probe.control_plane_ok(config).await,
         &format!("{}/healthz", config.base_url()),
     );
-    // An old minor is for the operator to schedule, not a broken install.
-    for r in &mut rows {
-        r.warn_only = r.name == "postgres-version";
-    }
     rows
 }
 

@@ -1020,7 +1020,8 @@ separator `_`, nested `__`, R5): `listen` (`unix:<abs path>` or
 `bind_addr`, R48), `database_url`, `secret_key` (64 hex), `public_url`,
 `trusted_proxies` (CIDRs or bare IPs; env form comma-separated; default
 `["127.0.0.1/32"]`, R50), `data_dir` (default `/var/lib/setu`, R47).
-`setu backup --out <file>` runs `pg_dump -Fc -w -f <file>` with
+`setu backup --out <file>` runs `pg_dump -Fc -w` into `<file>.partial`
+(created `O_EXCL`, given as stdout, renamed on success; S-M4) with
 `PGHOST/PGPORT/PGUSER/PGDATABASE/PGPASSWORD` (and `PGSSLMODE`) from the
 configured URL in the child's environment, never argv (R113). `setu
 setting set` accepts only `tls_internal` with `true`/`false`; the setup

@@ -161,7 +161,9 @@ fn unit_enabled(unit: &str) -> bool {
 }
 
 /// Takes a control-plane backup into the self-backup directory; the dump
-/// is handed to the owner of that directory (`setu`), since root wrote it.
+/// belongs to the owner of that directory (`setu`): `self_backup` hands it
+/// over with `fchown` on the open file (S-M4: a `chown` by path here
+/// followed a symlink planted at the dump's name).
 async fn backup_control_plane() -> Result<String, String> {
     let config = setu_common::Config::load().map_err(|e| e.to_string())?;
     let db = setu_db::Db::connect(&config.database_url)
@@ -183,10 +185,6 @@ async fn backup_control_plane() -> Result<String, String> {
     }
     let dir = crate::self_backup::backup_dir(&config.data_dir);
     let file = dir.join(rec.file.unwrap_or_default());
-    if let Ok(meta) = std::fs::metadata(&dir) {
-        use std::os::unix::fs::MetadataExt as _;
-        let _ = std::os::unix::fs::chown(&file, Some(meta.uid()), Some(meta.gid()));
-    }
     Ok(file.display().to_string())
 }
 
