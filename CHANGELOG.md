@@ -71,7 +71,10 @@ matching the tag.
   that set a 1 ms `transaction_timeout` on its database (Postgres 17+)
   could end a cleanup's session before its first `SET` ran; the
   timeouts now go in the connection's startup options, which outrank a
-  database's settings.
+  database's settings. The agent reads `server_version_num` once to know
+  whether `transaction_timeout` exists (Postgres 17+); it never guesses
+  the version from an error message, which a non-English server
+  translates.
 - **`setu upgrade` and `sudo setu backup` no longer follow a symlink in
   the backup directory (S-M4, medium).** Root dumped the control plane
   into `<data_dir>/backups/setu`, which `setu` owns, then `chown`ed the

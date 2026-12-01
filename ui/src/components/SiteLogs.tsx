@@ -1,5 +1,5 @@
 import * as React from "react";
-import { useSseStream } from "@/lib/sse";
+import { REFUSED_RETRY_MS, useSseStream } from "@/lib/sse";
 import { LogPanel } from "./LogPanel";
 
 /** Live site logs (journal tail over SSE) with auto-scroll, pause and copy. */
@@ -27,7 +27,7 @@ export function SiteLogs({ siteId }: { siteId: string }) {
           className="mt-2 text-sm text-muted-foreground"
         >
           The log stream was not opened. Too many log streams may be open: close another Logs tab.
-          Retrying in 10 seconds.
+          Retrying in {REFUSED_RETRY_MS / 1000} seconds.
         </p>
       )}
     </>

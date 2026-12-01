@@ -32,6 +32,12 @@ fn psql() -> Vec<String> {
 }
 const PW: &str = "Zx9secretPw42";
 
+/// A `PsqlSudo` that knows its server is 18, so no version query is among
+/// the counted calls (the version read has its own tests).
+fn known(runner: FakeRunner) -> PsqlSudo<FakeRunner> {
+    PsqlSudo::new(runner).with_server_version(180_000)
+}
+
 fn argv(call: &(Vec<String>, Vec<u8>)) -> Vec<String> {
     call.0.clone()
 }
@@ -75,7 +81,7 @@ fn present() -> RunOutput {
 #[tokio::test]
 async fn create_or_alter_sends_password_on_stdin_only() {
     let runner = FakeRunner::new();
-    let pg = PsqlSudo::new(runner.clone());
+    let pg = known(runner.clone());
     pg.create_or_alter("site_abcd1234", "site_abcd1234", PW)
         .await
         .expect("create_or_alter");
@@ -114,43 +120,105 @@ async fn create_or_alter_sends_password_on_stdin_only() {
     assert_eq!(runner.calls().len(), 2, "refused before running anything");
 }
 
-/// Review 75d1ba4, 3: the timeouts are off in the startup options. A
-/// server older than 17 refuses `transaction_timeout` there (before the
-/// script runs): the same call is made once more without it, and later
-/// scripts leave it out from the start.
+/// The version query `PsqlSudo` sends before its first superuser script.
+fn version_query() -> Vec<String> {
+    [
+        "sudo",
+        "-n",
+        "-u",
+        "postgres",
+        "psql",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-X",
+        "-q",
+        "-At",
+        "-c",
+        "SHOW server_version_num",
+        "-d",
+        "dbname='postgres' options='-c statement_timeout=0 -c lock_timeout=0'",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+fn version(num: &str) -> RunOutput {
+    RunOutput {
+        success: true,
+        stdout: format!("{num}\n").into_bytes(),
+        stderr: Vec::new(),
+    }
+}
+
+/// Review 0642593, 1: the version is read once, never inferred from an
+/// error (the server translates those). Below 170000 no superuser script
+/// sends `transaction_timeout`; the query is not repeated for a clone.
 #[tokio::test]
-async fn a_server_before_17_is_asked_again_without_transaction_timeout() {
+async fn a_server_before_17_never_gets_transaction_timeout() {
+    let runner = FakeRunner::new();
+    runner.push(version("160010"));
+    let pg = PsqlSudo::new(runner.clone());
+    pg.drop("site_abcd1234", "site_abcd1234")
+        .await
+        .expect("dropped");
+    pg.clone().list_databases().await.expect("listed");
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 3, "one version query, then one call each");
+    assert_eq!(argv(&calls[0]), version_query());
+    for call in &calls[1..] {
+        assert!(
+            !call.0.iter().any(|a| a.contains("transaction_timeout")),
+            "{:?}",
+            call.0
+        );
+    }
+    assert_eq!(
+        calls[1].0.last().map(String::as_str),
+        Some("dbname='postgres' options='-c statement_timeout=0 -c lock_timeout=0'")
+    );
+}
+
+#[tokio::test]
+async fn a_server_from_17_gets_transaction_timeout_off_at_startup() {
+    let runner = FakeRunner::new();
+    runner.push(version("180001"));
+    let pg = PsqlSudo::new(runner.clone());
+    pg.drop("site_abcd1234", "site_abcd1234")
+        .await
+        .expect("dropped");
+    pg.list_databases().await.expect("listed");
+    let calls = runner.calls();
+    assert_eq!(calls.len(), 3, "the version is asked once");
+    assert_eq!(argv(&calls[0]), version_query());
+    assert_eq!(argv(&calls[1]), psql());
+    assert_eq!(
+        calls[2].0.last(),
+        Some(&superuser_conninfo("postgres", true))
+    );
+}
+
+/// A failed or unreadable version read fails the call: nothing is guessed
+/// and no script runs; the next call asks again.
+#[tokio::test]
+async fn an_unreadable_server_version_fails_the_call() {
     let runner = FakeRunner::new();
     runner.push(RunOutput {
         success: false,
         stdout: Vec::new(),
-        stderr: b"psql: error: connection to server on socket \"/var/run/postgresql/.s.PGSQL.5432\" failed: \
-                  FATAL:  unrecognized configuration parameter \"transaction_timeout\"\n"
-            .to_vec(),
+        stderr: b"psql: error: FATAL:  Verbindung abgelehnt\n".to_vec(),
     });
+    runner.push(version("sechzehn"));
     let pg = PsqlSudo::new(runner.clone());
-    pg.drop("site_abcd1234", "site_abcd1234")
+    let err = pg
+        .drop("site_abcd1234", "site_abcd1234")
         .await
-        .expect("retried without it");
-    pg.list_databases().await.expect("listed");
+        .expect_err("no version");
+    assert!(err.to_string().contains("Verbindung abgelehnt"), "{err}");
+    let err = pg.list_databases().await.expect_err("not a number");
+    assert!(err.to_string().contains("\"sechzehn\""), "{err}");
     let calls = runner.calls();
-    assert_eq!(calls.len(), 3, "one refused start, then one call each");
-    assert_eq!(argv(&calls[0]), psql());
-    assert_eq!(stdin(&calls[0]), stdin(&calls[1]), "the same script again");
-    let mut old = PSQL_BASE
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
-    old.extend([
-        "-d".to_string(),
-        "dbname='postgres' options='-c statement_timeout=0 -c lock_timeout=0'".to_string(),
-    ]);
-    assert_eq!(argv(&calls[1]), old);
-    assert_eq!(
-        calls[2].0.last().map(String::as_str),
-        Some("dbname='postgres' options='-c statement_timeout=0 -c lock_timeout=0'"),
-        "no transaction_timeout once the server refused it"
-    );
+    assert_eq!(calls.len(), 2, "no script ran");
+    assert!(calls.iter().all(|c| argv(c) == version_query()));
 }
 
 #[test]
@@ -174,7 +242,7 @@ async fn psql_errors_are_redacted() {
         stderr: format!("psql:<stdin>:3: ERROR:  syntax error at or near \"{PW}\"\nmore {PW}\n")
             .into_bytes(),
     });
-    let pg = PsqlSudo::new(runner.clone());
+    let pg = known(runner.clone());
     let err = pg
         .create_or_alter("site_abcd1234", "site_abcd1234", PW)
         .await
@@ -188,7 +256,7 @@ async fn psql_errors_are_redacted() {
 #[tokio::test]
 async fn restore_replace_drops_with_force_then_restores() {
     let runner = FakeRunner::new();
-    let pg = PsqlSudo::new(runner.clone());
+    let pg = known(runner.clone());
     let dir = tempfile::tempdir().expect("tempdir");
     let input = dir.path().join("in.dump");
     std::fs::write(&input, b"PGDMP-bytes").expect("write dump");
@@ -328,7 +396,7 @@ fn assert_lock_then_cleanup(calls: &[(Vec<String>, Vec<u8>)]) {
 #[tokio::test]
 async fn a_failed_restore_still_drops_the_restore_role() {
     let runner = FakeRunner::new();
-    let pg = PsqlSudo::new(runner.clone()).with_site_address("127.0.0.1", 55440);
+    let pg = known(runner.clone()).with_site_address("127.0.0.1", 55440);
     let dir = tempfile::tempdir().expect("tempdir");
     let input = dir.path().join("in.dump");
     std::fs::write(&input, b"PGDMP-bytes").expect("write dump");
@@ -368,7 +436,7 @@ async fn a_failed_restore_still_drops_the_restore_role() {
 #[tokio::test]
 async fn a_failed_setup_still_cleans_up_the_restore_role() {
     let runner = FakeRunner::new();
-    let pg = PsqlSudo::new(runner.clone());
+    let pg = known(runner.clone());
     let dir = tempfile::tempdir().expect("tempdir");
     let input = dir.path().join("in.dump");
     std::fs::write(&input, b"PGDMP-bytes").expect("write dump");
@@ -402,7 +470,7 @@ async fn a_failed_setup_still_cleans_up_the_restore_role() {
 #[tokio::test]
 async fn a_failed_drop_in_the_site_database_falls_back_to_the_postgres_database() {
     let runner = FakeRunner::new();
-    let pg = PsqlSudo::new(runner.clone());
+    let pg = known(runner.clone());
     let dir = tempfile::tempdir().expect("tempdir");
     let input = dir.path().join("in.dump");
     std::fs::write(&input, b"PGDMP-bytes").expect("write dump");
@@ -432,7 +500,7 @@ async fn a_failed_drop_in_the_site_database_falls_back_to_the_postgres_database(
 #[tokio::test]
 async fn an_absent_restore_role_is_not_dropped_in_the_site_database() {
     let runner = FakeRunner::new();
-    let pg = PsqlSudo::new(runner.clone());
+    let pg = known(runner.clone());
     let dir = tempfile::tempdir().expect("tempdir");
     let input = dir.path().join("in.dump");
     std::fs::write(&input, b"PGDMP-bytes").expect("write dump");
@@ -449,7 +517,7 @@ async fn an_absent_restore_role_is_not_dropped_in_the_site_database() {
 #[tokio::test]
 async fn a_failed_lock_still_drops_in_the_site_database() {
     let runner = FakeRunner::new();
-    let pg = PsqlSudo::new(runner.clone());
+    let pg = known(runner.clone());
     let dir = tempfile::tempdir().expect("tempdir");
     let input = dir.path().join("in.dump");
     std::fs::write(&input, b"PGDMP-bytes").expect("write dump");
@@ -475,7 +543,7 @@ async fn a_failed_lock_still_drops_in_the_site_database() {
 #[tokio::test]
 async fn list_databases_pins_the_search_path() {
     let runner = FakeRunner::new();
-    let pg = PsqlSudo::new(runner.clone());
+    let pg = known(runner.clone());
     pg.list_databases().await.expect("list");
     let calls = runner.calls();
     let args = &calls[0].0;
@@ -495,7 +563,7 @@ async fn list_databases_pins_the_search_path() {
 #[tokio::test]
 async fn revoke_public_connect_is_issued() {
     let runner = FakeRunner::new();
-    let pg = PsqlSudo::new(runner.clone());
+    let pg = known(runner.clone());
     pg.create_or_alter("site_abcd1234", "site_abcd1234", PW)
         .await
         .expect("create_or_alter");
@@ -524,7 +592,7 @@ async fn revoke_public_connect_is_issued() {
 #[tokio::test]
 async fn postgres_refuses_non_site_identifiers() {
     let runner = FakeRunner::new();
-    let pg = PsqlSudo::new(runner.clone());
+    let pg = known(runner.clone());
     let dir = tempfile::tempdir().expect("tempdir");
     let file = dir.path().join("x.dump");
     std::fs::write(&file, b"PGDMP").expect("write");

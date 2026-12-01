@@ -386,8 +386,8 @@ impl Command {
 
     /// TTL of the command (its `expires_at`) and the control plane's
     /// wait: `install` 15 min, `health` grace + 30 s, `backup`/`restore`
-    /// 60 min, `fetch_logs`/`fetch_system_logs`/`cert_status` 15 s, everything else
-    /// 2 min (spec §5).
+    /// 60 min, `fetch_logs`/`fetch_system_logs`/`cert_status` 15 s,
+    /// everything else 2 min (spec §5).
     pub fn default_timeout(&self) -> Duration {
         match self {
             Self::Install { .. } => INSTALL_TIMEOUT,
