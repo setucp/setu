@@ -3,6 +3,19 @@
 All notable changes to Setu. Release notes are cut from the section
 matching the tag.
 
+## Unreleased
+
+### Fixed
+
+- **Sites run with two glibc malloc arenas** (`Environment=MALLOC_ARENA_MAX=2` in
+  `setu-site@.service`). With glibc's default of eight arenas per core, a
+  multi-threaded site keeps memory it has freed in per-thread arenas: a Vyasa
+  docs site syncing 1,300 pages went from about 100 to 231 MiB of anonymous
+  memory and stayed there, and one with 2,000 pages was OOM-killed at its
+  512 MiB limit. With two arenas the same sync peaked at 94 MiB. A site's own
+  env file can still set another value. Existing servers get it by running
+  `setu agent install-system` again and restarting the sites.
+
 ## 0.1.9 — 2026-12-01
 
 0.1.8 was never tagged or released; this release follows 0.1.7.

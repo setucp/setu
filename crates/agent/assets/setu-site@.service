@@ -7,6 +7,9 @@ Wants=network-online.target
 Type=simple
 User=setu-site-%i
 Group=setu-site-%i
+# Two glibc malloc arenas: with the default (8 per core) a site keeps freed memory in per-thread arenas and grows
+# toward its MemoryMax. The site's env file can override it (EnvironmentFile wins over Environment).
+Environment=MALLOC_ARENA_MAX=2
 EnvironmentFile=/srv/setu/sites/%i/env
 Restart=on-failure
 RestartSec=2
