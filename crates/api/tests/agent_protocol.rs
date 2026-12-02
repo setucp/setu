@@ -397,7 +397,6 @@ async fn heartbeat_updates_last_seen_and_metrics() {
             domain: "hello-1.example.com".to_string(),
             owner_email: "owner@example.com".to_string(),
             env_sealed: json!([]),
-            plan_memory_mb: 64,
         })
         .await
         .expect("create site");
@@ -686,7 +685,6 @@ async fn heartbeat_ignores_foreign_site_metrics() {
                 domain: domain.to_string(),
                 owner_email: "owner@example.com".to_string(),
                 env_sealed: json!([]),
-                plan_memory_mb: 64,
             })
             .await
             .expect("create site")

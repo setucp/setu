@@ -640,7 +640,6 @@ pub async fn create(
                 domain: domain.clone(),
                 owner_email: body.owner_email.clone(),
                 env_sealed: serde_json::json!([]),
-                plan_memory_mb: i64::from(plan.memory_mb),
             },
             |alloc| {
                 setu_jobs::resolve_site_env(

@@ -468,7 +468,6 @@ async fn update_site_409_while_job_running() {
             domain: format!("{}.example.com", unique("busy")),
             owner_email: "owner@example.com".to_string(),
             env_sealed: json!([]),
-            plan_memory_mb: 512,
         })
         .await
         .expect("create site");

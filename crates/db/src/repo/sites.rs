@@ -86,8 +86,6 @@ pub struct NewSite {
     pub domain: String,
     pub owner_email: String,
     pub env_sealed: Value,
-    /// The plan's memory (MB) counted for this site's admission.
-    pub plan_memory_mb: i64,
 }
 
 impl std::fmt::Debug for NewSite {
@@ -101,7 +99,6 @@ impl std::fmt::Debug for NewSite {
             .field("domain", &self.domain)
             .field("env_sealed", &"[redacted]")
             .field("owner_email", &self.owner_email)
-            .field("plan_memory_mb", &self.plan_memory_mb)
             .finish()
     }
 }
@@ -222,6 +219,18 @@ impl<'a> Sites<'a> {
         F: FnOnce(&Allocation) -> Result<Value, AppError>,
     {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
+        // The plan's memory, read under a share lock in this transaction: a
+        // plan edit that commits first is seen, and one that starts later
+        // waits for this create (and then counts the new site). Plan before
+        // hosts and server, the order `update_plan` and `change_with_job` use.
+        let plan_memory_mb: i64 = i64::from(
+            sqlx::query_scalar::<_, i32>("SELECT memory_mb FROM plans WHERE id = $1 FOR SHARE")
+                .bind(&new.plan_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?
+                .ok_or_else(|| AppError::not_found("plan not found"))?,
+        );
         crate::repo::aliases::lock_hosts(&mut tx).await?;
 
         let taken: Option<String> =
@@ -278,7 +287,7 @@ impl<'a> Sites<'a> {
                 }
                 candidates
                     .into_iter()
-                    .filter(|c| fits(c.memory_mb, c.used, new.plan_memory_mb, c.is_control_plane))
+                    .filter(|c| fits(c.memory_mb, c.used, plan_memory_mb, c.is_control_plane))
                     .max_by_key(|c| free_mb(c.memory_mb, c.used, c.is_control_plane))
                     .map(|c| c.id)
                     .ok_or(CreateError::NoCapacity)?
@@ -313,7 +322,7 @@ impl<'a> Sites<'a> {
         if !fits(
             server.memory_mb,
             used,
-            new.plan_memory_mb,
+            plan_memory_mb,
             server.is_control_plane,
         ) {
             return Err(CreateError::NoCapacity);

@@ -82,7 +82,7 @@ async fn catalogue(db: &Db, memory_mb: i32) -> String {
         .id
 }
 
-fn new_site(server_id: Option<&str>, plan_id: &str, domain: &str, mem: i64) -> NewSite {
+fn new_site(server_id: Option<&str>, plan_id: &str, domain: &str) -> NewSite {
     NewSite {
         name: domain.to_string(),
         app_id: "hello".to_string(),
@@ -92,7 +92,6 @@ fn new_site(server_id: Option<&str>, plan_id: &str, domain: &str, mem: i64) -> N
         domain: domain.to_string(),
         owner_email: "owner@example.com".to_string(),
         env_sealed: serde_json::json!([]),
-        plan_memory_mb: mem,
     }
 }
 
@@ -100,7 +99,7 @@ async fn site(db: &Db) -> setu_db::Site {
     let server = online_server(db, 100_000, false).await;
     let plan = catalogue(db, 512).await;
     db.sites()
-        .create(&new_site(Some(&server.id), &plan, "a.example.com", 512))
+        .create(&new_site(Some(&server.id), &plan, "a.example.com"))
         .await
         .expect("create site")
 }
@@ -444,7 +443,6 @@ async fn create_site_allocates_distinct_ports_under_concurrency() {
                     server_id.as_deref(),
                     &plan,
                     &format!("s{i}.example.com"),
-                    64,
                 ))
                 .await
         }));
@@ -475,7 +473,7 @@ async fn create_site_refuses_over_85_percent() {
     // 85 % of 2000 = 1700. Each site costs 512 + 256.
     let server = online_server(&db, 2000, false).await;
     let plan = catalogue(&db, 512).await;
-    let s = |d: &str| new_site(Some(&server.id), &plan, d, 512);
+    let s = |d: &str| new_site(Some(&server.id), &plan, d);
     db.sites()
         .create(&s("a.example.com"))
         .await
@@ -493,7 +491,7 @@ async fn create_site_refuses_over_85_percent() {
     // Auto-pick sees the same rule.
     let err = db
         .sites()
-        .create(&new_site(None, &plan, "d.example.com", 512))
+        .create(&new_site(None, &plan, "d.example.com"))
         .await
         .expect_err("no server fits");
     assert!(matches!(err, CreateError::NoCapacity), "{err:?}");
@@ -508,7 +506,7 @@ async fn create_site_counts_control_plane_overhead() {
     let plan = catalogue(&db, 512).await;
     for (server, domain) in [(&cp, "a.example.com"), (&plain, "b.example.com")] {
         db.sites()
-            .create(&new_site(Some(&server.id), &plan, domain, 512))
+            .create(&new_site(Some(&server.id), &plan, domain))
             .await
             .expect("first site fits both");
     }
@@ -516,18 +514,19 @@ async fn create_site_counts_control_plane_overhead() {
     // + 512 control-plane overhead = 1792 > 1700 on the control plane's.
     let err = db
         .sites()
-        .create(&new_site(Some(&cp.id), &plan, "c.example.com", 512))
+        .create(&new_site(Some(&cp.id), &plan, "c.example.com"))
         .await
         .expect_err("control plane full");
     assert!(matches!(err, CreateError::NoCapacity), "{err:?}");
     db.sites()
-        .create(&new_site(Some(&plain.id), &plan, "d.example.com", 512))
+        .create(&new_site(Some(&plain.id), &plan, "d.example.com"))
         .await
         .expect("plain server has room");
     // Auto-pick skips the control plane's server.
+    let tiny = catalogue(&db, 64).await;
     let picked = db
         .sites()
-        .create(&new_site(None, &plan, "e.example.com", 64))
+        .create(&new_site(None, &tiny, "e.example.com"))
         .await
         .expect("auto");
     assert_eq!(picked.server_id, plain.id);
@@ -543,7 +542,6 @@ async fn create_site_rejects_duplicate_domain() {
             Some(&site.server_id),
             &site.plan_id,
             "a.example.com",
-            512,
         ))
         .await
         .expect_err("duplicate");
@@ -566,7 +564,6 @@ async fn create_site_rejects_duplicate_domain() {
             Some(&site.server_id),
             &site.plan_id,
             "b.example.com",
-            512,
         ))
         .await
         .expect_err("cordoned");
@@ -587,14 +584,13 @@ async fn create_site_rejects_duplicate_domain() {
             Some(&site.server_id),
             &site.plan_id,
             "b.example.com",
-            512,
         ))
         .await
         .expect_err("offline");
     assert!(matches!(err, CreateError::ServerOffline), "{err:?}");
     let err = db
         .sites()
-        .create(&new_site(None, &site.plan_id, "b.example.com", 512))
+        .create(&new_site(None, &site.plan_id, "b.example.com"))
         .await
         .expect_err("nothing online");
     assert!(matches!(err, CreateError::NoServer), "{err:?}");
@@ -1222,7 +1218,6 @@ async fn latest_for_sites_with_a_month_of_samples_uses_the_index() {
                 Some(&server.id),
                 &plan,
                 &format!("m{i}.example.com"),
-                512,
             ))
             .await
             .expect("site");
@@ -1231,7 +1226,7 @@ async fn latest_for_sites_with_a_month_of_samples_uses_the_index() {
     // A sixth site with no samples at all.
     let empty = db
         .sites()
-        .create(&new_site(Some(&server.id), &plan, "empty.example.com", 512))
+        .create(&new_site(Some(&server.id), &plan, "empty.example.com"))
         .await
         .expect("site");
 
@@ -1541,12 +1536,7 @@ async fn aliases_are_unique_per_host_and_replaced_as_a_set() {
     let a = site(&db).await;
     let b = db
         .sites()
-        .create(&new_site(
-            Some(&a.server_id),
-            &a.plan_id,
-            "b.example.com",
-            512,
-        ))
+        .create(&new_site(Some(&a.server_id), &a.plan_id, "b.example.com"))
         .await
         .expect("create b");
     db.aliases()
@@ -1587,12 +1577,7 @@ async fn aliases_clash_with_a_www_name_in_both_directions_and_cascade() {
     let a = site(&db).await; // www_redirect is on by default
     let b = db
         .sites()
-        .create(&new_site(
-            Some(&a.server_id),
-            &a.plan_id,
-            "b.example.com",
-            512,
-        ))
+        .create(&new_site(Some(&a.server_id), &a.plan_id, "b.example.com"))
         .await
         .expect("create b");
     // an alias that is a's automatic www name
@@ -1610,12 +1595,7 @@ async fn aliases_clash_with_a_www_name_in_both_directions_and_cascade() {
         .expect("set b");
     let err = db
         .sites()
-        .create(&new_site(
-            Some(&a.server_id),
-            &a.plan_id,
-            "c.example.com",
-            512,
-        ))
+        .create(&new_site(Some(&a.server_id), &a.plan_id, "c.example.com"))
         .await
         .expect_err("create over a www alias");
     assert!(matches!(err, CreateError::DomainTaken), "{err:?}");
@@ -1785,7 +1765,7 @@ async fn capacity_counts_overrides_not_plan_memory() {
     let plan = catalogue(&db, 256).await;
     let a = db
         .sites()
-        .create(&new_site(Some(&server.id), &plan, "a.example.com", 256))
+        .create(&new_site(Some(&server.id), &plan, "a.example.com"))
         .await
         .expect("a");
     exec(
@@ -1806,15 +1786,16 @@ async fn capacity_counts_overrides_not_plan_memory() {
     )
     .await;
     // b at 512: 1100 + 512 + 256 = 1868 > 1700, so create counts a's override.
+    let big = catalogue(&db, 512).await;
     let err = db
         .sites()
-        .create(&new_site(Some(&server.id), &plan, "b.example.com", 512))
+        .create(&new_site(Some(&server.id), &big, "b.example.com"))
         .await
         .expect_err("override counted");
     assert!(matches!(err, CreateError::NoCapacity), "{err:?}");
     // b at 256 fits: 1100 + 256 + 256 = 1612.
     db.sites()
-        .create(&new_site(Some(&server.id), &plan, "b.example.com", 256))
+        .create(&new_site(Some(&server.id), &plan, "b.example.com"))
         .await
         .expect("b fits");
     // a cannot grow to 1300 now: 256 + 1300 + 256 = 1812 > 1700.
@@ -1849,7 +1830,7 @@ async fn limits_change_checks_a_plan_raise_that_holds_the_plan() {
     let target = catalogue(&db, 512).await;
     let s = db
         .sites()
-        .create(&new_site(Some(&server.id), &small, "s.example.com", 256))
+        .create(&new_site(Some(&server.id), &small, "s.example.com"))
         .await
         .expect("s");
     exec(
@@ -1904,6 +1885,74 @@ async fn limits_change_checks_a_plan_raise_that_holds_the_plan() {
     .await
     .expect("jobs");
     assert_eq!(active, 0);
+}
+
+/// A plan raise that commits while a site is being created on that plan:
+/// the create waits for the plan's lock and admits the site against the
+/// raised value (the create half of the Fable P2 on #40).
+#[tokio::test]
+async fn create_site_checks_a_plan_raise_that_holds_the_plan() {
+    let (test, db) = test_db().await;
+    // 85 % of 2000 = 1700; the server's overhead is 256.
+    let server = online_server(&db, 2000, false).await;
+    let plan = catalogue(&db, 512).await;
+
+    // The plan edit holds the plan, as `update_plan` does.
+    let mut edit = test.pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM plans WHERE id = $1 FOR UPDATE")
+        .bind(&plan)
+        .execute(&mut *edit)
+        .await
+        .expect("lock plan");
+
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let create = async {
+        let r = db
+            .sites()
+            .create(&new_site(Some(&server.id), &plan, "r.example.com"))
+            .await;
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        r
+    };
+    let raise = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !done.load(std::sync::atomic::Ordering::SeqCst),
+            "the create did not wait for the plan edit"
+        );
+        // 1600 + 256 = 1856 > 1700: fits only at the old 512.
+        sqlx::query("UPDATE plans SET memory_mb = 1600 WHERE id = $1")
+            .bind(&plan)
+            .execute(&mut *edit)
+            .await
+            .expect("raise");
+        edit.commit().await.expect("commit");
+    };
+    let (created, ()) = tokio::join!(create, raise);
+    let err = created.expect_err("checked against the raised plan");
+    assert!(matches!(err, CreateError::NoCapacity), "{err:?}");
+    let sites: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sites WHERE server_id = $1")
+        .bind(&server.id)
+        .fetch_one(&test.pool)
+        .await
+        .expect("sites");
+    assert_eq!(sites, 0);
+}
+
+#[tokio::test]
+async fn create_site_refuses_an_unknown_plan() {
+    let (_test, db) = test_db().await;
+    let server = online_server(&db, 2000, false).await;
+    catalogue(&db, 512).await;
+    let err = db
+        .sites()
+        .create(&new_site(Some(&server.id), "no-such-plan", "u.example.com"))
+        .await
+        .expect_err("unknown plan");
+    let CreateError::Db(e) = err else {
+        panic!("not a db error: {err:?}");
+    };
+    assert_eq!(e.code, ErrorCode::NotFound, "{e:?}");
 }
 
 #[tokio::test]
@@ -1969,7 +2018,7 @@ async fn following_sites(test: &TestDb, db: &Db) -> (String, Vec<String>) {
     ] {
         let s = db
             .sites()
-            .create(&new_site(Some(&server.id), &plan, domain, 512))
+            .create(&new_site(Some(&server.id), &plan, domain))
             .await
             .expect("site");
         exec(
