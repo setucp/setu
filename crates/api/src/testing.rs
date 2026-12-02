@@ -45,6 +45,8 @@ pub struct TestOptions {
     pub fetcher: Option<Arc<dyn crate::follow::ManifestFetcher>>,
     /// The DNS resolver (default: the system's).
     pub resolver: Option<Arc<dyn crate::dns::DomainResolver>>,
+    /// `alert_webhook` (default: none).
+    pub alert_webhook: Option<setu_common::AlertWebhook>,
 }
 
 /// A running control plane for integration tests.
@@ -149,6 +151,7 @@ impl TestServer {
                 .trusted_proxies
                 .unwrap_or_else(|| vec!["127.0.0.1/32".parse().expect("loopback net")]),
             data_dir: data_dir.path().to_path_buf(),
+            alert_webhook: opts.alert_webhook,
         };
         let sealer = Sealer::new(&secret);
         let mut state = crate::AppState::new(

@@ -87,6 +87,31 @@ impl std::fmt::Debug for SecretKey {
     }
 }
 
+/// Where alerts go (`alert_webhook_url`, optional `alert_webhook_secret`):
+/// a JSON `POST`, signed with HMAC-SHA256 when a secret is set.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AlertWebhook {
+    pub url: Url,
+    pub secret: Option<String>,
+}
+
+impl std::fmt::Debug for AlertWebhook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The URL can carry a token (ntfy, Slack): only scheme and host.
+        f.debug_struct("AlertWebhook")
+            .field(
+                "url",
+                &format!(
+                    "{}://{}/…",
+                    self.url.scheme(),
+                    self.url.host_str().unwrap_or("")
+                ),
+            )
+            .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
 /// Control-plane configuration.
 #[derive(Clone)]
 pub struct Config {
@@ -97,6 +122,8 @@ pub struct Config {
     /// Peers whose `X-Forwarded-For` is believed on a TCP listener.
     pub trusted_proxies: Vec<IpNet>,
     pub data_dir: PathBuf,
+    /// Alerts (a site OOM-killed); `None`: alerts only on the site page.
+    pub alert_webhook: Option<AlertWebhook>,
 }
 
 impl std::fmt::Debug for Config {
@@ -108,6 +135,7 @@ impl std::fmt::Debug for Config {
             .field("public_url", &self.public_url.as_str())
             .field("trusted_proxies", &self.trusted_proxies)
             .field("data_dir", &self.data_dir)
+            .field("alert_webhook", &self.alert_webhook)
             .finish()
     }
 }
@@ -125,6 +153,8 @@ pub enum ConfigError {
     InvalidTrustedProxy(String),
     #[error("invalid public URL {0}: {1}")]
     InvalidPublicUrl(String, String),
+    #[error("invalid alert_webhook_url: {0}")]
+    InvalidAlertWebhook(String),
     #[error("config load failed: {0}")]
     Load(String),
 }
@@ -217,6 +247,11 @@ impl Config {
             .map_err(|_| ConfigError::Load("data_dir default missing".to_string()))?;
         let data_dir = PathBuf::from(data_raw.trim());
 
+        let alert_webhook = alert_webhook(
+            cfg.get_string("alert_webhook_url").ok().as_deref(),
+            cfg.get_string("alert_webhook_secret").ok().as_deref(),
+        )?;
+
         Ok(Self {
             listen,
             database_url: database_url.trim().to_string(),
@@ -224,8 +259,32 @@ impl Config {
             public_url,
             trusted_proxies,
             data_dir,
+            alert_webhook,
         })
     }
+}
+
+/// An `http`/`https` URL with a host, or nothing when unset or blank. The
+/// error never echoes the URL (it can carry a token).
+fn alert_webhook(
+    url: Option<&str>,
+    secret: Option<&str>,
+) -> Result<Option<AlertWebhook>, ConfigError> {
+    let Some(raw) = url.map(str::trim).filter(|u| !u.is_empty()) else {
+        return Ok(None);
+    };
+    let url = Url::parse(raw)
+        .map_err(|e| ConfigError::InvalidAlertWebhook(format!("not a URL ({e})")))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(ConfigError::InvalidAlertWebhook(
+            "must be an http or https URL with a host".to_string(),
+        ));
+    }
+    let secret = secret
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Ok(Some(AlertWebhook { url, secret }))
 }
 
 /// `10.0.0.0/8` or a bare address (`127.0.0.1` → `/32`, `::1` → `/128`).
@@ -248,6 +307,8 @@ mod tests {
         "SETU_PUBLIC_URL",
         "SETU_DATA_DIR",
         "SETU_TRUSTED_PROXIES",
+        "SETU_ALERT_WEBHOOK_URL",
+        "SETU_ALERT_WEBHOOK_SECRET",
     ];
 
     fn clear_setu_env() {
@@ -274,6 +335,36 @@ mod tests {
         std::env::set_current_dir(orig_dir).expect("restore cwd");
         clear_setu_env();
         loaded
+    }
+
+    #[test]
+    #[serial]
+    fn alert_webhook_is_optional_and_validated() {
+        let c = load_with(&[]).expect("load");
+        assert!(c.alert_webhook.is_none());
+        let c = load_with(&[("SETU_ALERT_WEBHOOK_URL", "  ")]).expect("blank");
+        assert!(c.alert_webhook.is_none());
+        let c = load_with(&[
+            ("SETU_ALERT_WEBHOOK_URL", "https://ntfy.sh/topic-SECRET"),
+            ("SETU_ALERT_WEBHOOK_SECRET", " s3cret "),
+        ])
+        .expect("set");
+        let hook = c.alert_webhook.clone().expect("hook");
+        assert_eq!(hook.url.as_str(), "https://ntfy.sh/topic-SECRET");
+        assert_eq!(hook.secret.as_deref(), Some("s3cret"));
+        let dbg = format!("{c:?}");
+        assert!(
+            !dbg.contains("topic-SECRET") && !dbg.contains("s3cret"),
+            "{dbg}"
+        );
+        for bad in ["ftp://x.example/a", "not a url", "unix:/run/x.sock"] {
+            let err = load_with(&[("SETU_ALERT_WEBHOOK_URL", bad)]).unwrap_err();
+            assert!(
+                matches!(err, ConfigError::InvalidAlertWebhook(_)),
+                "{bad}: {err}"
+            );
+            assert!(!err.to_string().contains(bad), "{err}");
+        }
     }
 
     #[test]

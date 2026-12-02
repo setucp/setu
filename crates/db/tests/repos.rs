@@ -1670,3 +1670,154 @@ async fn readiness_probes_do_not_count_towards_the_watchdog() {
     .await;
     assert!(early.is_err(), "the watchdog used the shared counter");
 }
+
+fn kill(short: &str, at: chrono::DateTime<chrono::Utc>, peak: Option<u64>) -> setu_proto::OomKill {
+    setu_proto::OomKill {
+        short_id: short.to_string(),
+        at,
+        memory_peak_bytes: peak,
+    }
+}
+
+#[tokio::test]
+async fn oom_kills_are_stored_once_per_site() {
+    let (test, db) = test_db().await;
+    let s = site(&db).await;
+    let other_server = online_server(&db, 100_000, false).await;
+    let now = chrono::Utc::now();
+    let t1 = now - chrono::Duration::minutes(10);
+    let t2 = now - chrono::Duration::minutes(5);
+    let repo = db.oom_kills();
+
+    // Another server cannot report this site; unknown short ids drop.
+    let n = repo
+        .record(&other_server.id, &[kill(&s.short_id, t1, Some(1))])
+        .await
+        .expect("record other");
+    assert_eq!(n, 0);
+    assert!(repo.summary(&s.id, now).await.expect("summary").is_none());
+
+    // A kill without its peak gains it when reported again; reported
+    // twice it stays one row.
+    let n = repo
+        .record(
+            &s.server_id,
+            &[kill(&s.short_id, t1, None), kill("zzzz9999", t1, None)],
+        )
+        .await
+        .expect("record");
+    assert_eq!(n, 1);
+    let n = repo
+        .record(
+            &s.server_id,
+            &[
+                kill(&s.short_id, t1, Some(536_870_912)),
+                kill(&s.short_id, t2, None),
+            ],
+        )
+        .await
+        .expect("record again");
+    assert_eq!(n, 1, "only t2 is new");
+    repo.record(&s.server_id, &[kill(&s.short_id, t1, Some(7))])
+        .await
+        .expect("record peak again");
+    let sum = repo
+        .summary(&s.id, now)
+        .await
+        .expect("summary")
+        .expect("some");
+    assert_eq!(sum.count_24h, 2);
+    assert_eq!(sum.at.timestamp_micros(), t2.timestamp_micros());
+    assert_eq!(sum.memory_peak_bytes, None);
+    let first: Option<i64> = sqlx::query_scalar(
+        "SELECT memory_peak_bytes FROM site_oom_kills WHERE site_id = $1 AND at = $2",
+    )
+    .bind(&s.id)
+    .bind(t1)
+    .fetch_one(&test.pool)
+    .await
+    .expect("peak");
+    assert_eq!(first, Some(536_870_912), "a stored peak is never replaced");
+    // Outside the 24 h window there is no summary.
+    let later = now + chrono::Duration::hours(25);
+    assert!(repo.summary(&s.id, later).await.expect("summary").is_none());
+}
+
+#[tokio::test]
+async fn oom_alerts_settle_cool_down_and_age_out() {
+    let (_test, db) = test_db().await;
+    let s = site(&db).await;
+    let now = chrono::Utc::now();
+    let t1 = now - chrono::Duration::minutes(10);
+    let t2 = now - chrono::Duration::minutes(5);
+    let repo = db.oom_kills();
+    repo.record(
+        &s.server_id,
+        &[kill(&s.short_id, t1, Some(1)), kill(&s.short_id, t2, None)],
+    )
+    .await
+    .expect("record");
+    let settle = Duration::from_secs(30);
+    let max_age = Duration::from_hours(24);
+    let cool = Duration::from_hours(1);
+    // Rows stored just now have not settled yet.
+    assert_eq!(
+        repo.pending_alerts(now, settle, max_age, cool)
+            .await
+            .expect("pending"),
+        vec![]
+    );
+    let soon = chrono::Utc::now() + chrono::Duration::minutes(1);
+    let pending = repo
+        .pending_alerts(soon, settle, max_age, cool)
+        .await
+        .expect("pending");
+    assert_eq!(pending.len(), 1);
+    let p = &pending[0];
+    assert_eq!((p.site_id.as_str(), p.kills), (s.id.as_str(), 2));
+    assert_eq!(p.at.timestamp_micros(), t2.timestamp_micros());
+    assert_eq!(p.domain, "a.example.com");
+    assert_eq!(p.memory_limit_mb, 512);
+    assert_eq!(
+        repo.mark_notified(&s.id, p.at, soon).await.expect("mark"),
+        2
+    );
+
+    // A new kill inside the cool-down waits; after it, it goes out alone.
+    let t3 = now - chrono::Duration::minutes(1);
+    repo.record(&s.server_id, &[kill(&s.short_id, t3, Some(3))])
+        .await
+        .expect("record t3");
+    let in_cool = soon + chrono::Duration::minutes(10);
+    assert_eq!(
+        repo.pending_alerts(in_cool, settle, max_age, cool)
+            .await
+            .expect("pending"),
+        vec![]
+    );
+    let after = soon + chrono::Duration::minutes(61);
+    let pending = repo
+        .pending_alerts(after, settle, max_age, cool)
+        .await
+        .expect("pending");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        (pending[0].kills, pending[0].memory_peak_bytes),
+        (1, Some(3))
+    );
+    // Older than max_age: never sent.
+    let stale = chrono::Utc::now() + chrono::Duration::hours(25);
+    assert_eq!(
+        repo.pending_alerts(stale, settle, max_age, cool)
+            .await
+            .expect("pending"),
+        vec![]
+    );
+
+    // Pruning keeps recent kills and removes old ones.
+    assert_eq!(
+        repo.prune(Duration::from_secs(120)).await.expect("prune"),
+        2
+    );
+    assert_eq!(repo.prune(Duration::from_secs(1)).await.expect("prune"), 1);
+}

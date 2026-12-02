@@ -5,6 +5,19 @@ matching the tag.
 
 ## Unreleased
 
+### Added
+
+- **An OOM-killed site shows on its page and can alert you.** The agent
+  reads systemd's `oom-kill` results of `setu-site@*` (with the memory
+  peak) from the journal and reports them with its heartbeat; before,
+  a site killed at its memory limit restarted silently. The site's
+  Overview shows *Killed: out of memory* with the 24-hour count, the time
+  and the peak. With `alert_webhook_url` set (`SETU_ALERT_WEBHOOK_URL`,
+  optional `alert_webhook_secret` for an HMAC-SHA256 signature), each kill
+  is also a JSON `POST`, at most one per site an hour (ntfy, Slack-style
+  relays and any HTTP endpoint). See OPERATIONS.md, *OOM kills and the
+  alert webhook*. Needs the new agent on each server.
+
 ### Fixed
 
 - **Sites run with two glibc malloc arenas** (`Environment=MALLOC_ARENA_MAX=2` in

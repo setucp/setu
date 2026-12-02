@@ -125,6 +125,15 @@ and per-site CPU and memory from the helper's `unit show` every beat.
 Per-site data size (`du -sb data/`) is measured at most every ten
 minutes and reused in between (`DATA_BYTES_TTL`, #5).
 
+OOM kills (`oom.rs`, 0.1.10): every beat the agent runs one
+`journalctl` (as itself) for systemd's `Failed with result 'oom-kill'`
+entries of `setu-site@*` units and the resource entry logged with each
+(`MEMORY_PEAK`). The unit restarts 2 s later, which resets its `Result`,
+so the journal is the only record. The read starts 120 s before the last
+delivered heartbeat (24 h back after an agent start); the control plane
+keys a kill on site and journal time, so a re-reported kill is one row.
+A failed read is logged and the next beat reads the same window.
+
 ### `state.json`
 
 `/var/lib/setu/state.json` (`setu` 0600, written temp-file + fsync +

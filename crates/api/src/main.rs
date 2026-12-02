@@ -201,6 +201,10 @@ async fn serve() -> Result<(), String> {
         clock.clone(),
         std::time::Duration::from_mins(1),
     );
+    // OOM-kill alerts to the configured webhook (owner 2026-12-01).
+    let _alerts = config.alert_webhook.clone().map(|hook| {
+        setu_api::alerts::spawn(db.clone(), clock.clone(), hook, config.public_url.clone())
+    });
     // Nightly pg_dump of Setu's own database (0.1.1 #9, R145).
     let _self_backup = setu_api::self_backup::spawn(
         db.clone(),

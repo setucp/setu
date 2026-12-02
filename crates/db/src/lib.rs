@@ -15,9 +15,10 @@ pub use repo::{
     AgentCommand, Aliases, Allocation, App, AppSource, AppSources, AppVersion, Apps, Audit,
     AuditEntry, Backup, Backups, BasicAuths, Commands, CreateError, HeartbeatInput,
     HeartbeatOutcome, Job, Jobs, JoinError, JoinInput, LatestMetric, Metrics, NewPlan, NewSite,
-    Operator, Operators, Options, Plan, Plans, Resets, Server, ServerStatus, Servers, Session,
-    Sessions, Settings, Site, SiteAlias, SiteBasicAuth, SiteReset, Sites, WaitError, MAX_ALIASES,
-    NOTIFY_CHANNEL, ROUTE_JOB, SELF_BACKUP, SETUP_TOKEN_HASH, TLS_INTERNAL,
+    OomKills, OomSummary, Operator, Operators, Options, PendingOomAlert, Plan, Plans, Resets,
+    Server, ServerStatus, Servers, Session, Sessions, Settings, Site, SiteAlias, SiteBasicAuth,
+    SiteReset, Sites, WaitError, MAX_ALIASES, NOTIFY_CHANNEL, ROUTE_JOB, SELF_BACKUP,
+    SETUP_TOKEN_HASH, TLS_INTERNAL,
 };
 pub use setu_common::{AppError, ErrorCode};
 
@@ -234,6 +235,10 @@ impl Db {
 
     pub fn metrics(&self) -> Metrics<'_> {
         Metrics::new(&self.pool)
+    }
+
+    pub fn oom_kills(&self) -> OomKills<'_> {
+        OomKills::new(&self.pool)
     }
 }
 

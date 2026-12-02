@@ -203,7 +203,7 @@ pub async fn result(
 }
 
 /// Heartbeat: marks the server `online` and stores the metrics batch
-/// (the repo upserts both atomically).
+/// (the repo upserts both atomically), then the OOM kills it reports.
 #[utoipa::path(
     post,
     path = "/agent/v1/heartbeat",
@@ -240,6 +240,14 @@ pub async fn heartbeat(
         .await?;
     if outcome.boot_changed {
         state.db.commands().requeue_delivered(&server.id).await?;
+    }
+    let new_kills = state
+        .db
+        .oom_kills()
+        .record(&server.id, &body.oom_kills)
+        .await?;
+    if new_kills > 0 {
+        tracing::warn!(server = %server.id, kills = new_kills, "site OOM-killed");
     }
     Ok(StatusCode::NO_CONTENT)
 }

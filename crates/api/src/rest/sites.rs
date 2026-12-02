@@ -215,6 +215,19 @@ pub struct SiteDetailOut {
     /// `https://<domain><app.admin_path>`, or `null` when the manifest
     /// names no usable path (or the version row is missing).
     pub admin_url: Option<String>,
+    /// The site's OOM kills in the last 24 hours, `null` when none.
+    pub oom: Option<SiteOomOut>,
+}
+
+/// A site killed by the kernel OOM killer at its memory limit.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct SiteOomOut {
+    /// The newest kill.
+    pub last_at: chrono::DateTime<chrono::Utc>,
+    /// The memory peak of that run, when systemd logged it.
+    pub memory_peak_bytes: Option<i64>,
+    /// Kills in the last 24 hours.
+    pub count_24h: i64,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -723,10 +736,21 @@ pub async fn get(
         Err(e) if e.code == ErrorCode::NotFound => None,
         Err(e) => return Err(e),
     };
+    let oom = state
+        .db
+        .oom_kills()
+        .summary(&site.id, state.clock.now())
+        .await?
+        .map(|o| SiteOomOut {
+            last_at: o.at,
+            memory_peak_bytes: o.memory_peak_bytes,
+            count_24h: o.count_24h,
+        });
     Ok(Json(SiteDetailOut {
         site: SiteOut::from_row(&site),
         metrics,
         admin_url: admin,
+        oom,
     }))
 }
 

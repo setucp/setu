@@ -57,6 +57,33 @@ describe("site detail", () => {
     expect(screen.queryByRole("link", { name: /admin/i })).not.toBeInTheDocument();
   });
 
+  it("overview warns when the site was OOM-killed", () => {
+    renderWithClient(
+      <SiteOverview
+        site={{
+          ...detail,
+          oom: { last_at: "2026-10-09T00:00:00Z", memory_peak_bytes: 512 * 1024 * 1024, count_24h: 3 },
+        }}
+      />,
+    );
+    expect(screen.getByText("Killed: out of memory")).toBeInTheDocument();
+    expect(screen.getByText(/3 times in the last 24 hours/)).toBeInTheDocument();
+    expect(screen.getByText(/peak 512\.0 MiB/)).toBeInTheDocument();
+  });
+
+  it("overview has no OOM warning without kills, and no peak when none was logged", () => {
+    const { unmount } = renderWithClient(<SiteOverview site={{ ...detail, oom: null }} />);
+    expect(screen.queryByText("Killed: out of memory")).not.toBeInTheDocument();
+    unmount();
+    renderWithClient(
+      <SiteOverview
+        site={{ ...detail, oom: { last_at: "2026-10-09T00:00:00Z", memory_peak_bytes: null, count_24h: 1 } }}
+      />,
+    );
+    expect(screen.getByText("Killed: out of memory")).toBeInTheDocument();
+    expect(screen.queryByText(/peak/)).not.toBeInTheDocument();
+  });
+
   it("overview says when no metrics sample exists yet", () => {
     renderWithClient(<SiteOverview site={{ ...detail, metrics: null }} />);
     expect(screen.getByText(/no sample yet/i)).toBeInTheDocument();

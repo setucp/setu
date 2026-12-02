@@ -219,6 +219,7 @@ where
         disk_free_mb: disk_free_mb(&rt.config().sites_root).await,
         units,
         metrics,
+        oom_kills: Vec::new(),
     }
 }
 
@@ -230,12 +231,60 @@ where
     C: CaddyAdmin,
 {
     let mut cache = DataBytesCache::default();
+    let mut oom = OomWindow::default();
     loop {
-        let hb = collect_heartbeat(agent.runtime(), &mut cache).await;
-        if let Err(e) = cp.heartbeat(&hb).await {
-            tracing::warn!(error = %e, "heartbeat failed");
+        let mut hb = collect_heartbeat(agent.runtime(), &mut cache).await;
+        let read_at = oom.attach(agent.runtime(), &mut hb).await;
+        match cp.heartbeat(&hb).await {
+            Ok(()) => oom.delivered(read_at),
+            Err(e) => tracing::warn!(error = %e, "heartbeat failed"),
         }
         tokio::time::sleep(every).await;
+    }
+}
+
+/// Where the next journal read for OOM kills starts ([`crate::oom`]):
+/// the time of the last read whose heartbeat was delivered.
+#[derive(Debug, Default)]
+pub struct OomWindow {
+    last_delivered: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl OomWindow {
+    /// Adds the OOM kills of `hb`'s sites to it. Returns the read's time,
+    /// for [`Self::delivered`]; `None` when the read failed (logged, and
+    /// the next beat reads the same window again).
+    pub async fn attach<H, P, C>(
+        &self,
+        rt: &NativeRuntime<H, P, C>,
+        hb: &mut Heartbeat,
+    ) -> Option<chrono::DateTime<chrono::Utc>>
+    where
+        H: Helper,
+        P: PostgresAdmin + Send + Sync,
+        C: CaddyAdmin,
+    {
+        let now = chrono::Utc::now();
+        let known: std::collections::BTreeSet<String> =
+            hb.units.iter().map(|u| u.short_id.clone()).collect();
+        let since = crate::oom::window_start(self.last_delivered, now);
+        match crate::oom::read(rt.journalctl(), since, &known).await {
+            Ok(kills) => {
+                hb.oom_kills = kills;
+                Some(now)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot read OOM kills from the journal");
+                None
+            }
+        }
+    }
+
+    /// The heartbeat carrying the read at `read_at` was delivered.
+    pub fn delivered(&mut self, read_at: Option<chrono::DateTime<chrono::Utc>>) {
+        if read_at.is_some() {
+            self.last_delivered = read_at;
+        }
     }
 }
 
