@@ -192,15 +192,6 @@ pub enum Command {
     Status {
         site: String,
     },
-    /// Give a running unit new `MemoryMax`/`CPUQuota` now (systemd
-    /// `set-property --runtime`, no restart); the persistent values are
-    /// the drop-in `WriteUnit` wrote first. `disk_mb` is not applied.
-    /// Older agents cannot decode it (the whole poll fails), so the
-    /// control plane never queues it for one (`agent_at_least`).
-    ApplyLimits {
-        site: String,
-        limits: Limits,
-    },
     Health {
         site: SiteSpec,
     },
@@ -308,24 +299,6 @@ impl SystemUnit {
     }
 }
 
-/// The first agent version that decodes [`Command::ApplyLimits`]; the
-/// control plane restarts the unit of an older agent instead (the
-/// drop-in already holds the new limits).
-pub const AGENT_0_1_8: &str = "0.1.8";
-
-/// True when `version` (a server's `agent_version`; `None` before its
-/// first heartbeat) is at least `min`. An unparsable version counts as old.
-#[must_use]
-pub fn agent_at_least(version: Option<&str>, min: &str) -> bool {
-    let parse = |v: &str| semver::Version::parse(v.trim_start_matches('v')).ok();
-    match (version.and_then(parse), parse(min)) {
-        (Some(have), Some(want)) => {
-            (have.major, have.minor, have.patch) >= (want.major, want.minor, want.patch)
-        }
-        _ => false,
-    }
-}
-
 /// `install` may download a large archive.
 pub const INSTALL_TIMEOUT: Duration = Duration::from_mins(15);
 /// `backup`/`restore` dump or replace a whole database.
@@ -350,7 +323,6 @@ impl Command {
             Self::Stop { .. } => "stop",
             Self::Restart { .. } => "restart",
             Self::Status { .. } => "status",
-            Self::ApplyLimits { .. } => "apply_limits",
             Self::Health { .. } => "health",
             Self::SetRoute { .. } => "set_route",
             Self::RemoveRoute { .. } => "remove_route",
@@ -380,7 +352,6 @@ impl Command {
             | Self::Stop { site }
             | Self::Restart { site }
             | Self::Status { site }
-            | Self::ApplyLimits { site, .. }
             | Self::Backup { site, .. }
             | Self::Restore { site, .. }
             | Self::DeleteBackup { site, .. }
@@ -722,17 +693,6 @@ mod tests {
             (Command::Stop { site: short() }, "stop"),
             (Command::Restart { site: short() }, "restart"),
             (Command::Status { site: short() }, "status"),
-            (
-                Command::ApplyLimits {
-                    site: short(),
-                    limits: Limits {
-                        memory_mb: 384,
-                        cpu_percent: 150,
-                        disk_mb: 1024,
-                    },
-                },
-                "apply_limits",
-            ),
             (Command::Health { site: site.clone() }, "health"),
             (
                 Command::SetRoute {
@@ -826,7 +786,6 @@ mod tests {
             | Command::Stop { .. }
             | Command::Restart { .. }
             | Command::Status { .. }
-            | Command::ApplyLimits { .. }
             | Command::Health { .. }
             | Command::SetRoute { .. }
             | Command::RemoveRoute { .. }
@@ -846,8 +805,8 @@ mod tests {
         let all = all_commands();
         assert_eq!(
             all.len(),
-            23,
-            "spec §5 lists 20 commands, plus cert_status, fetch_system_logs and apply_limits"
+            22,
+            "spec §5 lists 20 commands, plus cert_status and fetch_system_logs"
         );
         for (cmd, kind) in all {
             assert!(listed(&cmd));

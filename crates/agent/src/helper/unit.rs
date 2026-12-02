@@ -1,5 +1,4 @@
-//! `write-unit` (the per-site drop-in), `unit {op}` and `apply-limits`
-//! (systemctl).
+//! `write-unit` (the per-site drop-in) and `unit {op}` (systemctl).
 //!
 //! The drop-in is rendered from the fixed template
 //! `assets/dropin.conf.tmpl`; every value is validated and the args are
@@ -77,15 +76,6 @@ fn measure_data_bytes() -> bool {
     true
 }
 
-/// `apply-limits` input: the two limits a running unit takes without a
-/// restart. Same rule as the drop-in: both non-zero.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LimitsInput {
-    pub memory_mb: u32,
-    pub cpu_percent: u32,
-}
-
 /// Properties `unit show` returns (spec §4), plus `data_bytes`.
 pub const SHOW_PROPS: [&str; 7] = [
     "ActiveState",
@@ -120,13 +110,6 @@ pub fn quote_arg(arg: &str) -> String {
     }
 }
 
-fn check_limits(memory_mb: u32, cpu_percent: u32) -> Result<(), HelperError> {
-    if memory_mb == 0 || cpu_percent == 0 {
-        return Err(HelperError::Invalid("limits".to_string()));
-    }
-    Ok(())
-}
-
 /// Render the drop-in for a validated input.
 pub fn render_dropin(input: &UnitInput) -> Result<String, HelperError> {
     validate::site(&input.short_id)?;
@@ -135,7 +118,9 @@ pub fn render_dropin(input: &UnitInput) -> Result<String, HelperError> {
     for a in &input.args {
         validate::arg(a)?;
     }
-    check_limits(input.memory_mb, input.cpu_percent)?;
+    if input.memory_mb == 0 || input.cpu_percent == 0 {
+        return Err(HelperError::Invalid("limits".to_string()));
+    }
     let short = &input.short_id;
     let current = format!("/srv/setu/sites/{short}/bin/current");
     let workdir = match input.workdir {
@@ -247,34 +232,6 @@ pub fn unit_op(
     }
 }
 
-/// `apply-limits`: give the unit new `MemoryMax`/`CPUQuota` now, without
-/// a restart. `--runtime` because the persistent values are the drop-in
-/// `write-unit` already wrote; a persistent set-property would add a
-/// second drop-in under `/etc/systemd/system.control`. Lowering memory
-/// below current use makes the kernel reclaim and may OOM-kill the
-/// service, which systemd restarts under the new limit.
-pub fn apply_limits(
-    ctx: &Ctx,
-    short: &str,
-    input: LimitsInput,
-) -> Result<serde_json::Value, HelperError> {
-    check_limits(input.memory_mb, input.cpu_percent)?;
-    ctx.units
-        .set_limits(&unit_name(short), input.memory_mb, input.cpu_percent)?;
-    Ok(json!({}))
-}
-
-/// The `systemctl` argv of `apply-limits`.
-pub fn set_limits_argv(unit: &str, memory_mb: u32, cpu_percent: u32) -> Vec<String> {
-    vec![
-        "set-property".to_string(),
-        "--runtime".to_string(),
-        unit.to_string(),
-        format!("MemoryMax={memory_mb}M"),
-        format!("CPUQuota={cpu_percent}%"),
-    ]
-}
-
 /// `du -sb data/` as root (0 when the dir is missing or `du` fails).
 fn data_bytes(ctx: &Ctx, short: &str) -> u64 {
     let path = ctx.site_path(short, &["data"]);
@@ -305,8 +262,6 @@ pub trait Systemctl: Send + Sync {
     /// `show -p <SHOW_PROPS>` as a map.
     fn show(&self, unit: &str) -> Result<BTreeMap<String, String>, HelperError>;
     fn daemon_reload(&self) -> Result<(), HelperError>;
-    /// `set-property --runtime <unit> MemoryMax=… CPUQuota=…`.
-    fn set_limits(&self, unit: &str, memory_mb: u32, cpu_percent: u32) -> Result<(), HelperError>;
     /// Anything but `inactive`/`failed` counts as active.
     fn is_active(&self, unit: &str) -> Result<bool, HelperError> {
         let props = self.show(unit)?;
@@ -378,12 +333,6 @@ impl Systemctl for RealSystemctl {
 
     fn daemon_reload(&self) -> Result<(), HelperError> {
         systemctl(&["daemon-reload"]).map(|_| ())
-    }
-
-    fn set_limits(&self, unit: &str, memory_mb: u32, cpu_percent: u32) -> Result<(), HelperError> {
-        let owned = set_limits_argv(unit, memory_mb, cpu_percent);
-        let args: Vec<&str> = owned.iter().map(String::as_str).collect();
-        systemctl(&args).map(|_| ())
     }
 }
 
@@ -471,13 +420,6 @@ impl Systemctl for FakeSystemctl {
         inner.calls.push("daemon-reload".to_string());
         Ok(())
     }
-
-    fn set_limits(&self, unit: &str, memory_mb: u32, cpu_percent: u32) -> Result<(), HelperError> {
-        self.lock()
-            .calls
-            .push(set_limits_argv(unit, memory_mb, cpu_percent).join(" "));
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -513,14 +455,6 @@ mod tests {
             vec![format!("enable {u}"), format!("restart {u}")]
         );
         assert!(op_argv(UnitOp::Show, u).is_err());
-    }
-
-    #[test]
-    fn set_limits_is_a_runtime_set_property() {
-        assert_eq!(
-            set_limits_argv("setu-site@abcd1234.service", 512, 100).join(" "),
-            "set-property --runtime setu-site@abcd1234.service MemoryMax=512M CPUQuota=100%"
-        );
     }
 
     #[test]

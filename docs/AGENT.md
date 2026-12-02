@@ -187,8 +187,7 @@ under `ProtectSystem=strict`, `NoNewPrivileges=yes` and the plan's
 memory and CPU limits. The agent's only root path is `sudo -n
 /opt/setu/setu helper <verb> --site <short>` with typed JSON on stdin;
 the verbs are `site-create`, `write-unit`, `write-env`, `install`,
-`switch-version`, `unit`, `apply-limits`, `backup`, `restore` and
-`site-remove`.
+`switch-version`, `unit`, `backup`, `restore` and `site-remove`.
 Postgres admin is `psql` and `pg_dump` as `postgres`; `pg_restore` runs as
 `setu`, logged in as a throwaway member of the site role (never a
 superuser session: a site's dump is site code).

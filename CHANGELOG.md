@@ -12,12 +12,12 @@ matching the tag.
   overrides (memory, CPU); the panel's site page has a form for
   them that shows the room left on the server and warns when the new
   memory is below the site's 24 h peak. A change runs a
-  `limits_update` job: the agent applies memory and CPU at once
-  (`setu helper apply-limits`, `systemctl set-property --runtime`) and
-  rewrites the unit's drop-in so they survive a restart. Editing a plan
-  re-applies its limits to every site that follows it, and the plan
-  form says how many sites that is. Server capacity counts each site's
-  effective memory.
+  `limits_update` job: the agent rewrites the unit's drop-in, and its
+  `daemon-reload` gives a running site the new memory and CPU at once,
+  without a restart (a stopped site takes them on its next start).
+  Editing a plan re-applies its limits to every site that follows it,
+  and the plan form says how many sites that is. Server capacity counts
+  each site's effective memory.
 
 ## 0.1.9 — 2026-12-01
 

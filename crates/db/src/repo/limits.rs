@@ -74,6 +74,22 @@ pub struct Limits<'a> {
     pool: &'a PgPool,
 }
 
+/// The sites a plan edit affects (they follow the plan and override at
+/// most one of memory/CPU), whatever their status: id, name, server,
+/// "has an active job", "gets a `limits_update`". A site in
+/// `provisioning`/`updating` has an active job that already read the old
+/// limits and would write them into its unit, so the edit waits for it
+/// (409). Only `running`/`stopped` sites get a `limits_update`; any other
+/// job reads the plan when it starts.
+const AFFECTED_SITES_SQL: &str = "SELECT s.id, s.name, s.server_id, \
+        EXISTS (SELECT 1 FROM jobs j WHERE j.site_id = s.id \
+                AND j.status IN ('queued', 'running')), \
+        s.status IN ('running', 'stopped') \
+ FROM sites s LEFT JOIN site_limits l ON l.site_id = s.id \
+ WHERE s.plan_id = $1 \
+   AND (l.memory_mb IS NULL OR l.cpu_percent IS NULL) \
+ ORDER BY s.id";
+
 impl<'a> Limits<'a> {
     pub fn new(pool: &'a PgPool) -> Self {
         Self { pool }
@@ -291,22 +307,14 @@ impl<'a> Limits<'a> {
                     }
                 }
             }
-            queued = sqlx::query_as(
-                "SELECT s.id, s.name, s.server_id, \
-                        EXISTS (SELECT 1 FROM jobs j WHERE j.site_id = s.id \
-                                AND j.status IN ('queued', 'running')) \
-                 FROM sites s LEFT JOIN site_limits l ON l.site_id = s.id \
-                 WHERE s.plan_id = $1 AND s.status IN ('running', 'stopped') \
-                   AND (l.memory_mb IS NULL OR l.cpu_percent IS NULL) \
-                 ORDER BY s.id",
-            )
-            .bind(id)
-            .fetch_all(&mut *tx)
-            .await
-            .map_err(map_db_error)?;
+            queued = sqlx::query_as(AFFECTED_SITES_SQL)
+                .bind(id)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(map_db_error)?;
         }
-        let rows: Vec<(String, String, String, bool)> = queued;
-        if let Some((_, name, _, _)) = rows.iter().find(|r| r.3) {
+        let affected: Vec<(String, String, String, bool, bool)> = queued;
+        if let Some((_, name, _, _, _)) = affected.iter().find(|r| r.3) {
             return Err(AppError::conflict(format!(
                 "site {name} follows this plan and has an active job; retry when it finishes"
             )));
@@ -332,8 +340,9 @@ impl<'a> Limits<'a> {
             "to": { "plan_id": id, "memory_mb": plan.memory_mb, "cpu_percent": plan.cpu_percent },
             "reason": "plan edited",
         });
+        let rows: Vec<_> = affected.into_iter().filter(|r| r.4).collect();
         let mut jobs_out = Vec::with_capacity(rows.len());
-        for (site_id, _, server_id, _) in &rows {
+        for (site_id, _, server_id, _, _) in &rows {
             jobs_out.push(
                 jobs::insert(
                     &mut *tx,

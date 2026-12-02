@@ -1435,11 +1435,6 @@ export interface components {
             site: string;
         } | {
             /** @enum {string} */
-            kind: "apply_limits";
-            limits: components["schemas"]["Limits"];
-            site: string;
-        } | {
-            /** @enum {string} */
             kind: "health";
             site: components["schemas"]["SiteSpec"];
         } | {

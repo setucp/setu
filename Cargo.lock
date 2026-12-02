@@ -2752,7 +2752,6 @@ name = "setu-proto"
 version = "0.1.9"
 dependencies = [
  "chrono",
- "semver",
  "serde",
  "serde_json",
  "utoipa",

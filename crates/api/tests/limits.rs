@@ -247,11 +247,7 @@ async fn put_limits_applies_overrides_without_a_restart() {
     assert_eq!(row.payload["to"]["memory_mb"], json!(900));
     let done = poll_job(&srv, &owner, job_id).await;
     assert_eq!(done["status"], json!("done"), "limits_update: {done}");
-    let apply = srv.agent.commands_of("apply_limits");
-    assert_eq!(
-        limits_of(apply.last().expect("apply"), "/limits"),
-        (900, 150)
-    );
+    assert_eq!(srv.agent.call_count("apply_limits"), 0, "drop-in only");
     let unit = srv.agent.commands_of("write_unit");
     assert_eq!(
         limits_of(unit.last().expect("unit"), "/site/limits"),
@@ -420,8 +416,8 @@ async fn plan_edit_queues_limits_for_following_sites() {
         .expect("a's job");
     let done = poll_job(&srv, &owner, &job.id).await;
     assert_eq!(done["status"], json!("done"), "{done}");
-    // An agent older than 0.1.8 gets a restart in place of apply_limits.
-    assert_eq!(srv.agent.call_count("restart"), restarts + 1);
+    // The drop-in and its daemon-reload apply it, on any agent version.
+    assert_eq!(srv.agent.call_count("restart"), restarts, "no restart");
     let unit = srv.agent.commands_of("write_unit");
     assert_eq!(
         limits_of(unit.last().expect("unit"), "/site/limits"),

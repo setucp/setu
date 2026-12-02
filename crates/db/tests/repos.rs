@@ -1964,10 +1964,53 @@ async fn update_plan_refuses_active_jobs_capacity_and_unknown_plans() {
             .cpu_percent,
         100
     );
+    let jobs = db.jobs().list_recent(50).await.expect("jobs");
+    assert_eq!(
+        jobs.iter()
+            .filter(|j| j.status == "queued" || j.status == "running")
+            .map(|j| j.id.as_str())
+            .collect::<Vec<_>>(),
+        [active.id.as_str()],
+        "the 409 queued nothing"
+    );
     exec(
         &test,
         "UPDATE jobs SET status = 'done' WHERE site_id = $1",
         &ids[0],
+    )
+    .await;
+    // Review of #40 (P2): a site in `provisioning` with an active job
+    // (which already read the old plan) refuses the edit too, though it
+    // would get no limits_update itself.
+    let site_d = db.sites().get(&ids[3]).await.expect("d");
+    db.jobs()
+        .enqueue(
+            "provision_site",
+            Some(&ids[3]),
+            Some(&site_d.server_id),
+            None,
+        )
+        .await
+        .expect("provision job");
+    let err = db
+        .limits()
+        .update_plan(&plan, &plan_edit(512, 80))
+        .await
+        .expect_err("provisioning site's job");
+    assert_eq!(err.code, ErrorCode::Conflict, "{err:?}");
+    assert!(err.message.contains("d.example.com"), "{err:?}");
+    assert_eq!(
+        db.limits()
+            .effective(&ids[3])
+            .await
+            .expect("eff")
+            .cpu_percent,
+        100
+    );
+    exec(
+        &test,
+        "UPDATE jobs SET status = 'done' WHERE site_id = $1",
+        &ids[3],
     )
     .await;
     // A memory raise past capacity: a, d at 1500 and b, c at 600 = 4200 > 3400.
