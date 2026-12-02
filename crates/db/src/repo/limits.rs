@@ -189,6 +189,18 @@ impl<'a> Limits<'a> {
         payload: Option<&serde_json::Value>,
     ) -> Result<Job, AppError> {
         let mut tx = self.pool.begin().await.map_err(map_db_error)?;
+        // The plan first, shared: a concurrent `update_plan` (which locks
+        // the plan, then servers) waits for this change, then sees the site
+        // on the plan, rechecks its server and refuses its active job; and
+        // this read sees an edit that committed first. Same plan -> server
+        // order as `update_plan`, so the two cannot deadlock.
+        let plan_memory: i32 =
+            sqlx::query_scalar("SELECT memory_mb FROM plans WHERE id = $1 FOR SHARE")
+                .bind(&change.plan_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_db_error)?
+                .ok_or_else(|| AppError::not_found("plan not found"))?;
         let server_id: String =
             sqlx::query_scalar("SELECT server_id FROM sites WHERE id = $1 FOR UPDATE")
                 .bind(site_id)
@@ -203,12 +215,6 @@ impl<'a> Limits<'a> {
         .fetch_one(&mut *tx)
         .await
         .map_err(map_db_error)?;
-        let plan_memory: i32 = sqlx::query_scalar("SELECT memory_mb FROM plans WHERE id = $1")
-            .bind(&change.plan_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(map_db_error)?
-            .ok_or_else(|| AppError::not_found("plan not found"))?;
         let used: i64 = sqlx::query_scalar(USED_MB_SQL)
             .bind(&server_id)
             .bind(site_id)

@@ -1837,6 +1837,75 @@ async fn capacity_counts_overrides_not_plan_memory() {
     );
 }
 
+/// A plan raise that commits while a limits change moving a site onto the
+/// plan is under way: the change waits for the plan's lock and checks
+/// capacity against the raised value (Fable review of #40, P2).
+#[tokio::test]
+async fn limits_change_checks_a_plan_raise_that_holds_the_plan() {
+    let (test, db) = test_db().await;
+    // 85 % of 2000 = 1700; the site's overhead is 256.
+    let server = online_server(&db, 2000, false).await;
+    let small = catalogue(&db, 256).await;
+    let target = catalogue(&db, 512).await;
+    let s = db
+        .sites()
+        .create(&new_site(Some(&server.id), &small, "s.example.com", 256))
+        .await
+        .expect("s");
+    exec(
+        &test,
+        "UPDATE jobs SET status = 'done' WHERE site_id = $1",
+        &s.id,
+    )
+    .await;
+
+    // The plan edit holds the plan, as `update_plan` does.
+    let mut edit = test.pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM plans WHERE id = $1 FOR UPDATE")
+        .bind(&target)
+        .execute(&mut *edit)
+        .await
+        .expect("lock plan");
+
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let move_site = async {
+        let r = db
+            .limits()
+            .change_with_job(&s.id, &change(&target, None, None), None)
+            .await;
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        r
+    };
+    let raise = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !done.load(std::sync::atomic::Ordering::SeqCst),
+            "the change did not wait for the plan edit"
+        );
+        // 1600 + 256 = 1856 > 1700: fits only at the old 512.
+        sqlx::query("UPDATE plans SET memory_mb = 1600 WHERE id = $1")
+            .bind(&target)
+            .execute(&mut *edit)
+            .await
+            .expect("raise");
+        edit.commit().await.expect("commit");
+    };
+    let (moved, ()) = tokio::join!(move_site, raise);
+    let err = moved.expect_err("checked against the raised plan");
+    assert_eq!(err.code, ErrorCode::Conflict, "{err:?}");
+    assert!(err.message.contains("1600 MB asked"), "{err:?}");
+    // Nothing stored: the site stays on its plan with no queued job.
+    assert_eq!(db.sites().get(&s.id).await.expect("get").plan_id, small);
+    let active: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM jobs WHERE site_id = $1 AND status IN ('queued', 'running')",
+    )
+    .bind(&s.id)
+    .fetch_one(&test.pool)
+    .await
+    .expect("jobs");
+    assert_eq!(active, 0);
+}
+
 #[tokio::test]
 async fn peak_memory_reads_samples_since() {
     let (test, db) = test_db().await;
