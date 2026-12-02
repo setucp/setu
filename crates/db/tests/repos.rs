@@ -518,17 +518,14 @@ async fn create_site_counts_control_plane_overhead() {
         .await
         .expect_err("control plane full");
     assert!(matches!(err, CreateError::NoCapacity), "{err:?}");
-    db.sites()
-        .create(&new_site(Some(&plain.id), &plan, "d.example.com"))
-        .await
-        .expect("plain server has room");
-    // Auto-pick skips the control plane's server.
-    let tiny = catalogue(&db, 64).await;
+    // Auto-pick skips the control plane's server: only the plain server
+    // fits (1280 there, 1792 on the control plane's), so the overhead rule
+    // decides, not the order of equal free memory.
     let picked = db
         .sites()
-        .create(&new_site(None, &tiny, "e.example.com"))
+        .create(&new_site(None, &plan, "d.example.com"))
         .await
-        .expect("auto");
+        .expect("plain server has room");
     assert_eq!(picked.server_id, plain.id);
 }
 
