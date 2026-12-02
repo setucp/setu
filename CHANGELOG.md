@@ -7,6 +7,12 @@ matching the tag.
 
 ### Fixed
 
+- **An unreadable log answer from an agent is an error.** `GET
+  /servers/{id}/logs` answered an empty page with no cursor, so the Logs
+  tab polled again from the newest lines and showed them as new; it now
+  answers 502, and a quiet journal keeps the caller's cursor. The site
+  log stream ends with an `error` event instead of polling on in silence.
+
 - **The sites list no longer hangs on a large metrics history.** The
   latest-metrics lookup read every sample of every listed site (8-10 s
   with 30 days of per-minute samples); it is now one backward primary-key

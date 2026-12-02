@@ -1341,8 +1341,14 @@ pub async fn logs(
                 .await;
             match call {
                 Ok(result) if result.ok => {
-                    let page: setu_proto::LogsOutput =
-                        serde_json::from_value(result.output).unwrap_or_default();
+                    let page: setu_proto::LogsOutput = match serde_json::from_value(result.output) {
+                        Ok(page) => page,
+                        Err(e) => {
+                            tracing::warn!(site = %short, error = %e, "logs: unreadable agent answer");
+                            sse::send(&mut tx, sse::event("error", "fetching logs failed")).await;
+                            return;
+                        }
+                    };
                     for line in &page.lines {
                         if !sse::send(&mut tx, sse::data(line)).await {
                             return;
