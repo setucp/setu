@@ -1557,7 +1557,7 @@
         "tags": [
           "super::plans"
         ],
-        "summary": "Update a plan (owner only).",
+        "summary": "Update a plan (owner only). A memory or CPU change queues a\n`limits_update` for every running or stopped site that follows the\nplan; a memory raise that would overfill one of their servers, or a\nfollowing site with an active job, is a 409 and nothing is stored.",
         "operationId": "update",
         "parameters": [
           {
@@ -1586,7 +1586,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/PlanOut"
+                  "$ref": "#/components/schemas/PlanUpdateOut"
                 }
               }
             }
@@ -3461,6 +3461,148 @@
             }
           },
           "429": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sites/{id}/limits": {
+      "get": {
+        "tags": [
+          "super::limits"
+        ],
+        "summary": "A site's limits (viewer and above), its server's room and its 24 h\nmemory peak.",
+        "operationId": "get",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Site id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LimitsDetailOut"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "super::limits"
+        ],
+        "summary": "Change a site's plan and overrides (operator and above); queues a\n`limits_update` that applies them without a restart. 409 when the site\nis not running or stopped, has an active job, or the new memory does\nnot fit its server; 404 for an unknown plan; 400 when the plan does not\nallow the site's app or an override is out of range (memory\n64..=server memory, CPU 1..=100 per core).",
+        "operationId": "put",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Site id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LimitsPutRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LimitsPutResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
             "description": "",
             "content": {
               "application/json": {
@@ -6169,6 +6311,124 @@
           }
         }
       },
+      "LimitsDetailOut": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/LimitsOut"
+          },
+          {
+            "type": "object",
+            "required": [
+              "room_mb",
+              "max_cpu_percent"
+            ],
+            "properties": {
+              "max_cpu_percent": {
+                "type": "integer",
+                "format": "int32",
+                "description": "The highest CPU override the server allows (100 per core)."
+              },
+              "peak_memory_mb_24h": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "description": "The site's highest sampled memory in the last 24 hours, in MB."
+              },
+              "room_mb": {
+                "type": "integer",
+                "format": "int64",
+                "description": "The most memory the site could have on its server (its own current\nmemory counted as free), in MB."
+              }
+            }
+          }
+        ],
+        "description": "`GET /sites/{id}/limits`: the limits, and what the change form needs."
+      },
+      "LimitsOut": {
+        "type": "object",
+        "description": "A site's limits as applied, and which of them are its own overrides\n(`null`: the plan's value).",
+        "required": [
+          "plan_id",
+          "memory_mb",
+          "cpu_percent",
+          "disk_mb"
+        ],
+        "properties": {
+          "cpu_override": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "cpu_percent": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "disk_mb": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "memory_mb": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "memory_override": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "plan_id": {
+            "type": "string"
+          }
+        }
+      },
+      "LimitsPutRequest": {
+        "type": "object",
+        "description": "`PUT /sites/{id}/limits` body; a `null` override follows the plan.",
+        "required": [
+          "plan_id"
+        ],
+        "properties": {
+          "cpu_percent": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "memory_mb": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "plan_id": {
+            "type": "string"
+          }
+        }
+      },
+      "LimitsPutResponse": {
+        "type": "object",
+        "description": "The stored limits and the job that applies them.",
+        "required": [
+          "limits",
+          "job"
+        ],
+        "properties": {
+          "job": {
+            "$ref": "#/components/schemas/JobOut"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/LimitsOut"
+          }
+        }
+      },
       "LocalServerRequest": {
         "type": "object",
         "properties": {
@@ -6384,6 +6644,26 @@
             "format": "date-time"
           }
         }
+      },
+      "PlanUpdateOut": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/PlanOut"
+          },
+          {
+            "type": "object",
+            "required": [
+              "sites_updated"
+            ],
+            "properties": {
+              "sites_updated": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        ],
+        "description": "`PUT /plans/{id}` result: the plan and how many sites that follow it\nhad a `limits_update` queued (0 when memory and CPU did not change)."
       },
       "PromptListOut": {
         "type": "object",
@@ -6839,6 +7119,9 @@
           },
           {
             "type": "object",
+            "required": [
+              "limits"
+            ],
             "properties": {
               "admin_url": {
                 "type": [
@@ -6846,6 +7129,10 @@
                   "null"
                 ],
                 "description": "`https://<domain><app.admin_path>`, or `null` when the manifest\nnames no usable path (or the version row is missing)."
+              },
+              "limits": {
+                "$ref": "#/components/schemas/LimitsOut",
+                "description": "The limits the site runs with (plan values, overrides on top)."
               },
               "metrics": {
                 "oneOf": [

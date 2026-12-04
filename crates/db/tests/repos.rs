@@ -8,7 +8,10 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use setu_common::{ErrorCode, Sealer};
-use setu_db::{CreateError, Db, JoinError, JoinInput, NewPlan, NewSite, WaitError};
+use setu_db::{
+    CreateError, Db, JoinError, JoinInput, LimitsChange, NewPlan, NewSite, SiteLimits, WaitError,
+    LIMITS_JOB,
+};
 use setu_proto::{Command, CommandResult, EnvVar};
 use setu_testkit::TestDb;
 
@@ -79,7 +82,7 @@ async fn catalogue(db: &Db, memory_mb: i32) -> String {
         .id
 }
 
-fn new_site(server_id: Option<&str>, plan_id: &str, domain: &str, mem: i64) -> NewSite {
+fn new_site(server_id: Option<&str>, plan_id: &str, domain: &str) -> NewSite {
     NewSite {
         name: domain.to_string(),
         app_id: "hello".to_string(),
@@ -89,7 +92,6 @@ fn new_site(server_id: Option<&str>, plan_id: &str, domain: &str, mem: i64) -> N
         domain: domain.to_string(),
         owner_email: "owner@example.com".to_string(),
         env_sealed: serde_json::json!([]),
-        plan_memory_mb: mem,
     }
 }
 
@@ -97,7 +99,7 @@ async fn site(db: &Db) -> setu_db::Site {
     let server = online_server(db, 100_000, false).await;
     let plan = catalogue(db, 512).await;
     db.sites()
-        .create(&new_site(Some(&server.id), &plan, "a.example.com", 512))
+        .create(&new_site(Some(&server.id), &plan, "a.example.com"))
         .await
         .expect("create site")
 }
@@ -441,7 +443,6 @@ async fn create_site_allocates_distinct_ports_under_concurrency() {
                     server_id.as_deref(),
                     &plan,
                     &format!("s{i}.example.com"),
-                    64,
                 ))
                 .await
         }));
@@ -472,7 +473,7 @@ async fn create_site_refuses_over_85_percent() {
     // 85 % of 2000 = 1700. Each site costs 512 + 256.
     let server = online_server(&db, 2000, false).await;
     let plan = catalogue(&db, 512).await;
-    let s = |d: &str| new_site(Some(&server.id), &plan, d, 512);
+    let s = |d: &str| new_site(Some(&server.id), &plan, d);
     db.sites()
         .create(&s("a.example.com"))
         .await
@@ -490,7 +491,7 @@ async fn create_site_refuses_over_85_percent() {
     // Auto-pick sees the same rule.
     let err = db
         .sites()
-        .create(&new_site(None, &plan, "d.example.com", 512))
+        .create(&new_site(None, &plan, "d.example.com"))
         .await
         .expect_err("no server fits");
     assert!(matches!(err, CreateError::NoCapacity), "{err:?}");
@@ -505,7 +506,7 @@ async fn create_site_counts_control_plane_overhead() {
     let plan = catalogue(&db, 512).await;
     for (server, domain) in [(&cp, "a.example.com"), (&plain, "b.example.com")] {
         db.sites()
-            .create(&new_site(Some(&server.id), &plan, domain, 512))
+            .create(&new_site(Some(&server.id), &plan, domain))
             .await
             .expect("first site fits both");
     }
@@ -513,20 +514,18 @@ async fn create_site_counts_control_plane_overhead() {
     // + 512 control-plane overhead = 1792 > 1700 on the control plane's.
     let err = db
         .sites()
-        .create(&new_site(Some(&cp.id), &plan, "c.example.com", 512))
+        .create(&new_site(Some(&cp.id), &plan, "c.example.com"))
         .await
         .expect_err("control plane full");
     assert!(matches!(err, CreateError::NoCapacity), "{err:?}");
-    db.sites()
-        .create(&new_site(Some(&plain.id), &plan, "d.example.com", 512))
-        .await
-        .expect("plain server has room");
-    // Auto-pick skips the control plane's server.
+    // Auto-pick skips the control plane's server: only the plain server
+    // fits (1280 there, 1792 on the control plane's), so the overhead rule
+    // decides, not the order of equal free memory.
     let picked = db
         .sites()
-        .create(&new_site(None, &plan, "e.example.com", 64))
+        .create(&new_site(None, &plan, "d.example.com"))
         .await
-        .expect("auto");
+        .expect("plain server has room");
     assert_eq!(picked.server_id, plain.id);
 }
 
@@ -540,7 +539,6 @@ async fn create_site_rejects_duplicate_domain() {
             Some(&site.server_id),
             &site.plan_id,
             "a.example.com",
-            512,
         ))
         .await
         .expect_err("duplicate");
@@ -563,7 +561,6 @@ async fn create_site_rejects_duplicate_domain() {
             Some(&site.server_id),
             &site.plan_id,
             "b.example.com",
-            512,
         ))
         .await
         .expect_err("cordoned");
@@ -584,14 +581,13 @@ async fn create_site_rejects_duplicate_domain() {
             Some(&site.server_id),
             &site.plan_id,
             "b.example.com",
-            512,
         ))
         .await
         .expect_err("offline");
     assert!(matches!(err, CreateError::ServerOffline), "{err:?}");
     let err = db
         .sites()
-        .create(&new_site(None, &site.plan_id, "b.example.com", 512))
+        .create(&new_site(None, &site.plan_id, "b.example.com"))
         .await
         .expect_err("nothing online");
     assert!(matches!(err, CreateError::NoServer), "{err:?}");
@@ -1219,7 +1215,6 @@ async fn latest_for_sites_with_a_month_of_samples_uses_the_index() {
                 Some(&server.id),
                 &plan,
                 &format!("m{i}.example.com"),
-                512,
             ))
             .await
             .expect("site");
@@ -1228,7 +1223,7 @@ async fn latest_for_sites_with_a_month_of_samples_uses_the_index() {
     // A sixth site with no samples at all.
     let empty = db
         .sites()
-        .create(&new_site(Some(&server.id), &plan, "empty.example.com", 512))
+        .create(&new_site(Some(&server.id), &plan, "empty.example.com"))
         .await
         .expect("site");
 
@@ -1538,12 +1533,7 @@ async fn aliases_are_unique_per_host_and_replaced_as_a_set() {
     let a = site(&db).await;
     let b = db
         .sites()
-        .create(&new_site(
-            Some(&a.server_id),
-            &a.plan_id,
-            "b.example.com",
-            512,
-        ))
+        .create(&new_site(Some(&a.server_id), &a.plan_id, "b.example.com"))
         .await
         .expect("create b");
     db.aliases()
@@ -1584,12 +1574,7 @@ async fn aliases_clash_with_a_www_name_in_both_directions_and_cascade() {
     let a = site(&db).await; // www_redirect is on by default
     let b = db
         .sites()
-        .create(&new_site(
-            Some(&a.server_id),
-            &a.plan_id,
-            "b.example.com",
-            512,
-        ))
+        .create(&new_site(Some(&a.server_id), &a.plan_id, "b.example.com"))
         .await
         .expect("create b");
     // an alias that is a's automatic www name
@@ -1607,12 +1592,7 @@ async fn aliases_clash_with_a_www_name_in_both_directions_and_cascade() {
         .expect("set b");
     let err = db
         .sites()
-        .create(&new_site(
-            Some(&a.server_id),
-            &a.plan_id,
-            "c.example.com",
-            512,
-        ))
+        .create(&new_site(Some(&a.server_id), &a.plan_id, "c.example.com"))
         .await
         .expect_err("create over a www alias");
     assert!(matches!(err, CreateError::DomainTaken), "{err:?}");
@@ -1669,4 +1649,539 @@ async fn readiness_probes_do_not_count_towards_the_watchdog() {
     )
     .await;
     assert!(early.is_err(), "the watchdog used the shared counter");
+}
+
+fn change(plan_id: &str, memory_mb: Option<i32>, cpu_percent: Option<i32>) -> LimitsChange {
+    LimitsChange {
+        plan_id: plan_id.to_string(),
+        overrides: SiteLimits {
+            memory_mb,
+            cpu_percent,
+        },
+    }
+}
+
+#[tokio::test]
+async fn limits_follow_the_plan_until_overridden() {
+    let (_test, db) = test_db().await;
+    let site = site(&db).await;
+    let eff = db.limits().effective(&site.id).await.expect("effective");
+    assert_eq!(
+        (eff.memory_mb, eff.cpu_percent, eff.disk_mb),
+        (512, 100, 1024)
+    );
+    assert_eq!(eff.overrides, SiteLimits::default());
+
+    let job = db
+        .limits()
+        .change_with_job(&site.id, &change(&site.plan_id, Some(768), None), None)
+        .await
+        .expect("change");
+    assert_eq!(job.kind, LIMITS_JOB);
+    assert_eq!(job.site_id.as_deref(), Some(site.id.as_str()));
+    assert_eq!(job.server_id.as_deref(), Some(site.server_id.as_str()));
+    let eff = db.limits().effective(&site.id).await.expect("effective");
+    assert_eq!((eff.memory_mb, eff.cpu_percent), (768, 100));
+    assert_eq!(
+        db.limits().overrides(&site.id).await.expect("overrides"),
+        SiteLimits {
+            memory_mb: Some(768),
+            cpu_percent: None
+        }
+    );
+}
+
+#[tokio::test]
+async fn limits_change_moves_plan_and_clears_overrides() {
+    let (test, db) = test_db().await;
+    let site = site(&db).await;
+    exec(
+        &test,
+        "UPDATE jobs SET status = 'done' WHERE site_id = $1",
+        &site.id,
+    )
+    .await;
+    db.limits()
+        .change_with_job(&site.id, &change(&site.plan_id, Some(600), Some(50)), None)
+        .await
+        .expect("override");
+    exec(
+        &test,
+        "UPDATE jobs SET status = 'done' WHERE site_id = $1",
+        &site.id,
+    )
+    .await;
+    let bigger = catalogue(&db, 1024).await;
+    db.limits()
+        .change_with_job(&site.id, &change(&bigger, None, None), None)
+        .await
+        .expect("move plan");
+    let eff = db.limits().effective(&site.id).await.expect("effective");
+    assert_eq!((eff.memory_mb, eff.cpu_percent), (1024, 100));
+    assert_eq!(eff.overrides, SiteLimits::default());
+    let moved = db.sites().get(&site.id).await.expect("get");
+    assert_eq!(moved.plan_id, bigger);
+}
+
+#[tokio::test]
+async fn limits_change_refuses_unknown_plan_and_active_job() {
+    let (test, db) = test_db().await;
+    let site = site(&db).await;
+    exec(
+        &test,
+        "UPDATE jobs SET status = 'done' WHERE site_id = $1",
+        &site.id,
+    )
+    .await;
+    let err = db
+        .limits()
+        .change_with_job(&site.id, &change("nope", None, None), None)
+        .await
+        .expect_err("unknown plan");
+    assert_eq!(err.code, ErrorCode::NotFound, "{err:?}");
+    db.limits()
+        .change_with_job(&site.id, &change(&site.plan_id, Some(600), None), None)
+        .await
+        .expect("first");
+    let err = db
+        .limits()
+        .change_with_job(&site.id, &change(&site.plan_id, Some(700), None), None)
+        .await
+        .expect_err("active job");
+    assert_eq!(err.code, ErrorCode::Conflict, "{err:?}");
+    // Nothing of the refused change was stored.
+    let eff = db.limits().effective(&site.id).await.expect("effective");
+    assert_eq!(eff.memory_mb, 600);
+}
+
+#[tokio::test]
+async fn capacity_counts_overrides_not_plan_memory() {
+    let (test, db) = test_db().await;
+    // 85 % of 2000 = 1700.
+    let server = online_server(&db, 2000, false).await;
+    let plan = catalogue(&db, 256).await;
+    let a = db
+        .sites()
+        .create(&new_site(Some(&server.id), &plan, "a.example.com"))
+        .await
+        .expect("a");
+    exec(
+        &test,
+        "UPDATE jobs SET status = 'done' WHERE site_id = $1",
+        &a.id,
+    )
+    .await;
+    // a grows to 1100: 1100 + 256 overhead ≤ 1700 (its own 256 is not counted twice).
+    db.limits()
+        .change_with_job(&a.id, &change(&plan, Some(1100), None), None)
+        .await
+        .expect("a fits alone");
+    exec(
+        &test,
+        "UPDATE jobs SET status = 'done' WHERE site_id = $1",
+        &a.id,
+    )
+    .await;
+    // b at 512: 1100 + 512 + 256 = 1868 > 1700, so create counts a's override.
+    let big = catalogue(&db, 512).await;
+    let err = db
+        .sites()
+        .create(&new_site(Some(&server.id), &big, "b.example.com"))
+        .await
+        .expect_err("override counted");
+    assert!(matches!(err, CreateError::NoCapacity), "{err:?}");
+    // b at 256 fits: 1100 + 256 + 256 = 1612.
+    db.sites()
+        .create(&new_site(Some(&server.id), &plan, "b.example.com"))
+        .await
+        .expect("b fits");
+    // a cannot grow to 1300 now: 256 + 1300 + 256 = 1812 > 1700.
+    let err = db
+        .limits()
+        .change_with_job(&a.id, &change(&plan, Some(1300), None), None)
+        .await
+        .expect_err("no room");
+    assert_eq!(err.code, ErrorCode::Conflict, "{err:?}");
+    assert!(err.message.contains("MB free"), "{err:?}");
+    assert_eq!(
+        db.limits().effective(&a.id).await.expect("eff").memory_mb,
+        1100
+    );
+    // a's room: 1700 - b's 256 - a's overhead 256 = 1188 (its own 1100 left out).
+    assert_eq!(db.limits().room_mb(&a.id).await.expect("room"), 1188);
+    assert_eq!(
+        db.limits().room_mb("nope").await.expect_err("unknown").code,
+        ErrorCode::NotFound
+    );
+}
+
+/// A plan raise that commits while a limits change moving a site onto the
+/// plan is under way: the change waits for the plan's lock and checks
+/// capacity against the raised value (Fable review of #40, P2).
+#[tokio::test]
+async fn limits_change_checks_a_plan_raise_that_holds_the_plan() {
+    let (test, db) = test_db().await;
+    // 85 % of 2000 = 1700; the site's overhead is 256.
+    let server = online_server(&db, 2000, false).await;
+    let small = catalogue(&db, 256).await;
+    let target = catalogue(&db, 512).await;
+    let s = db
+        .sites()
+        .create(&new_site(Some(&server.id), &small, "s.example.com"))
+        .await
+        .expect("s");
+    exec(
+        &test,
+        "UPDATE jobs SET status = 'done' WHERE site_id = $1",
+        &s.id,
+    )
+    .await;
+
+    // The plan edit holds the plan, as `update_plan` does.
+    let mut edit = test.pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM plans WHERE id = $1 FOR UPDATE")
+        .bind(&target)
+        .execute(&mut *edit)
+        .await
+        .expect("lock plan");
+
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let move_site = async {
+        let r = db
+            .limits()
+            .change_with_job(&s.id, &change(&target, None, None), None)
+            .await;
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        r
+    };
+    let raise = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !done.load(std::sync::atomic::Ordering::SeqCst),
+            "the change did not wait for the plan edit"
+        );
+        // 1600 + 256 = 1856 > 1700: fits only at the old 512.
+        sqlx::query("UPDATE plans SET memory_mb = 1600 WHERE id = $1")
+            .bind(&target)
+            .execute(&mut *edit)
+            .await
+            .expect("raise");
+        edit.commit().await.expect("commit");
+    };
+    let (moved, ()) = tokio::join!(move_site, raise);
+    let err = moved.expect_err("checked against the raised plan");
+    assert_eq!(err.code, ErrorCode::Conflict, "{err:?}");
+    assert!(err.message.contains("1600 MB asked"), "{err:?}");
+    // Nothing stored: the site stays on its plan with no queued job.
+    assert_eq!(db.sites().get(&s.id).await.expect("get").plan_id, small);
+    let active: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM jobs WHERE site_id = $1 AND status IN ('queued', 'running')",
+    )
+    .bind(&s.id)
+    .fetch_one(&test.pool)
+    .await
+    .expect("jobs");
+    assert_eq!(active, 0);
+}
+
+/// A plan raise that commits while a site is being created on that plan:
+/// the create waits for the plan's lock and admits the site against the
+/// raised value (the create half of the Fable P2 on #40).
+#[tokio::test]
+async fn create_site_checks_a_plan_raise_that_holds_the_plan() {
+    let (test, db) = test_db().await;
+    // 85 % of 2000 = 1700; the server's overhead is 256.
+    let server = online_server(&db, 2000, false).await;
+    let plan = catalogue(&db, 512).await;
+
+    // The plan edit holds the plan, as `update_plan` does.
+    let mut edit = test.pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM plans WHERE id = $1 FOR UPDATE")
+        .bind(&plan)
+        .execute(&mut *edit)
+        .await
+        .expect("lock plan");
+
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let create = async {
+        let r = db
+            .sites()
+            .create(&new_site(Some(&server.id), &plan, "r.example.com"))
+            .await;
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        r
+    };
+    let raise = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !done.load(std::sync::atomic::Ordering::SeqCst),
+            "the create did not wait for the plan edit"
+        );
+        // 1600 + 256 = 1856 > 1700: fits only at the old 512.
+        sqlx::query("UPDATE plans SET memory_mb = 1600 WHERE id = $1")
+            .bind(&plan)
+            .execute(&mut *edit)
+            .await
+            .expect("raise");
+        edit.commit().await.expect("commit");
+    };
+    let (created, ()) = tokio::join!(create, raise);
+    let err = created.expect_err("checked against the raised plan");
+    assert!(matches!(err, CreateError::NoCapacity), "{err:?}");
+    let sites: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sites WHERE server_id = $1")
+        .bind(&server.id)
+        .fetch_one(&test.pool)
+        .await
+        .expect("sites");
+    assert_eq!(sites, 0);
+}
+
+#[tokio::test]
+async fn create_site_refuses_an_unknown_plan() {
+    let (_test, db) = test_db().await;
+    let server = online_server(&db, 2000, false).await;
+    catalogue(&db, 512).await;
+    let err = db
+        .sites()
+        .create(&new_site(Some(&server.id), "no-such-plan", "u.example.com"))
+        .await
+        .expect_err("unknown plan");
+    let CreateError::Db(e) = err else {
+        panic!("not a db error: {err:?}");
+    };
+    assert_eq!(e.code, ErrorCode::NotFound, "{e:?}");
+}
+
+#[tokio::test]
+async fn peak_memory_reads_samples_since() {
+    let (test, db) = test_db().await;
+    let site = site(&db).await;
+    let since = chrono::Utc::now() - chrono::Duration::hours(24);
+    assert_eq!(
+        db.limits()
+            .peak_memory_mb(&site.id, since)
+            .await
+            .expect("none"),
+        None
+    );
+    for (age_h, bytes) in [
+        (30_i64, 900_i64 << 20),
+        (2, (300 << 20) + 1),
+        (1, 200 << 20),
+    ] {
+        sqlx::query(
+            "INSERT INTO site_metrics (site_id, at, cpu_seconds, memory_bytes, disk_bytes) \
+             VALUES ($1, now() - make_interval(hours => $2::int), 0, $3, 0)",
+        )
+        .bind(&site.id)
+        .bind(i32::try_from(age_h).expect("hours"))
+        .bind(bytes)
+        .execute(&test.pool)
+        .await
+        .expect("sample");
+    }
+    // The 30 h old 900 MB sample is out; 300 MB + 1 byte rounds up.
+    assert_eq!(
+        db.limits()
+            .peak_memory_mb(&site.id, since)
+            .await
+            .expect("peak"),
+        Some(301)
+    );
+}
+
+fn plan_edit(memory_mb: i32, cpu_percent: i32) -> NewPlan {
+    NewPlan {
+        name: "edited".to_string(),
+        memory_mb,
+        cpu_percent,
+        disk_mb: 1024,
+        allowed_app_ids: None,
+    }
+}
+
+/// Four running sites of a 512 MB plan on a 4000 MB server: b overrides
+/// both values, c memory only, d is back to provisioning.
+async fn following_sites(test: &TestDb, db: &Db) -> (String, Vec<String>) {
+    // 85 % of 4000 = 3400.
+    let server = online_server(db, 4000, false).await;
+    let plan = catalogue(db, 512).await;
+    let mut ids = Vec::new();
+    for domain in [
+        "a.example.com",
+        "b.example.com",
+        "c.example.com",
+        "d.example.com",
+    ] {
+        let s = db
+            .sites()
+            .create(&new_site(Some(&server.id), &plan, domain))
+            .await
+            .expect("site");
+        exec(
+            test,
+            "UPDATE jobs SET status = 'done' WHERE site_id = $1",
+            &s.id,
+        )
+        .await;
+        exec(
+            test,
+            "UPDATE sites SET status = 'running' WHERE id = $1",
+            &s.id,
+        )
+        .await;
+        ids.push(s.id);
+    }
+    for (id, mem, cpu) in [(&ids[1], Some(600), Some(50)), (&ids[2], Some(600), None)] {
+        db.limits()
+            .change_with_job(id, &change(&plan, mem, cpu), None)
+            .await
+            .expect("override");
+        exec(
+            test,
+            "UPDATE jobs SET status = 'done' WHERE site_id = $1",
+            id,
+        )
+        .await;
+    }
+    exec(
+        test,
+        "UPDATE sites SET status = 'provisioning' WHERE id = $1",
+        &ids[3],
+    )
+    .await;
+    (plan, ids)
+}
+
+#[tokio::test]
+async fn update_plan_refuses_active_jobs_capacity_and_unknown_plans() {
+    let (test, db) = test_db().await;
+    let (plan, ids) = following_sites(&test, &db).await;
+    // An active job on a following site refuses the edit; nothing changes.
+    let site_a = db.sites().get(&ids[0]).await.expect("a");
+    let active = db
+        .jobs()
+        .enqueue("backup_site", Some(&ids[0]), Some(&site_a.server_id), None)
+        .await
+        .expect("active job");
+    let err = db
+        .limits()
+        .update_plan(&plan, &plan_edit(512, 80))
+        .await
+        .expect_err("active job");
+    assert_eq!(err.code, ErrorCode::Conflict, "{err:?}");
+    assert!(err.message.contains("a.example.com"), "{err:?}");
+    assert_eq!(
+        db.limits()
+            .effective(&ids[0])
+            .await
+            .expect("eff")
+            .cpu_percent,
+        100
+    );
+    let jobs = db.jobs().list_recent(50).await.expect("jobs");
+    assert_eq!(
+        jobs.iter()
+            .filter(|j| j.status == "queued" || j.status == "running")
+            .map(|j| j.id.as_str())
+            .collect::<Vec<_>>(),
+        [active.id.as_str()],
+        "the 409 queued nothing"
+    );
+    exec(
+        &test,
+        "UPDATE jobs SET status = 'done' WHERE site_id = $1",
+        &ids[0],
+    )
+    .await;
+    // Review of #40 (P2): a site in `provisioning` with an active job
+    // (which already read the old plan) refuses the edit too, though it
+    // would get no limits_update itself.
+    let site_d = db.sites().get(&ids[3]).await.expect("d");
+    db.jobs()
+        .enqueue(
+            "provision_site",
+            Some(&ids[3]),
+            Some(&site_d.server_id),
+            None,
+        )
+        .await
+        .expect("provision job");
+    let err = db
+        .limits()
+        .update_plan(&plan, &plan_edit(512, 80))
+        .await
+        .expect_err("provisioning site's job");
+    assert_eq!(err.code, ErrorCode::Conflict, "{err:?}");
+    assert!(err.message.contains("d.example.com"), "{err:?}");
+    assert_eq!(
+        db.limits()
+            .effective(&ids[3])
+            .await
+            .expect("eff")
+            .cpu_percent,
+        100
+    );
+    exec(
+        &test,
+        "UPDATE jobs SET status = 'done' WHERE site_id = $1",
+        &ids[3],
+    )
+    .await;
+    // A memory raise past capacity: a, d at 1500 and b, c at 600 = 4200 > 3400.
+    let err = db
+        .limits()
+        .update_plan(&plan, &plan_edit(1500, 80))
+        .await
+        .expect_err("no room");
+    assert_eq!(err.code, ErrorCode::Conflict, "{err:?}");
+    assert!(err.message.contains("insufficient capacity"), "{err:?}");
+    assert_eq!(
+        db.limits().effective(&ids[0]).await.expect("eff").memory_mb,
+        512
+    );
+    assert_eq!(
+        db.limits()
+            .update_plan("nope", &plan_edit(1, 1))
+            .await
+            .expect_err("unknown")
+            .code,
+        ErrorCode::NotFound
+    );
+}
+
+#[tokio::test]
+async fn update_plan_fans_out_to_following_sites() {
+    let (test, db) = test_db().await;
+    let (plan, ids) = following_sites(&test, &db).await;
+    let up = db
+        .limits()
+        .update_plan(&plan, &plan_edit(768, 80))
+        .await
+        .expect("edit");
+    assert_eq!((up.plan.memory_mb, up.plan.cpu_percent), (768, 80));
+    // a follows both, c the CPU; b overrides both, d is provisioning.
+    let mut queued: Vec<_> = up.jobs.iter().filter_map(|j| j.site_id.clone()).collect();
+    queued.sort();
+    let mut expected = vec![ids[0].clone(), ids[2].clone()];
+    expected.sort();
+    assert_eq!(queued, expected);
+    assert!(up.jobs.iter().all(|j| j.kind == LIMITS_JOB));
+    let c = db.limits().effective(&ids[2]).await.expect("eff");
+    assert_eq!((c.memory_mb, c.cpu_percent), (600, 80));
+    // A name-only edit queues nothing.
+    for id in &ids {
+        exec(
+            &test,
+            "UPDATE jobs SET status = 'done' WHERE site_id = $1",
+            id,
+        )
+        .await;
+    }
+    let up = db
+        .limits()
+        .update_plan(&plan, &plan_edit(768, 80))
+        .await
+        .expect("same limits");
+    assert!(up.jobs.is_empty());
 }

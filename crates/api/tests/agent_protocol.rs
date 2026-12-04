@@ -26,7 +26,7 @@ fn agent_client() -> reqwest::Client {
 #[allow(clippy::unreadable_literal)] // reviewed: kept as-is (R150)
 async fn joined(srv: &TestServer, name: &str) -> (String, String) {
     let owner = srv.login_as_owner().await;
-    let unique = format!("{name}-{}", setu_common::new_id()[..8].to_lowercase());
+    let unique = format!("{name}-{}", setu_common::new_id()[18..].to_lowercase());
     let resp = owner
         .post(srv.url("/api/v1/servers"))
         .json(&json!({"name": unique}))
@@ -397,7 +397,6 @@ async fn heartbeat_updates_last_seen_and_metrics() {
             domain: "hello-1.example.com".to_string(),
             owner_email: "owner@example.com".to_string(),
             env_sealed: json!([]),
-            plan_memory_mb: 64,
         })
         .await
         .expect("create site");
@@ -686,12 +685,11 @@ async fn heartbeat_ignores_foreign_site_metrics() {
                 domain: domain.to_string(),
                 owner_email: "owner@example.com".to_string(),
                 env_sealed: json!([]),
-                plan_memory_mb: 64,
             })
             .await
             .expect("create site")
     };
-    let unique = setu_common::new_id()[..8].to_lowercase();
+    let unique = setu_common::new_id()[18..].to_lowercase();
     let site_own = mk_site(
         &server_a,
         &format!("own-{unique}"),

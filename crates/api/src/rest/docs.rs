@@ -25,6 +25,7 @@ use super::basic_auth::{
 use super::certificate::{CertState, CertificateOut};
 use super::domain_check::DomainCheckOut;
 use super::jobs::{AuditEntryOut, AuditListOut, AuditQuery, JobListOut, JobsQuery};
+use super::limits::{LimitsDetailOut, LimitsOut, LimitsPutRequest, LimitsPutResponse};
 use super::noindex::{NoindexRequest, NoindexResponse, NoindexSetResponse};
 use super::operators::{CreateOperatorRequest, OperatorListOut, SetPasswordRequest};
 use super::panel::SelfBackupOut;
@@ -104,6 +105,8 @@ use super::{ErrorBody, ErrorDetail, HealthOut, ReadyOut};
         super::basic_auth::put,
         super::basic_auth::delete,
         super::www_redirect::set,
+        super::limits::get,
+        super::limits::put,
         super::aliases::get,
         super::aliases::put,
         super::noindex::get,
@@ -197,6 +200,11 @@ use super::{ErrorBody, ErrorDetail, HealthOut, ReadyOut};
         NoindexSetResponse,
         WwwRedirectRequest,
         WwwRedirectResponse,
+        LimitsOut,
+        super::plans::PlanUpdateOut,
+        LimitsDetailOut,
+        LimitsPutRequest,
+        LimitsPutResponse,
         BasicAuthOut,
         BasicAuthRoute,
         RouteStatus,

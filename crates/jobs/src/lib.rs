@@ -2,9 +2,9 @@
 //!
 //! Each public `run` function drives one job kind to completion:
 //! [`provision`], [`update`], [`backup`], [`restore`], [`delete`],
-//! [`delete_backup`], [`env_update`], [`lifecycle`], [`route_update`], with [`runner`]
-//! claiming jobs from the Postgres queue. Every step runs through
-//! [`JobCtx::step`]: it stores the step as the job's cursor, then logs
+//! [`delete_backup`], [`env_update`], [`lifecycle`], [`limits_update`],
+//! [`route_update`], with [`runner`] claiming jobs from the Postgres
+//! queue. Every step runs through [`JobCtx::step`]: it stores the step as the job's cursor, then logs
 //! `step <name>: ok` / `step <name>: error <msg>` (into `jobs.log` when
 //! the context carries a job id) with every registered secret replaced
 //! by `***`. A reclaimed job resumes from its cursor ([`Steps`]).
@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use rand::SeedableRng;
 use setu_common::{AppError, ErrorCode, Sealer};
-use setu_db::{Db, Plan, Site};
+use setu_db::{Db, Site};
 use setu_manifest::{Manifest, ResolveInput, Target};
 use tokio::sync::Semaphore;
 pub mod agent;
@@ -34,6 +34,7 @@ pub mod delete;
 pub mod delete_backup;
 pub mod env_update;
 pub mod lifecycle;
+pub mod limits_update;
 pub mod provision;
 pub mod restore;
 pub mod route_update;
@@ -470,14 +471,22 @@ pub(crate) async fn load_manifest(
     })
 }
 
-/// The plan's limits (plan columns are required since ledger R45's
-/// schema, so the manifest default is no longer a fallback).
-pub(crate) fn plan_limits(plan: &Plan, _manifest: &Manifest) -> setu_proto::Limits {
+/// The site's limits as the agent applies them: its plan's values with
+/// the site's overrides on top (`site_limits`). Every job that writes the
+/// unit reads them here, so an update or restore keeps an override.
+pub(crate) async fn site_limits(db: &Db, site_id: &str) -> Result<setu_proto::Limits, AppError> {
+    let eff = db.limits().effective(site_id).await?;
+    Ok(proto_limits(&eff))
+}
+
+/// [`setu_db::EffectiveLimits`] in the agent's terms (a negative value,
+/// which the schema refuses, becomes 0 and the agent refuses it).
+pub(crate) fn proto_limits(eff: &setu_db::EffectiveLimits) -> setu_proto::Limits {
     let pos = |v: i32| u32::try_from(v).unwrap_or(0);
     setu_proto::Limits {
-        memory_mb: pos(plan.memory_mb),
-        cpu_percent: pos(plan.cpu_percent),
-        disk_mb: pos(plan.disk_mb),
+        memory_mb: pos(eff.memory_mb),
+        cpu_percent: pos(eff.cpu_percent),
+        disk_mb: pos(eff.disk_mb),
     }
 }
 
@@ -572,9 +581,9 @@ pub(crate) fn binary_ref(
 
 /// The agent [`setu_proto::SiteSpec`] of `site` running `manifest`'s
 /// version: no paths (spec §5), workdir from the manifest, dirs from
-/// `needs.dirs`, limits from the plan.
+/// `needs.dirs`, `limits` from [`site_limits`].
 pub(crate) fn build_spec(
-    plan: &Plan,
+    limits: setu_proto::Limits,
     site: &Site,
     manifest: &Manifest,
     target: Target,
@@ -589,7 +598,7 @@ pub(crate) fn build_spec(
         args: manifest.run.args.clone(),
         workdir: proto_workdir(manifest.run.workdir),
         dirs: manifest.needs.dirs.clone(),
-        limits: plan_limits(plan, manifest),
+        limits,
         health: manifest.app.health.clone(),
         startup_grace_s: manifest.app.startup_grace_s,
     })

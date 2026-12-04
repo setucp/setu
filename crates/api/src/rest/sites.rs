@@ -215,6 +215,8 @@ pub struct SiteDetailOut {
     /// `https://<domain><app.admin_path>`, or `null` when the manifest
     /// names no usable path (or the version row is missing).
     pub admin_url: Option<String>,
+    /// The limits the site runs with (plan values, overrides on top).
+    pub limits: super::limits::LimitsOut,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -638,7 +640,6 @@ pub async fn create(
                 domain: domain.clone(),
                 owner_email: body.owner_email.clone(),
                 env_sealed: serde_json::json!([]),
-                plan_memory_mb: i64::from(plan.memory_mb),
             },
             |alloc| {
                 setu_jobs::resolve_site_env(
@@ -723,10 +724,12 @@ pub async fn get(
         Err(e) if e.code == ErrorCode::NotFound => None,
         Err(e) => return Err(e),
     };
+    let eff = state.db.limits().effective(&site.id).await?;
     Ok(Json(SiteDetailOut {
         site: SiteOut::from_row(&site),
         metrics,
         admin_url: admin,
+        limits: super::limits::LimitsOut::new(&site.plan_id, &eff),
     }))
 }
 

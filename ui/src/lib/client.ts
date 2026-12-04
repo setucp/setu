@@ -32,6 +32,15 @@ export type Alias = components["schemas"]["AliasItem"];
 export type AliasMode = components["schemas"]["AliasMode"];
 export type AliasesSet = components["schemas"]["AliasesSetResponse"];
 export type NoindexSet = components["schemas"]["NoindexSetResponse"];
+export type SiteLimitsDetail = components["schemas"]["LimitsDetailOut"];
+export type SiteLimitsSet = components["schemas"]["LimitsPutResponse"];
+
+/** `PUT /sites/{id}/limits`: the plan, and overrides (`null` follows it). */
+export interface SiteLimitsInput {
+  plan_id: string;
+  memory_mb: number | null;
+  cpu_percent: number | null;
+}
 export type CertState = components["schemas"]["CertState"];
 export type SystemLogs = components["schemas"]["SystemLogsOut"];
 export type SystemUnit = components["schemas"]["SystemUnit"];
@@ -294,7 +303,8 @@ export const api = {
     });
   },
 
-  updatePlan(id: string, input: PlanInput): Promise<Plan> {
+  /** The plan, and how many following sites had their limits re-applied. */
+  updatePlan(id: string, input: PlanInput): Promise<Plan & { sites_updated: number }> {
     return request(`/api/v1/plans/${encodeURIComponent(id)}`, {
       method: "PUT",
       body: JSON.stringify(input),
@@ -373,6 +383,19 @@ export const api = {
     return request(`/api/v1/sites/${encodeURIComponent(siteId)}/aliases`, {
       method: "PUT",
       body: JSON.stringify({ aliases }),
+    });
+  },
+
+  /** The site's limits, its server's room and its 24 h memory peak. */
+  getSiteLimits(siteId: string): Promise<SiteLimitsDetail> {
+    return request(`/api/v1/sites/${encodeURIComponent(siteId)}/limits`);
+  },
+
+  /** Change the site's plan or overrides; a limits job starts. */
+  putSiteLimits(siteId: string, input: SiteLimitsInput): Promise<SiteLimitsSet> {
+    return request(`/api/v1/sites/${encodeURIComponent(siteId)}/limits`, {
+      method: "PUT",
+      body: JSON.stringify(input),
     });
   },
 

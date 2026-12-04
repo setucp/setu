@@ -134,7 +134,7 @@ impl Ctx {
 }
 
 fn unique(suffix: &str) -> String {
-    format!("{suffix}-{}", setu_common::new_id()[..8].to_lowercase())
+    format!("{suffix}-{}", setu_common::new_id()[18..].to_lowercase())
 }
 
 #[tokio::test]

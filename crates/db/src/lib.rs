@@ -13,10 +13,11 @@ pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 pub use repo::{
     AgentCommand, Aliases, Allocation, App, AppSource, AppSources, AppVersion, Apps, Audit,
-    AuditEntry, Backup, Backups, BasicAuths, Commands, CreateError, HeartbeatInput,
-    HeartbeatOutcome, Job, Jobs, JoinError, JoinInput, LatestMetric, Metrics, NewPlan, NewSite,
-    Operator, Operators, Options, Plan, Plans, Resets, Server, ServerStatus, Servers, Session,
-    Sessions, Settings, Site, SiteAlias, SiteBasicAuth, SiteReset, Sites, WaitError, MAX_ALIASES,
+    AuditEntry, Backup, Backups, BasicAuths, Commands, CreateError, EffectiveLimits,
+    HeartbeatInput, HeartbeatOutcome, Job, Jobs, JoinError, JoinInput, LatestMetric, Limits,
+    LimitsChange, Metrics, NewPlan, NewSite, Operator, Operators, Options, Plan, PlanUpdate, Plans,
+    Resets, Server, ServerStatus, Servers, Session, Sessions, Settings, Site, SiteAlias,
+    SiteBasicAuth, SiteLimits, SiteReset, Sites, WaitError, LIMITS_JOB, MAX_ALIASES,
     NOTIFY_CHANNEL, ROUTE_JOB, SELF_BACKUP, SETUP_TOKEN_HASH, TLS_INTERNAL,
 };
 pub use setu_common::{AppError, ErrorCode};
@@ -214,6 +215,10 @@ impl Db {
 
     pub fn aliases(&self) -> Aliases<'_> {
         Aliases::new(&self.pool)
+    }
+
+    pub fn limits(&self) -> Limits<'_> {
+        Limits::new(&self.pool)
     }
 
     pub fn options(&self) -> Options<'_> {
