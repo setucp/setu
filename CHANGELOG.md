@@ -7,6 +7,20 @@ matching the tag.
 
 ### Security
 
+- **A site can no longer connect to another site's port (S-M2,
+  medium).** The firewall only dropped site ports on other interfaces,
+  so a site reached its neighbours on 127.0.0.1 past Caddy's basic auth
+  and could forge `X-Forwarded-For` to an app that trusts 127.0.0.1
+  (Vyasa does). `table inet setu` now has an `output` chain that drops
+  loopback TCP from site users (uid 30000–39999) to 20000–29999, except
+  each site's own port: the unit adds `uid . port` to the set `site_own`
+  when it starts and deletes it when it stops. The table is now loaded
+  with `add` and `flush chain` instead of `delete table`, so re-running
+  `install-system` keeps the set. Run `setu agent install-system` after
+  upgrading; each site gets its element at its next start (the upgrade
+  rewrites every drop-in). The health probe no longer follows redirects
+  (S-L7): a site could point the agent, which may reach every site
+  port, at a neighbour.
 - **A restore no longer runs a site's database dump as the Postgres
   superuser (S-H1, high).** `pg_restore` ran as `postgres` with
   `--role=site_<short>`; a function in the site's own dump (a `CHECK`, a

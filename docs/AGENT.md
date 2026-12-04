@@ -196,7 +196,8 @@ runtimes. `ProcSubset=pid` is not set either: it hides `/proc/meminfo`,
 thread pools. The agent's only root path is `sudo -n
 /opt/setu/setu helper <verb> --site <short>` with typed JSON on stdin;
 the verbs are `site-create`, `write-unit`, `write-env`, `install`,
-`switch-version`, `unit`, `backup`, `restore` and `site-remove`.
+`switch-version`, `unit`, `backup`, `restore`, `site-remove` and
+`own-port`.
 Postgres admin is `psql` and `pg_dump` as `postgres`; `pg_restore` runs as
 `setu`, logged in as a throwaway member of the site role (never a
 superuser session: a site's dump is site code).

@@ -81,6 +81,8 @@ fn dropin_template_is_golden() {
         "[Service]
 ExecStart=
 ExecStart=/srv/setu/sites/{short}/bin/current/{exec} {args}
+ExecStartPre=-+/usr/sbin/nft add element inet setu site_own {own}
+ExecStopPost=-+/usr/sbin/nft delete element inet setu site_own {own}
 WorkingDirectory={workdir}
 MemoryMax={memory_mb}M
 CPUQuota={cpu_percent}%
@@ -135,9 +137,10 @@ fn rendered_dropin_matches_golden_file() {
         workdir: setu_agent::helper::Workdir::ExecDir,
         memory_mb: 512,
         cpu_percent: 50,
+        port: 20001,
     };
     assert_eq!(
-        setu_agent::helper::unit::render_dropin(&input).expect("render"),
+        setu_agent::helper::unit::render_dropin(&input, 30007).expect("render"),
         include_str!("golden/dropin-abcd1234.conf")
     );
 }
@@ -181,24 +184,44 @@ fn nftables_conf_is_golden_and_never_flushes_the_ruleset() {
     assert_eq!(
         NFT_CONF,
         "# Setu: only `table inet setu` is touched (never `flush ruleset`), so
-# Docker's and the operator's rules stay intact. `add` then `delete`
-# makes the load idempotent on a first boot and on every re-run.
+# Docker's and the operator's rules stay intact. Every line is an `add`
+# or a `flush chain`, so the load is idempotent on a first boot and on
+# every re-run, and a reload keeps the elements of `site_own`: each
+# running site's `uid . port`, added by its unit's ExecStartPre and
+# deleted by its ExecStopPost.
 add table inet setu
-delete table inet setu
-
-table inet setu {
-\tchain input {
-\t\ttype filter hook input priority 0; policy accept;
-\t\tiifname != \"lo\" tcp dport 20000-29999 drop
-\t}
-}
+add chain inet setu input { type filter hook input priority 0; policy accept; }
+flush chain inet setu input
+add rule inet setu input iifname != \"lo\" tcp dport 20000-29999 drop
+add set inet setu site_own { typeof meta skuid . tcp dport; }
+add chain inet setu output { type filter hook output priority 0; policy accept; }
+flush chain inet setu output
+add rule inet setu output meta skuid . tcp dport @site_own accept
+add rule inet setu output oifname \"lo\" meta skuid 30000-39999 tcp dport 20000-29999 drop
 "
     );
     let rules: Vec<&str> = NFT_CONF
         .lines()
         .filter(|l| !l.trim_start().starts_with('#'))
         .collect();
-    assert!(!rules.iter().any(|l| l.contains("flush")), "{rules:?}");
+    // Only the two own chains are flushed; a `delete table` would also
+    // empty `site_own` on every reload (running sites lose their port).
+    for l in &rules {
+        assert!(
+            l.starts_with("add ") || l.starts_with("flush chain inet setu "),
+            "{l}"
+        );
+    }
+    // The drop is limited to loopback and the site uid / port ranges,
+    // and comes after the per-site allow.
+    let allow = rules.iter().position(|l| l.contains("@site_own accept"));
+    let drop = rules.iter().position(|l| {
+        l.contains("oifname \"lo\" meta skuid 30000-39999 tcp dport 20000-29999 drop")
+    });
+    assert!(
+        matches!((allow, drop), (Some(a), Some(d)) if a < d),
+        "{rules:?}"
+    );
 }
 
 #[test]

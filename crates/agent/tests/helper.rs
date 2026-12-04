@@ -215,8 +215,129 @@ fn unit_input(args: &[&str]) -> Value {
         "args": args,
         "workdir": "exec_dir",
         "memory_mb": 512,
-        "cpu_percent": 50
+        "cpu_percent": 50,
+        "port": 20001
     })
+}
+
+#[test]
+fn write_unit_refuses_a_missing_site_user_and_a_non_site_port() {
+    let t = setup();
+    let err = t
+        .run(Verb::WriteUnit, S, unit_input(&[]))
+        .expect_err("no site user");
+    assert!(matches!(err, HelperError::Refused(_)), "{err:?}");
+    assert!(!dropin_path(&t).exists());
+    t.users.set(S, 30007, 30007);
+    for port in [0, 80, 5432, 7000, 19999, 30000, 65535] {
+        let mut u = unit_input(&[]);
+        u["port"] = json!(port);
+        let err = t.run(Verb::WriteUnit, S, u).expect_err("bad port");
+        assert!(matches!(err, HelperError::Invalid(_)), "{port}: {err:?}");
+    }
+    let mut u = unit_input(&[]);
+    u.as_object_mut().expect("object").remove("port");
+    assert!(t.run(Verb::WriteUnit, S, u).is_err(), "port is required");
+    for port in [20000, 29999] {
+        let mut u = unit_input(&[]);
+        u["port"] = json!(port);
+        t.run(Verb::WriteUnit, S, u).expect("site port");
+        let text = std::fs::read_to_string(dropin_path(&t)).expect("dropin");
+        let own = format!("site_own {{ 30007 . {port} }}");
+        assert_eq!(text.matches(&own).count(), 2, "{text}");
+    }
+}
+
+/// A drop-in as `write-unit` wrote it before the `site_own` lines.
+const OLD_DROPIN: &str = "[Service]
+ExecStart=
+ExecStart=/srv/setu/sites/abcd1234/bin/current/dist/app serve --bind 127.0.0.1:20001 \"100%%\" \"$$HOME\" \"a b\"
+WorkingDirectory=/srv/setu/sites/abcd1234/bin/current/dist
+MemoryMax=512M
+CPUQuota=50%
+";
+
+#[test]
+fn own_port_brings_an_old_dropin_to_the_template_once() {
+    let t = setup();
+    t.users.set(S, 30007, 30007);
+    let path = dropin_path(&t);
+    std::fs::create_dir_all(path.parent().expect("dir")).expect("mkdir");
+    std::fs::write(&path, OLD_DROPIN).expect("old dropin");
+    let out = t
+        .run(Verb::OwnPort, S, json!({"port": 20001}))
+        .expect("own-port");
+    assert_eq!(out, json!({"changed": true, "added": false}));
+    // Exactly what write-unit renders now for the same site.
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read"),
+        include_str!("golden/dropin-abcd1234.conf")
+    );
+    assert_eq!(mode(&path), 0o644);
+    assert_eq!(t.own.owner_of(&path), Some((0, 0)));
+    assert_eq!(t.units.reloads(), 1);
+    assert!(!t.units.calls().iter().any(|c| c.starts_with("nft")));
+
+    // A second run (the next agent start) changes nothing; a running
+    // unit gets its element now.
+    t.units.set_active(&format!("setu-site@{S}.service"), true);
+    let out = t
+        .run(Verb::OwnPort, S, json!({"port": 20001}))
+        .expect("again");
+    assert_eq!(out, json!({"changed": false, "added": true}));
+    assert_eq!(t.units.reloads(), 1);
+    assert!(t
+        .units
+        .calls()
+        .contains(&"nft add 30007 . 20001".to_string()));
+}
+
+#[test]
+fn own_port_without_a_dropin_writes_nothing() {
+    let t = setup();
+    t.users.set(S, 30007, 30007);
+    let out = t
+        .run(Verb::OwnPort, S, json!({"port": 20001}))
+        .expect("no units dir");
+    assert_eq!(out, json!({"changed": false}));
+    std::fs::create_dir_all(t.root().join("etc/systemd/system")).expect("units dir");
+    let out = t
+        .run(Verb::OwnPort, S, json!({"port": 20001}))
+        .expect("no dropin dir");
+    assert_eq!(out, json!({"changed": false}));
+    assert!(!dropin_path(&t).exists());
+    assert_eq!(t.units.reloads(), 0);
+}
+
+#[test]
+fn own_port_refuses_a_missing_user_a_bad_port_and_a_dropin_without_exec_start() {
+    let t = setup();
+    let err = t
+        .run(Verb::OwnPort, S, json!({"port": 20001}))
+        .expect_err("no user");
+    assert!(matches!(err, HelperError::Refused(_)), "{err:?}");
+    t.users.set(S, 30007, 30007);
+    for port in [0, 5432, 30000] {
+        let err = t
+            .run(Verb::OwnPort, S, json!({"port": port}))
+            .expect_err("bad port");
+        assert!(matches!(err, HelperError::Invalid(_)), "{port}: {err:?}");
+    }
+    let err = t
+        .run(Verb::OwnPort, S, json!({"port": 20001, "uid": 0}))
+        .expect_err("unknown field");
+    assert!(matches!(err, HelperError::Invalid(_)), "{err:?}");
+    let path = dropin_path(&t);
+    std::fs::create_dir_all(path.parent().expect("dir")).expect("mkdir");
+    std::fs::write(&path, "[Service]\nMemoryMax=1M\n").expect("odd dropin");
+    let err = t
+        .run(Verb::OwnPort, S, json!({"port": 20001}))
+        .expect_err("no ExecStart");
+    assert!(matches!(err, HelperError::Refused(_)), "{err:?}");
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read"),
+        "[Service]\nMemoryMax=1M\n"
+    );
 }
 
 fn dropin_path(t: &T) -> PathBuf {
@@ -242,6 +363,7 @@ fn helper_rejects_bad_site_id() {
         (Verb::Backup, json!({"dirs": []})),
         (Verb::Restore, json!({"dirs": []})),
         (Verb::SiteRemove, json!({})),
+        (Verb::OwnPort, json!({"port": 20001})),
     ];
     for bad in [
         "",
@@ -623,6 +745,7 @@ fn helper_refuses_symlinked_parent() {
 #[test]
 fn write_unit_renders_golden_dropin() {
     let t = setup();
+    t.users.set(S, 30007, 30007);
     let out = t
         .run(
             Verb::WriteUnit,
@@ -657,6 +780,7 @@ fn write_unit_renders_golden_dropin() {
 #[test]
 fn write_unit_rejects_newline_percent_and_dollar() {
     let t = setup();
+    t.users.set(S, 30007, 30007);
     // Args: control characters refused; `%`/`$` are escaped, never raw.
     for bad in ["a\nExecStartPre=/bin/sh", "a\rb", "tab\there", "nul\0"] {
         let err = t
@@ -691,12 +815,13 @@ fn write_unit_rejects_newline_percent_and_dollar() {
         .expect("escaped");
     let text = std::fs::read_to_string(dropin_path(&t)).expect("read");
     assert!(text.contains(" \"50%%\" \"$$PATH\" \"$${X}\"\n"), "{text}");
-    assert_eq!(text.lines().count(), 6, "no injected lines: {text}");
+    assert_eq!(text.lines().count(), 8, "no injected lines: {text}");
 }
 
 #[test]
 fn write_unit_returns_changed_false_when_identical() {
     let t = setup();
+    t.users.set(S, 30007, 30007);
     let first = t
         .run(Verb::WriteUnit, S, unit_input(&["serve"]))
         .expect("first");
@@ -1277,6 +1402,7 @@ fn restore_rejects_hostile_tar() {
 #[test]
 fn site_remove_removes_tree() {
     let t = setup();
+    t.users.set(S, 30007, 30007);
     t.create(&["media"]);
     t.run(Verb::WriteUnit, S, unit_input(&[])).expect("unit");
     t.run(Verb::WriteEnv, S, json!([{"name": "A", "value": "b"}]))

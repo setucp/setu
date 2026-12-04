@@ -170,12 +170,13 @@ async fn write_unit_sends_typed_input_without_paths() {
     rt.write_unit(&site).await.expect("write_unit");
     let call = &helper.calls_for(Verb::WriteUnit)[0];
     assert_eq!(call.short, SHORT);
-    // Version, exec, args, workdir and limits all come from the spec.
+    // Version, exec, args, workdir, limits and port all come from the spec.
     assert_eq!(
         call.input,
         json!({
             "short_id": SHORT, "version": "0.1.0", "exec": "dist/app", "args": ["serve"],
-            "workdir": "data", "memory_mb": 512, "cpu_percent": 100
+            "workdir": "data", "memory_mb": 512, "cpu_percent": 100,
+            "port": 20001
         })
     );
     assert!(!call
@@ -370,4 +371,31 @@ async fn restore_fails_when_dirs_archive_missing() {
     setu_agent::backup::restore_site(&rt, short, "site_abcd1234", "site_abcd1234", &[], "b1")
         .await
         .expect("db-only restore");
+}
+
+#[tokio::test]
+async fn own_ports_asks_the_helper_for_every_site_with_a_port() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let helper = FakeHelper::new();
+    let rt = fake_rt(dir.path(), helper.clone());
+    rt.update_state("aaaaaaaa", |e| e.port = 20001)
+        .expect("state");
+    rt.update_state("bbbbbbbb", |e| e.port = 0).expect("state");
+    rt.update_state("cccccccc", |e| e.port = 20003)
+        .expect("state");
+    // One failure is logged and the others still run.
+    helper.push_error(Verb::OwnPort, "nft: no such table");
+    assert_eq!(rt.own_ports().await, 1);
+    let calls = helper.calls_for(Verb::OwnPort);
+    let sent: Vec<(String, serde_json::Value)> = calls
+        .iter()
+        .map(|c| (c.short.clone(), c.input.clone()))
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            ("aaaaaaaa".to_string(), json!({"port": 20001})),
+            ("cccccccc".to_string(), json!({"port": 20003})),
+        ]
+    );
 }

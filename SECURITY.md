@@ -26,4 +26,5 @@ installer or helper writing outside the paths it documents.
 
 Out of scope: issues that require already having root on a managed
 server or owner access to the panel, and the documented sharing of the
-kernel, Postgres instance and loopback between hosted sites.
+kernel, Postgres instance and loopback services other than the site
+ports between hosted sites.

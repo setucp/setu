@@ -126,6 +126,28 @@ impl<H: Helper, P, C> NativeRuntime<H, P, C> {
             .json)
     }
 
+    /// Helper `own-port {port}` for every recorded site with a port: a
+    /// drop-in from before the `site_own` firewall lines gets them, and a
+    /// running site its element (S-M2). Once at agent start; a failure is
+    /// logged per site and never stops the agent.
+    pub async fn own_ports(&self) -> usize {
+        let state = self.state.snapshot();
+        let mut done = 0;
+        for (short, rec) in &state.sites {
+            if rec.port == 0 {
+                continue;
+            }
+            match self
+                .call(Verb::OwnPort, short, json!({ "port": rec.port }))
+                .await
+            {
+                Ok(_) => done += 1,
+                Err(e) => tracing::warn!(site = %short, error = %e, "own-port failed"),
+            }
+        }
+        done
+    }
+
     /// Helper `site-create {dirs}`: user + tree + `data/<dir>` from the
     /// spec (idempotent); records the site and its port.
     pub async fn site_create(&self, site: &SiteSpec) -> anyhow::Result<()> {
@@ -176,6 +198,7 @@ impl<H: Helper, P, C> NativeRuntime<H, P, C> {
             workdir: site.workdir,
             memory_mb: site.limits.memory_mb,
             cpu_percent: site.limits.cpu_percent,
+            port: site.port,
         };
         let out = self
             .call(Verb::WriteUnit, &short, serde_json::to_value(&input)?)
@@ -317,7 +340,11 @@ impl<H: Helper, P, C> NativeRuntime<H, P, C> {
         }
         let timeout = std::time::Duration::from_secs(u64::from(site.startup_grace_s.max(1)));
         let url = format!("http://127.0.0.1:{}{}", site.port, site.health);
-        let client = reqwest::Client::new();
+        // No redirects: a site must not point the agent (whose uid the
+        // firewall lets reach every site port) at a neighbour (S-L7).
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             match client

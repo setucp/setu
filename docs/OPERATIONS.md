@@ -11,7 +11,7 @@ directory, so its own commands run as `setu` from `/etc/setu`.
 | `setu.service` | control plane | `setu serve`: API, UI, job runner, scheduler; socket `/run/setu/http.sock` |
 | `setu-agent.service` | every server | `setu agent run` |
 | `caddy-api.service` | every server | Caddy with `/etc/caddy/setu.json`, admin socket `/run/caddy/admin.sock` |
-| `setu-nftables.service` | every server | loads `table inet setu` |
+| `setu-nftables.service` | every server | loads `table inet setu`: inbound site ports only on loopback, and no loopback connection from one site to another's port (`nft list set inet setu site_own` lists each running site's `uid . port`) |
 | `postgresql.service` | every server | site databases; the control plane's `setu` database on its box |
 | `setu-site@<short>.service` | every server | one per site |
 

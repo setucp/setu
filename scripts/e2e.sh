@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Setu end-to-end test (plan Task 11, spec §9). TAP output, 14 assertions,
+# Setu end-to-end test (plan Task 11, spec §9). TAP output, 15 assertions,
 # then `E2E PASS` or `E2E FAIL`.
 #
 #   SETU_E2E_DIR=<dir> bash scripts/e2e.sh > <log> 2>&1
@@ -48,7 +48,7 @@ OWNER_EMAIL=owner@e2e.test
 JAR=$SETU_E2E_DIR/cookies.txt
 ART_DIR=$SETU_E2E_DIR/artefacts
 DATA_DIR=$SETU_E2E_DIR/data
-TOTAL=14
+TOTAL=15
 
 N=0
 FAILED=0
@@ -720,6 +720,30 @@ t_survives_container_restart() {
   cx nft list table inet setu >/dev/null || { why "nft table inet setu missing after restart"; return 1; }
 }
 
+site_port() { cx cat /var/lib/setu/state.json | jq -r --arg s "$1" '.sites[$s].port'; }
+
+# After the restart, so it also proves each unit re-adds its element.
+t_sites_cannot_reach_each_other() {
+  local two vy tp vp
+  two=$(short_of "$TWO_ID")
+  vy=$(short_of "$VYASA_ID")
+  tp=$(site_port "$two")
+  vp=$(site_port "$vy")
+  [ -n "$tp" ] && [ "$tp" != null ] && [ -n "$vp" ] && [ "$vp" != null ] ||
+    { why "no ports in state.json ($tp, $vp)"; return 1; }
+  cx nft list set inet setu site_own | grep -q " \. $tp" ||
+    { why "site_own lacks two.test's port $tp"; return 1; }
+  docker exec -u "setu-site-$two" "$CTN" curl -s --max-time 3 -o /dev/null "http://127.0.0.1:$tp/" ||
+    { why "two.test cannot reach its own port $tp"; return 1; }
+  if docker exec -u "setu-site-$two" "$CTN" curl -s --max-time 3 -o /dev/null "http://127.0.0.1:$vp/readyz"; then
+    why "two.test reached vyasa.test's port $vp"
+    return 1
+  fi
+  # Control: root (as the agent and Caddy are, being outside the site uids) still can.
+  cx curl -sf --max-time 3 -o /dev/null "http://127.0.0.1:$vp/readyz" ||
+    { why "root cannot reach vyasa.test on $vp"; return 1; }
+}
+
 t_reconcile_repairs_lost_autosave() {
   local f=/var/lib/caddy/.config/caddy/autosave.json
   cx test -f "$f" || { why "no autosave at $f"; return 1; }
@@ -744,4 +768,5 @@ run_test agent_exit_mid_provision_recovers t_agent_exit_mid_provision_recovers
 run_test delete_site t_delete_site
 run_test vyasa_0_2_0 t_vyasa_0_2_0
 run_test survives_container_restart t_survives_container_restart
+run_test sites_cannot_reach_each_other t_sites_cannot_reach_each_other
 run_test reconcile_repairs_lost_autosave t_reconcile_repairs_lost_autosave

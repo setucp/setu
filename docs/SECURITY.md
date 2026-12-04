@@ -74,14 +74,15 @@ agent doctor` checks both). The agent calls it only as `sudo -n
 | verb | what root does |
 |---|---|
 | `site-create {dirs}` | `useradd setu-site-<short>` (uid 30000–39999, no shell); site tree root 0755, `data/`, `run/`, `data/<dir>` site user 0750 |
-| `write-unit {short_id, version, exec, args, workdir, memory_mb, cpu_percent}` | the drop-in `setu-site@<short>.service.d/10-setu.conf` from a fixed template; `daemon-reload` when changed |
+| `write-unit {short_id, version, exec, args, workdir, memory_mb, cpu_percent, port}` | the drop-in `setu-site@<short>.service.d/10-setu.conf` from a fixed template, with the site user's `uid . port` as the `site_own` element its `ExecStartPre=+` adds and `ExecStopPost=+` deletes; refused before `site-create`; `daemon-reload` when changed |
 | `write-env [{name, value}]` | `/srv/setu/sites/<short>/env`, root:root 0600 |
 | `install {version, sha256[, format, exec]}` | verify `/var/lib/setu/downloads/<sha256>.tar.gz` (the name is kept for a raw binary too), then extract it to `bin/<version>/`, or with `format: "binary"` copy it to `bin/<version>/<exec>` (`exec` one file name), 0755 |
 | `switch-version {version}` | atomic swap of the `bin/current` symlink |
 | `unit {op}` | `start` = `systemctl enable --now`, `stop` = `disable --now`, `restart` = `enable` + `restart`, `show` = unit properties + `du -sb data/` (R118); `data_bytes: false` (bool, default true) skips the `du` walk (#5) |
 | `backup {dirs}` | `tar.zst` of `data/<dir>`… to stdout |
 | `restore {dirs}` + stream | unit must be inactive; staging, chown to the site user, swap into `data/` |
-| `site-remove {}` | `disable --now`, remove the drop-in, `userdel`, remove the tree |
+| `site-remove {}` | `disable --now`, remove the drop-in, remove the tree, `userdel` |
+| `own-port {port}` | a drop-in without the `site_own` lines (written before 0.1.11) gets them, `daemon-reload`; when the unit is active, `nft add element inet setu site_own { uid . port }` |
 
 ### sudoers
 
@@ -104,6 +105,7 @@ typed stdin. `psql` receives SQL on stdin; a role password is a
 | Rule | Where |
 |---|---|
 | Inbound non-loopback TCP to 20000–29999 dropped (site ports) | `table inet setu` from `/etc/setu/nftables.conf`, loaded by `setu-nftables.service`; never `flush ruleset`, other tables untouched |
+| Loopback TCP from a site uid (30000–39999) to a site port dropped, except to its own port | the `output` chain of `table inet setu`; set `site_own` holds `uid . port` of each running site, added by the unit's `ExecStartPre=+nft add element` and deleted by `ExecStopPost=`; a reload `flush`es only Setu's chains, so the set survives `install-system` |
 | Caddy serves `:443` with automatic HTTPS (ACME, or its internal CA with `--tls internal`) and the HTTP→HTTPS redirect on `:80` | `/etc/caddy/setu.json` |
 | Caddy's TCP admin (2019) is off | `doctor` and e2e assertion 5 check it is closed |
 | The panel has no TCP listener on an installer box | `setu serve` listens on `/run/setu/http.sock` |
@@ -140,13 +142,12 @@ no capabilities, a syscall filter, `RemoveIPC`, `NoNewPrivileges`,
   role cannot connect; `postgres` and `template1` are closed the same
   way, so a site cannot list the others), but one site can load the
   shared server;
-- **loopback**: any site can connect to another site's port on
-  127.0.0.1 (the firewall only blocks other interfaces), and can send
-  forged `X-Forwarded-For` headers to apps that trust 127.0.0.1 as a
-  proxy. Vyasa does (`VYASA_TRUSTED_PROXIES = "127.0.0.1"`), so a
-  hostile neighbour can make its requests appear to come from any IP
-  (rate limits, audit IPs). Host mutually distrusting customers on
-  separate servers until phase 2 adds network isolation;
+- **loopback**: a site cannot connect to another site's port (an
+  nftables rule drops loopback TCP from site uids to 20000–29999 except
+  to the site's own port), so it cannot reach a neighbour past Caddy or
+  send it forged `X-Forwarded-For` headers. Other loopback services are
+  still shared: Postgres (role and `CONNECT` limits above), DNS, and the
+  panel when it listens on TCP (below);
 - **disk**: `disk_mb` is reported, not enforced, in phase 1.
 
 The same applies to the panel when it listens on TCP: with the default

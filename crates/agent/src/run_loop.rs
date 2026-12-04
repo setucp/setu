@@ -257,6 +257,8 @@ pub async fn run_forever(config: AgentConfig) -> anyhow::Result<()> {
         tracing::info!(files = pruned, "removed stale download part files");
     }
     let agent = Agent::new(prod_runtime(&config));
+    let own = agent.runtime().own_ports().await;
+    tracing::info!(sites = own, "site_own firewall elements checked");
     tokio::spawn(reconcile_forever(
         agent.clone(),
         Duration::from_secs(config.reconcile_secs.max(1)),

@@ -210,7 +210,14 @@ async fn every_command_kind_is_handled() {
             site: s(),
             version: "0.1.0".to_string(),
         },
-        Command::WriteUnit { site: site.clone() },
+        // The helper takes only a site port (20000-29999) for the
+        // drop-in's firewall element; the health server's is ephemeral.
+        Command::WriteUnit {
+            site: SiteSpec {
+                port: 20001,
+                ..site.clone()
+            },
+        },
         Command::WriteEnv {
             site: s(),
             env: vec![EnvVar {
@@ -465,6 +472,9 @@ async fn redelivered_write_unit_is_a_noop_when_unchanged() {
     let (rt, units) = test_runtime(dir.path());
     let id = "01jredeliver0000000000001";
     let site = test_site(id, 20012);
+    let created =
+        setu_agent::execute("cmd-0", &Command::SiteCreate { site: site.clone() }, &rt).await;
+    assert!(created.ok, "site_create: {:?}", created.error);
 
     let first = setu_agent::execute("cmd-1", &Command::WriteUnit { site: site.clone() }, &rt).await;
     assert!(first.ok, "first write_unit: {:?}", first.error);
@@ -1229,4 +1239,36 @@ async fn a_moved_alias_goes_live_for_the_new_site_when_the_old_one_lets_go() {
         "B routes the host once A lets go"
     );
     assert_eq!(owner_routes("aaaaaaaa"), 0, "A keeps no alias route");
+}
+
+#[tokio::test]
+async fn health_does_not_follow_a_redirect() {
+    // A site that redirects the probe elsewhere (another site's port)
+    // fails its health check instead of passing on the target's answer.
+    let app = axum::Router::new()
+        .route(
+            "/healthz",
+            axum::routing::get(|| async {
+                (
+                    axum::http::StatusCode::FOUND,
+                    [(axum::http::header::LOCATION, "/elsewhere")],
+                )
+            }),
+        )
+        .route("/elsewhere", axum::routing::get(|| async { "ok" }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (rt, _units) = test_runtime(dir.path());
+    let mut site = test_site("01jredirect00000000000001", port);
+    site.startup_grace_s = 1;
+    let out = setu_agent::execute("cmd-1", &Command::Health { site }, &rt).await;
+    assert!(!out.ok, "a redirect must not pass: {:?}", out.output);
+    let err = out.error.unwrap_or_default();
+    assert!(err.contains("302"), "{err}");
 }

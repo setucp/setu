@@ -5,6 +5,11 @@
 //! systemd-quoted (`%`→`%%`, `$`→`$$`, `\` and `"` escaped, quoted when
 //! not plain). Control characters are refused, so no value can start a
 //! new directive line.
+//!
+//! The drop-in also adds the site's `uid . port` to the firewall set
+//! `inet setu site_own` while the unit runs (`ExecStartPre=+`, deleted by
+//! `ExecStopPost=+`): `nftables.conf` drops loopback connections from
+//! site uids to site ports except to the site's own port (S-M2).
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -13,7 +18,11 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::json;
 
-use super::fs::{ensure_dir, open_root, read_file_nofollow, walk_create, write_atomic};
+use super::fs::{
+    ensure_dir, kind_at, open_dir_nofollow, open_root, read_file_nofollow, walk_create,
+    walk_nofollow, write_atomic,
+};
+use super::users::user_name;
 use super::{unit_name, validate, Ctx, HelperError, UNITS};
 
 /// The fixed drop-in template (golden asset).
@@ -38,6 +47,31 @@ pub struct UnitInput {
     pub workdir: Workdir,
     pub memory_mb: u32,
     pub cpu_percent: u32,
+    /// The site's loopback port (20000–29999): the one site port its
+    /// own uid may connect to.
+    pub port: u16,
+}
+
+/// `own-port` input: the site's port, as in [`UnitInput::port`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnPortInput {
+    pub port: u16,
+}
+
+/// The `{own}` value of the template: one `site_own` element.
+fn own_element(uid: u32, port: u16) -> String {
+    format!("{{ {uid} . {port} }}")
+}
+
+/// The template's two firewall lines for `own`.
+fn own_lines(own: &str) -> String {
+    let mut out = String::new();
+    for l in DROPIN_TEMPLATE.lines().filter(|l| l.contains("site_own")) {
+        out.push_str(&l.replace("{own}", own));
+        out.push('\n');
+    }
+    out
 }
 
 /// `unit` ops.
@@ -110,8 +144,8 @@ pub fn quote_arg(arg: &str) -> String {
     }
 }
 
-/// Render the drop-in for a validated input.
-pub fn render_dropin(input: &UnitInput) -> Result<String, HelperError> {
+/// Validate every field of a `write-unit` input.
+pub fn check_input(input: &UnitInput) -> Result<(), HelperError> {
     validate::site(&input.short_id)?;
     validate::version(&input.version)?;
     validate::exec(&input.exec)?;
@@ -121,6 +155,13 @@ pub fn render_dropin(input: &UnitInput) -> Result<String, HelperError> {
     if input.memory_mb == 0 || input.cpu_percent == 0 {
         return Err(HelperError::Invalid("limits".to_string()));
     }
+    validate::site_port(input.port)
+}
+
+/// Render the drop-in for a validated input; `uid` is the site user's
+/// (`Users::site_ids`, which refuses one outside 30000–39999).
+pub fn render_dropin(input: &UnitInput, uid: u32) -> Result<String, HelperError> {
+    check_input(input)?;
     let short = &input.short_id;
     let current = format!("/srv/setu/sites/{short}/bin/current");
     let workdir = match input.workdir {
@@ -139,6 +180,7 @@ pub fn render_dropin(input: &UnitInput) -> Result<String, HelperError> {
         ("workdir", workdir),
         ("memory_mb", input.memory_mb.to_string()),
         ("cpu_percent", input.cpu_percent.to_string()),
+        ("own", own_element(uid, input.port)),
     ]);
     // Single pass: a value is never re-scanned for placeholders.
     let mut out = String::with_capacity(DROPIN_TEMPLATE.len() + 128);
@@ -178,7 +220,12 @@ pub fn write_unit(
             "short_id (does not match --site)".to_string(),
         ));
     }
-    let text = render_dropin(&input)?;
+    check_input(&input)?;
+    let (uid, _) = ctx
+        .users
+        .site_ids(short)?
+        .ok_or_else(|| HelperError::Refused(format!("{} does not exist", user_name(short))))?;
+    let text = render_dropin(&input, uid)?;
     let root = open_root(&ctx.root)?;
     let units = walk_create(root.as_fd(), &UNITS)?;
     let dir_name = format!("{}.d", unit_name(short));
@@ -204,6 +251,84 @@ pub fn write_unit(
     )?;
     ctx.units.daemon_reload()?;
     Ok(json!({ "changed": true }))
+}
+
+/// `own-port`: bring a drop-in written before 0.1.11 (no `site_own`
+/// lines) up to the template's firewall lines, and add the element now
+/// when the unit runs, so a running site keeps reaching its own port
+/// without a restart. The agent calls it once per site when it starts.
+/// No drop-in (a site not provisioned yet): nothing to do.
+pub fn own_port(
+    ctx: &Ctx,
+    short: &str,
+    input: OwnPortInput,
+) -> Result<serde_json::Value, HelperError> {
+    validate::site_port(input.port)?;
+    let (uid, _) = ctx
+        .users
+        .site_ids(short)?
+        .ok_or_else(|| HelperError::Refused(format!("{} does not exist", user_name(short))))?;
+    let root = open_root(&ctx.root)?;
+    let dir_name = format!("{}.d", unit_name(short));
+    let units = match walk_nofollow(root.as_fd(), &UNITS) {
+        Ok(fd) => fd,
+        Err(_) if kind_at(root.as_fd(), OsStr::new(UNITS[0]))?.is_none() => {
+            return Ok(json!({ "changed": false }));
+        }
+        Err(e) => return Err(e),
+    };
+    if kind_at(units.as_fd(), OsStr::new(&dir_name))?.is_none() {
+        return Ok(json!({ "changed": false }));
+    }
+    let dir = open_dir_nofollow(units.as_fd(), OsStr::new(&dir_name))?;
+    let name = OsStr::new(DROPIN_NAME);
+    let Some(bytes) = read_file_nofollow(dir.as_fd(), name)? else {
+        return Ok(json!({ "changed": false }));
+    };
+    let text = String::from_utf8(bytes)
+        .map_err(|_| HelperError::Refused(format!("{DROPIN_NAME} is not UTF-8")))?;
+    let own = own_element(uid, input.port);
+    let changed = if text.contains("site_own") {
+        false
+    } else {
+        // After the last `ExecStart=` line, where the template has them.
+        let mut out = String::with_capacity(text.len() + 160);
+        let mut placed = false;
+        let lines: Vec<&str> = text.lines().collect();
+        let last_exec = lines.iter().rposition(|l| l.starts_with("ExecStart="));
+        for (i, l) in lines.iter().enumerate() {
+            out.push_str(l);
+            out.push('\n');
+            if Some(i) == last_exec {
+                out.push_str(&own_lines(&own));
+                placed = true;
+            }
+        }
+        if !placed {
+            return Err(HelperError::Refused(format!(
+                "{DROPIN_NAME} has no ExecStart= line"
+            )));
+        }
+        let mut comps: Vec<&str> = UNITS.to_vec();
+        comps.push(&dir_name);
+        write_atomic(
+            ctx.own.as_ref(),
+            dir.as_fd(),
+            name,
+            &ctx.path(&comps).join(DROPIN_NAME),
+            out.as_bytes(),
+            0,
+            0,
+            0o644,
+        )?;
+        ctx.units.daemon_reload()?;
+        true
+    };
+    let active = ctx.units.is_active(&unit_name(short))?;
+    if active {
+        ctx.units.nft_add_own(uid, input.port)?;
+    }
+    Ok(json!({ "changed": changed, "added": active }))
 }
 
 pub fn unit_op(
@@ -255,13 +380,15 @@ fn data_bytes(ctx: &Ctx, short: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// systemd side effects of the helper.
+/// systemd (and the `site_own` firewall set) side effects of the helper.
 pub trait Systemctl: Send + Sync {
     /// `start|stop|restart` (never `show`).
     fn op(&self, op: UnitOp, unit: &str) -> Result<(), HelperError>;
     /// `show -p <SHOW_PROPS>` as a map.
     fn show(&self, unit: &str) -> Result<BTreeMap<String, String>, HelperError>;
     fn daemon_reload(&self) -> Result<(), HelperError>;
+    /// `nft add element inet setu site_own { uid . port }` (idempotent).
+    fn nft_add_own(&self, uid: u32, port: u16) -> Result<(), HelperError>;
     /// Anything but `inactive`/`failed` counts as active.
     fn is_active(&self, unit: &str) -> Result<bool, HelperError> {
         let props = self.show(unit)?;
@@ -333,6 +460,25 @@ impl Systemctl for RealSystemctl {
 
     fn daemon_reload(&self) -> Result<(), HelperError> {
         systemctl(&["daemon-reload"]).map(|_| ())
+    }
+
+    fn nft_add_own(&self, uid: u32, port: u16) -> Result<(), HelperError> {
+        let own = own_element(uid, port);
+        let out = std::process::Command::new("/usr/sbin/nft")
+            .args(["add", "element", "inet", "setu", "site_own", &own])
+            .env_clear()
+            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+            .output()
+            .map_err(|e| HelperError::Command("nft".into(), e.to_string()))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            let err = String::from_utf8_lossy(&out.stderr);
+            Err(HelperError::Command(
+                "nft add element".into(),
+                err.lines().next().unwrap_or("non-zero exit").to_string(),
+            ))
+        }
     }
 }
 
@@ -418,6 +564,11 @@ impl Systemctl for FakeSystemctl {
         let mut inner = self.lock();
         inner.reloads += 1;
         inner.calls.push("daemon-reload".to_string());
+        Ok(())
+    }
+
+    fn nft_add_own(&self, uid: u32, port: u16) -> Result<(), HelperError> {
+        self.lock().calls.push(format!("nft add {uid} . {port}"));
         Ok(())
     }
 }

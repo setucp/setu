@@ -55,11 +55,14 @@ intended could happen.
   comes only through Caddy.
 - They cannot connect to other sites' databases: every database revokes
   `CONNECT` from `PUBLIC`.
-- They **do** share the kernel, the Postgres instance and loopback with
-  each other. A hosted app can reach another site's port on 127.0.0.1,
-  and an app that trusts `X-Forwarded-For` from 127.0.0.1 can be fooled
-  by a neighbour. Phase 1 is process isolation, not VM isolation; the
-  roadmap has containers for tenants who need more.
+- They cannot connect to another site's port: an nftables rule drops
+  loopback TCP from site users to 20000–29999 except to the site's own
+  port, so a neighbour cannot get past Caddy (basic auth) or forge
+  `X-Forwarded-For` to an app that trusts 127.0.0.1.
+- They **do** share the kernel, the Postgres instance and other loopback
+  services (DNS, the panel's TCP port when it has one) with each other.
+  Phase 1 is process isolation, not VM isolation; the roadmap has
+  containers for tenants who need more.
 
 ## Secrets
 
