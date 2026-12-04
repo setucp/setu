@@ -230,9 +230,11 @@ pub fn write_atomic(
 }
 
 /// Most directory fds [`remove_tree_at`] keeps open at once. A deeper
-/// tree drops the fds of its upper levels and opens them again by name
-/// from the nearest open one on the way back up, so the depth of a tree
-/// the site user built cannot exhaust the helper's fd limit (S-L15).
+/// tree drops the fds of its upper levels and, on the way back up, opens
+/// each one again as `..` of its child, checked against the device and
+/// inode recorded when it was first opened, so the depth of a tree the
+/// site user built cannot exhaust the helper's fd limit (S-L15) and the
+/// walk stays linear in the depth.
 pub const REMOVE_MAX_OPEN_DIRS: usize = 64;
 
 /// One directory level of [`remove_tree_at`]'s walk.
@@ -243,18 +245,44 @@ struct Level {
     fd: Option<OwnedFd>,
     /// Entries not yet removed, popped from the end.
     pending: Vec<OsString>,
+    /// `(st_dev, st_ino)` when first opened: a `..` reopened on the way
+    /// up must be this directory.
+    id: (u64, u64),
+}
+
+/// `(st_dev, st_ino)` of an open directory.
+fn dir_id(fd: BorrowedFd<'_>) -> Result<(u64, u64), HelperError> {
+    let st = fstatat(fd, ".", AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|e| HelperError::io(".", e))?;
+    #[allow(clippy::useless_conversion)] // reviewed: st_dev/st_ino widths differ by target
+    Ok((u64::from(st.st_dev), u64::from(st.st_ino)))
 }
 
 impl Level {
     fn open(fd: OwnedFd, name: OsString) -> Result<Self, HelperError> {
         let mut pending = list_dir(fd.as_fd())?;
         pending.reverse();
+        let id = dir_id(fd.as_fd())?;
         Ok(Self {
             name,
             fd: Some(fd),
             pending,
+            id,
         })
     }
+}
+
+/// `..` of `child`, refused unless it is `parent` (recorded `id`): a
+/// level moved out of its parent during the walk is never followed.
+fn reopen_parent(child: BorrowedFd<'_>, parent: &mut Level) -> Result<(), HelperError> {
+    let fd = openat(child, "..", DIR_FLAGS, Mode::empty()).map_err(|e| HelperError::io("..", e))?;
+    if dir_id(fd.as_fd())? != parent.id {
+        return Err(HelperError::Refused(format!(
+            "{} moved while removing",
+            parent.name.to_string_lossy()
+        )));
+    }
+    parent.fd = Some(fd);
+    Ok(())
 }
 
 /// Open the last level of `stack` again by walking names down from its
@@ -350,6 +378,11 @@ pub fn remove_tree_at(dir: BorrowedFd<'_>, name: &OsStr) -> Result<(), HelperErr
             }
         } else {
             let Some(done) = stack.pop() else { break };
+            if let (Some(parent), Some(fd)) = (stack.last_mut(), done.fd.as_ref()) {
+                if parent.fd.is_none() {
+                    reopen_parent(fd.as_fd(), parent)?;
+                }
+            }
             drop(done.fd);
             reopen_last(dir, &mut stack)?;
             let parent = match stack.last() {

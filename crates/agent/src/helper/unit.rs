@@ -288,7 +288,10 @@ pub fn own_port(
     let text = String::from_utf8(bytes)
         .map_err(|_| HelperError::Refused(format!("{DROPIN_NAME} is not UTF-8")))?;
     let own = own_element(uid, input.port);
-    let changed = if text.contains("site_own") {
+    let changed = if text
+        .lines()
+        .any(|l| l.starts_with("ExecStartPre=-+/usr/sbin/nft "))
+    {
         false
     } else {
         // After the last `ExecStart=` line, where the template has them.
@@ -389,6 +392,9 @@ pub trait Systemctl: Send + Sync {
     fn daemon_reload(&self) -> Result<(), HelperError>;
     /// `nft add element inet setu site_own { uid . port }` (idempotent).
     fn nft_add_own(&self, uid: u32, port: u16) -> Result<(), HelperError>;
+    /// Delete every `site_own` element of `uid`, whatever its port; a
+    /// missing table or set is fine. The count deleted.
+    fn nft_del_uid(&self, uid: u32) -> Result<usize, HelperError>;
     /// Anything but `inactive`/`failed` counts as active.
     fn is_active(&self, unit: &str) -> Result<bool, HelperError> {
         let props = self.show(unit)?;
@@ -464,27 +470,91 @@ impl Systemctl for RealSystemctl {
 
     fn nft_add_own(&self, uid: u32, port: u16) -> Result<(), HelperError> {
         let own = own_element(uid, port);
-        let out = std::process::Command::new("/usr/sbin/nft")
-            .args(["add", "element", "inet", "setu", "site_own", &own])
-            .env_clear()
-            .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-            .output()
-            .map_err(|e| HelperError::Command("nft".into(), e.to_string()))?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            let err = String::from_utf8_lossy(&out.stderr);
-            Err(HelperError::Command(
-                "nft add element".into(),
-                err.lines().next().unwrap_or("non-zero exit").to_string(),
-            ))
+        nft(&["add", "element", "inet", "setu", "site_own", &own]).map(|_| ())
+    }
+
+    fn nft_del_uid(&self, uid: u32) -> Result<usize, HelperError> {
+        let listed = match nft(&["-j", "-n", "list", "set", "inet", "setu", "site_own"]) {
+            Ok(text) => text,
+            // No table or set (never installed, or not loaded yet): no element.
+            Err(HelperError::Command(_, e)) if e.contains("No such file or directory") => {
+                return Ok(0)
+            }
+            Err(e) => return Err(e),
+        };
+        let ports = own_ports_of(&listed, uid)?;
+        for port in &ports {
+            let own = own_element(uid, *port);
+            nft(&["delete", "element", "inet", "setu", "site_own", &own])?;
+        }
+        Ok(ports.len())
+    }
+}
+
+/// Run `/usr/sbin/nft` with a clean environment; its stdout, or the
+/// first stderr line as the error.
+fn nft(args: &[&str]) -> Result<String, HelperError> {
+    let out = std::process::Command::new("/usr/sbin/nft")
+        .args(args)
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .output()
+        .map_err(|e| HelperError::Command("nft".into(), e.to_string()))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        Err(HelperError::Command(
+            format!(
+                "nft {}",
+                args.iter().take(2).copied().collect::<Vec<_>>().join(" ")
+            ),
+            err.lines().next().unwrap_or("non-zero exit").to_string(),
+        ))
+    }
+}
+
+/// The ports of `uid`'s elements in `nft -j -n list set inet setu
+/// site_own` output (`{"nftables": [.., {"set": {.., "elem": [{"concat":
+/// [uid, port]}, ..]}}]}`); no `elem` key is an empty set. Anything else
+/// in an element is refused rather than skipped, so a format change shows.
+pub fn own_ports_of(listed: &str, uid: u32) -> Result<Vec<u16>, HelperError> {
+    let bad = |what: &str| {
+        HelperError::Command("nft list set".into(), format!("unexpected JSON: {what}"))
+    };
+    let v: serde_json::Value = serde_json::from_str(listed).map_err(|_| bad("not JSON"))?;
+    let items = v["nftables"]
+        .as_array()
+        .ok_or_else(|| bad("no nftables array"))?;
+    let mut ports = Vec::new();
+    for item in items {
+        let Some(elems) = item.get("set").and_then(|s| s.get("elem")) else {
+            continue;
+        };
+        for e in elems
+            .as_array()
+            .ok_or_else(|| bad("elem is not an array"))?
+        {
+            let pair = e
+                .get("concat")
+                .and_then(serde_json::Value::as_array)
+                .filter(|a| a.len() == 2)
+                .ok_or_else(|| bad("element is not a uid . port pair"))?;
+            let (Some(u), Some(p)) = (pair[0].as_u64(), pair[1].as_u64()) else {
+                return Err(bad("element value is not a number"));
+            };
+            if u == u64::from(uid) {
+                ports.push(u16::try_from(p).map_err(|_| bad("port out of range"))?);
+            }
         }
     }
+    Ok(ports)
 }
 
 #[derive(Debug, Default)]
 struct FakeInner {
     active: std::collections::BTreeSet<String>,
+    fail_stop: bool,
     calls: Vec<String>,
     reloads: usize,
 }
@@ -518,6 +588,11 @@ impl FakeSystemctl {
         self.lock().calls.clone()
     }
 
+    /// Every later `stop` fails (and leaves the unit active).
+    pub fn fail_stop(&self, fail: bool) {
+        self.lock().fail_stop = fail;
+    }
+
     pub fn reloads(&self) -> usize {
         self.lock().reloads
     }
@@ -530,6 +605,12 @@ impl Systemctl for FakeSystemctl {
         match op {
             UnitOp::Start | UnitOp::Restart => {
                 inner.active.insert(unit.to_string());
+            }
+            UnitOp::Stop if inner.fail_stop => {
+                return Err(HelperError::Command(
+                    "systemctl stop".into(),
+                    "timeout".into(),
+                ));
             }
             UnitOp::Stop => {
                 inner.active.remove(unit);
@@ -570,6 +651,11 @@ impl Systemctl for FakeSystemctl {
     fn nft_add_own(&self, uid: u32, port: u16) -> Result<(), HelperError> {
         self.lock().calls.push(format!("nft add {uid} . {port}"));
         Ok(())
+    }
+
+    fn nft_del_uid(&self, uid: u32) -> Result<usize, HelperError> {
+        self.lock().calls.push(format!("nft del {uid}"));
+        Ok(0)
     }
 }
 

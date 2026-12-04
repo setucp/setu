@@ -81,7 +81,7 @@ agent doctor` checks both). The agent calls it only as `sudo -n
 | `unit {op}` | `start` = `systemctl enable --now`, `stop` = `disable --now`, `restart` = `enable` + `restart`, `show` = unit properties + `du -sb data/` (R118); `data_bytes: false` (bool, default true) skips the `du` walk (#5) |
 | `backup {dirs}` | `tar.zst` of `data/<dir>`… to stdout |
 | `restore {dirs}` + stream | unit must be inactive; staging, chown to the site user, swap into `data/` |
-| `site-remove {}` | `disable --now`, remove the drop-in, remove the tree, `userdel` |
+| `site-remove {}` | `disable --now`, delete the user's `site_own` elements (`nft -j -n list set`, then `nft delete element`), remove the drop-in, remove the tree, `userdel` |
 | `own-port {port}` | a drop-in without the `site_own` lines (written before 0.1.11) gets them, `daemon-reload`; when the unit is active, `nft add element inet setu site_own { uid . port }` |
 
 ### sudoers
@@ -142,7 +142,7 @@ no capabilities, a syscall filter, `RemoveIPC`, `NoNewPrivileges`,
   role cannot connect; `postgres` and `template1` are closed the same
   way, so a site cannot list the others), but one site can load the
   shared server;
-- **loopback**: a site cannot connect to another site's port (an
+- **loopback**: a site cannot connect to another site's TCP port (an
   nftables rule drops loopback TCP from site uids to 20000–29999 except
   to the site's own port), so it cannot reach a neighbour past Caddy or
   send it forged `X-Forwarded-For` headers. Other loopback services are

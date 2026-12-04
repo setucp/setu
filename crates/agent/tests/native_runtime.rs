@@ -399,3 +399,27 @@ async fn own_ports_asks_the_helper_for_every_site_with_a_port() {
         ]
     );
 }
+
+/// Fable 8871d8f F1: `install-system` after `setu upgrade` loads the set
+/// after the agent started, so the first `own-port` fails; the next
+/// reconcile pass asks again and succeeds without an agent restart.
+#[tokio::test]
+async fn a_failed_own_port_is_retried_on_the_next_reconcile_pass() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let helper = FakeHelper::new();
+    let rt = fake_rt(dir.path(), helper.clone());
+    rt.update_state("aaaaaaaa", |e| e.port = 20001)
+        .expect("state");
+    helper.push_error(Verb::OwnPort, "nft: no such set site_own");
+    setu_agent::reconcile::run_runtime(&rt)
+        .await
+        .expect("first pass");
+    setu_agent::reconcile::run_runtime(&rt)
+        .await
+        .expect("second pass");
+    let calls = helper.calls_for(Verb::OwnPort);
+    assert_eq!(calls.len(), 2, "asked on both passes: {calls:?}");
+    assert!(calls
+        .iter()
+        .all(|c| c.short == "aaaaaaaa" && c.input == json!({"port": 20001})));
+}

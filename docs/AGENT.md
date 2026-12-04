@@ -170,6 +170,7 @@ failure. A `WARN` row is printed but does not fail it:
 | `caddy-socket` | the admin socket answers |
 | `caddy-tcp-2019` | nothing listens on `127.0.0.1:2019` |
 | `nftables` | `nft list table inet setu` |
+| `nftables-site-own` | `nft list set inet setu site_own` (missing after an upgrade until `setu agent install-system` runs) |
 | `postgres` | `sudo -n -u postgres psql -X -c 'select 1'` (peer auth) |
 | `postgres-version` | WARN below 17.6, 16.10, 15.14, 14.19 or 13.22 (CVE-2025-8714 and CVE-2025-8715: object names carried by `pg_dump` into a restore), on a major older than 13, or when `SHOW server_version_num` cannot be read |
 | `state-file` | `state.json` loads |

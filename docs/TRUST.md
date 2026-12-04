@@ -55,7 +55,7 @@ intended could happen.
   comes only through Caddy.
 - They cannot connect to other sites' databases: every database revokes
   `CONNECT` from `PUBLIC`.
-- They cannot connect to another site's port: an nftables rule drops
+- They cannot connect to another site's TCP port: an nftables rule drops
   loopback TCP from site users to 20000–29999 except to the site's own
   port, so a neighbour cannot get past Caddy (basic auth) or forge
   `X-Forwarded-For` to an app that trusts 127.0.0.1.

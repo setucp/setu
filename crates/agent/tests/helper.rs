@@ -278,7 +278,7 @@ fn own_port_brings_an_old_dropin_to_the_template_once() {
     assert_eq!(t.units.reloads(), 1);
     assert!(!t.units.calls().iter().any(|c| c.starts_with("nft")));
 
-    // A second run (the next agent start) changes nothing; a running
+    // A second run (the next reconcile pass) changes nothing; a running
     // unit gets its element now.
     t.units.set_active(&format!("setu-site@{S}.service"), true);
     let out = t
@@ -1597,5 +1597,85 @@ fn unit_show_skips_du_when_data_bytes_is_false() {
     assert!(
         measured["data_bytes"].as_u64().expect("bytes") >= 4096,
         "default still measures"
+    );
+}
+
+/// Fable 8871d8f F3: site-remove deletes the user's `site_own` elements
+/// itself, before `userdel`, also when the stop fails (the drop-in's
+/// `ExecStopPost` never runs then, or runs without the drop-in).
+#[test]
+fn site_remove_deletes_the_firewall_elements_even_when_the_stop_fails() {
+    for fail_stop in [false, true] {
+        let t = setup();
+        t.users.set(S, 30007, 30007);
+        t.create(&["media"]);
+        t.run(Verb::WriteUnit, S, unit_input(&[])).expect("unit");
+        t.run(Verb::Unit, S, json!({"op": "start"})).expect("start");
+        t.units.fail_stop(fail_stop);
+        t.run(Verb::SiteRemove, S, json!({})).expect("remove");
+        let calls = t.units.calls();
+        let stop = calls
+            .iter()
+            .position(|c| c == &format!("stop setu-site@{S}.service"))
+            .expect("stop asked");
+        let del = calls
+            .iter()
+            .position(|c| c == "nft del 30007")
+            .unwrap_or_else(|| panic!("elements deleted (fail_stop {fail_stop}): {calls:?}"));
+        assert!(stop < del, "{calls:?}");
+        assert!(t.users.get(S).is_none(), "user gone");
+    }
+}
+
+#[test]
+fn own_ports_of_reads_the_uid_elements_of_the_listed_set() {
+    use setu_agent::helper::own_ports_of;
+    let listed = r#"{"nftables": [{"metainfo": {"version": "1.0.9"}},
+      {"set": {"family": "inet", "name": "site_own", "table": "setu",
+        "type": ["uid", "inet_service"], "handle": 4,
+        "elem": [{"concat": [30007, 20001]}, {"concat": [30008, 20002]},
+                 {"concat": [30007, 20009]}]}}]}"#;
+    assert_eq!(own_ports_of(listed, 30007).expect("parse"), [20001, 20009]);
+    assert_eq!(
+        own_ports_of(listed, 30001).expect("parse"),
+        Vec::<u16>::new()
+    );
+    let empty = r#"{"nftables": [{"metainfo": {}}, {"set": {"name": "site_own"}}]}"#;
+    assert_eq!(
+        own_ports_of(empty, 30007).expect("empty set"),
+        Vec::<u16>::new()
+    );
+    for bad in [
+        "not json",
+        r#"{"x": 1}"#,
+        r#"{"nftables": [{"set": {"elem": [{"concat": ["setu-x", 20001]}]}}]}"#,
+        r#"{"nftables": [{"set": {"elem": [30007]}}]}"#,
+        r#"{"nftables": [{"set": {"elem": [{"concat": [30007, 70000]}]}}]}"#,
+    ] {
+        assert!(own_ports_of(bad, 30007).is_err(), "{bad}");
+    }
+}
+
+/// Fable 8871d8f nit: an old drop-in whose app argument holds the word
+/// `site_own` is still brought up to the template.
+#[test]
+fn own_port_backfills_a_dropin_whose_argument_says_site_own() {
+    let t = setup();
+    t.users.set(S, 30007, 30007);
+    let path = dropin_path(&t);
+    std::fs::create_dir_all(path.parent().expect("dir")).expect("mkdir");
+    let old = OLD_DROPIN.replacen("serve --bind", "serve --tag site_own --bind", 1);
+    assert_ne!(old, OLD_DROPIN);
+    std::fs::write(&path, &old).expect("old dropin");
+    let out = t
+        .run(Verb::OwnPort, S, json!({"port": 20001}))
+        .expect("own-port");
+    assert_eq!(out["changed"], true);
+    let text = std::fs::read_to_string(&path).expect("read");
+    assert!(
+        text.contains(
+            "ExecStartPre=-+/usr/sbin/nft add element inet setu site_own { 30007 . 20001 }"
+        ),
+        "{text}"
     );
 }

@@ -114,6 +114,7 @@ async fn install_system_writes_all_assets_and_enables_units() {
             "systemctl disable --now caddy.service".to_string(),
             "systemctl enable caddy-api.service".to_string(),
             "systemctl restart caddy-api.service".to_string(),
+            "systemctl try-restart setu-agent.service".to_string(),
         ]
     );
     // Once Caddy is up on the socket, the base is applied through it.

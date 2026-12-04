@@ -184,6 +184,19 @@ fn state_set_aside(state_path: &Path) -> (bool, String) {
     )
 }
 
+/// The firewall table and its `site_own` set are loaded.
+async fn nftables(sys: &dyn SystemCommands) -> (bool, bool) {
+    let table = sys
+        .run("nft", &["list", "table", "inet", "setu"])
+        .await
+        .is_ok();
+    let set = sys
+        .run("nft", &["list", "set", "inet", "setu", "site_own"])
+        .await
+        .is_ok();
+    (table, set)
+}
+
 /// [`postgres_version_check`] of the running server.
 async fn postgres_version(sys: &dyn SystemCommands) -> (bool, String) {
     let num = sys
@@ -275,12 +288,14 @@ pub async fn doctor_rows(
         !caddy.tcp_admin_open().await,
         "TCP 2019 closed",
     );
+    let (table, set) = nftables(sys).await;
+    row("nftables", table, "nft table inet setu present");
+    // A server upgraded without `install-system` has the table but not
+    // the set: sites still reach each other's ports (S-M2).
     row(
-        "nftables",
-        sys.run("nft", &["list", "table", "inet", "setu"])
-            .await
-            .is_ok(),
-        "nft table inet setu present",
+        "nftables-site-own",
+        set,
+        "nft set inet setu site_own present (else run `setu agent install-system`)",
     );
     row(
         "postgres",
@@ -433,7 +448,7 @@ mod tests {
         }
     }
 
-    const NAMES: [&str; 15] = [
+    const NAMES: [&str; 16] = [
         "helper",
         "distro",
         "sudoers",
@@ -443,6 +458,7 @@ mod tests {
         "caddy-socket",
         "caddy-tcp-2019",
         "nftables",
+        "nftables-site-own",
         "postgres",
         "postgres-version",
         "state-file",
@@ -473,6 +489,7 @@ mod tests {
             "visudo -cf /etc/sudoers.d/setu",
             "systemctl is-active --quiet caddy-api.service",
             "nft list table inet setu",
+            "nft list set inet setu site_own",
             "sudo -n -u postgres psql -X -c select 1",
             VERSION_LINE,
         ] {

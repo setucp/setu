@@ -17,8 +17,13 @@ matching the tag.
   when it starts and deletes it when it stops. The table is now loaded
   with `add` and `flush chain` instead of `delete table`, so re-running
   `install-system` keeps the set. Run `setu agent install-system` after
-  upgrading; each site gets its element at its next start (the upgrade
-  rewrites every drop-in). The health probe no longer follows redirects
+  upgrading (`setu agent doctor` fails `nftables-site-own` until then):
+  the agent brings each drop-in up to date and re-adds every running
+  site's element on each reconcile pass, so within `reconcile_secs`
+  (300 s) of the new table loading every site reaches its own port
+  again without a restart. `site-remove` deletes the user's elements
+  itself, so a failed stop cannot leave one for the next site given that
+  uid. The drop is TCP only. The health probe no longer follows redirects
   (S-L7): a site could point the agent, which may reach every site
   port, at a neighbour.
 - **A restore no longer runs a site's database dump as the Postgres

@@ -128,13 +128,15 @@ impl<H: Helper, P, C> NativeRuntime<H, P, C> {
 
     /// Helper `own-port {port}` for every recorded site with a port: a
     /// drop-in from before the `site_own` firewall lines gets them, and a
-    /// running site its element (S-M2). Once at agent start; a failure is
-    /// logged per site and never stops the agent.
+    /// running site its element (S-M2). On every reconcile pass (the
+    /// element add is idempotent); a failure is logged per site, never
+    /// stops the agent and is tried again on the next pass.
     pub async fn own_ports(&self) -> usize {
         let state = self.state.snapshot();
         let mut done = 0;
         for (short, rec) in &state.sites {
             if rec.port == 0 {
+                tracing::debug!(site = %short, "own-port: no port recorded yet");
                 continue;
             }
             match self

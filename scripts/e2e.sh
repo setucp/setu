@@ -722,7 +722,15 @@ t_survives_container_restart() {
 
 site_port() { cx cat /var/lib/setu/state.json | jq -r --arg s "$1" '.sites[$s].port'; }
 
-# After the restart, so it also proves each unit re-adds its element.
+# The unit's own drop-in lines (ExecStartPre=-+ / ExecStopPost=-+ nft)
+# are checked with the agent running and not restarted: systemd's
+# recorded exit status of each line, and the set before and after, so an
+# element the agent's reconcile pass re-adds cannot hide a failing line.
+own_has() { cx nft list set inet setu site_own | grep -q " \. $1"; }
+reaches_own() { docker exec -u "setu-site-$1" "$CTN" curl -s --max-time 3 -o /dev/null "http://127.0.0.1:$2/"; }
+# `code=exited ; status=0` (systemd prints `status=0` or `status=0/SUCCESS` by version).
+line_ok() { cx systemctl show -p "$2" --value "setu-site@$1.service" | grep -Eq 'code=exited ; status=0([^0-9]|$)'; }
+
 t_sites_cannot_reach_each_other() {
   local two vy tp vp
   two=$(short_of "$TWO_ID")
@@ -731,10 +739,8 @@ t_sites_cannot_reach_each_other() {
   vp=$(site_port "$vy")
   [ -n "$tp" ] && [ "$tp" != null ] && [ -n "$vp" ] && [ "$vp" != null ] ||
     { why "no ports in state.json ($tp, $vp)"; return 1; }
-  cx nft list set inet setu site_own | grep -q " \. $tp" ||
-    { why "site_own lacks two.test's port $tp"; return 1; }
-  docker exec -u "setu-site-$two" "$CTN" curl -s --max-time 3 -o /dev/null "http://127.0.0.1:$tp/" ||
-    { why "two.test cannot reach its own port $tp"; return 1; }
+  own_has "$tp" || { why "site_own lacks two.test's port $tp"; return 1; }
+  reaches_own "$two" "$tp" || { why "two.test cannot reach its own port $tp"; return 1; }
   if docker exec -u "setu-site-$two" "$CTN" curl -s --max-time 3 -o /dev/null "http://127.0.0.1:$vp/readyz"; then
     why "two.test reached vyasa.test's port $vp"
     return 1
@@ -742,6 +748,16 @@ t_sites_cannot_reach_each_other() {
   # Control: root (as the agent and Caddy are, being outside the site uids) still can.
   cx curl -sf --max-time 3 -o /dev/null "http://127.0.0.1:$vp/readyz" ||
     { why "root cannot reach vyasa.test on $vp"; return 1; }
+
+  # Stop: ExecStopPost deletes the element (a stopped unit is never re-added by the agent).
+  cx systemctl stop "setu-site@$two.service" || { why "cannot stop two.test"; return 1; }
+  line_ok "$two" ExecStopPost || { why "ExecStopPost nft line did not succeed: $(cx systemctl show -p ExecStopPost --value "setu-site@$two.service")"; return 1; }
+  if own_has "$tp"; then why "site_own still holds $tp after the unit stopped"; return 1; fi
+  # Start: ExecStartPre adds it back, checked as soon as `start` returns.
+  cx systemctl start "setu-site@$two.service" || { why "cannot start two.test"; return 1; }
+  line_ok "$two" ExecStartPre || { why "ExecStartPre nft line did not succeed: $(cx systemctl show -p ExecStartPre --value "setu-site@$two.service")"; return 1; }
+  own_has "$tp" || { why "site_own lacks $tp after the unit started"; return 1; }
+  wait_for 30 reaches_own "$two" "$tp" || { why "two.test cannot reach its own port $tp after a restart"; return 1; }
 }
 
 t_reconcile_repairs_lost_autosave() {

@@ -179,16 +179,24 @@ where
     })
 }
 
-/// [`run`] over a runtime's own parts, holding the route lock.
+/// [`run`] over a runtime's own parts, holding the route lock, then
+/// [`NativeRuntime::own_ports`]: every pass re-adds each running site's
+/// `site_own` element, so a table loaded after the agent started
+/// (`install-system` after `setu upgrade`, a reload by hand) gets its
+/// elements back within one `reconcile_secs` (S-M2).
 pub async fn run_runtime<H, P, C>(rt: &NativeRuntime<H, P, C>) -> anyhow::Result<InventoryReport>
 where
     H: Helper,
     P: PostgresAdmin + Send + Sync,
     C: CaddyAdmin,
 {
-    let _routes = rt.route_lock().lock().await;
-    let state = rt.state().snapshot();
-    run(&state, rt.config(), rt.helper(), rt.caddy(), rt.postgres()).await
+    let report = {
+        let _routes = rt.route_lock().lock().await;
+        let state = rt.state().snapshot();
+        run(&state, rt.config(), rt.helper(), rt.caddy(), rt.postgres()).await
+    };
+    rt.own_ports().await;
+    report
 }
 
 /// The site short id of a Setu site route id (`setu-site-<short>`, its
