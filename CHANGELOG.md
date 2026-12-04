@@ -3,7 +3,7 @@
 All notable changes to Setu. Release notes are cut from the section
 matching the tag.
 
-## Unreleased
+## 0.1.10 — 2026-12-04
 
 ### Added
 
