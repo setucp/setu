@@ -107,6 +107,15 @@ matching the tag.
 
 ### Fixed
 
+- **An unreadable `state.json` no longer takes every site offline
+  (S-L11).** The agent started with an empty state and its first
+  reconcile removed every site route, then the next save wrote the empty
+  state over the old file. The file is now moved aside to
+  `state.json.bad-<unix seconds>` and kept, reconcile keeps the routes of
+  any site whose tree is still under `/srv/setu/sites`, and
+  `setu agent doctor` warns (`state-set-aside`) while such a file exists.
+  Repair it as in OPERATIONS.md ("An unreadable agent state file").
+
 - **The sites list no longer hangs on a large metrics history.** The
   latest-metrics lookup read every sample of every listed site (8-10 s
   with 30 days of per-minute samples); it is now one backward primary-key

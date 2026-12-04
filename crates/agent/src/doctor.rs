@@ -167,6 +167,23 @@ fn distro_check(probe: &dyn Probe) -> (bool, String) {
     }
 }
 
+/// The `state-set-aside` row: no `state.json.bad-*` beside `state_path`
+/// (an unreadable `state.json` found at a start is moved there, S-L11).
+fn state_set_aside(state_path: &Path) -> (bool, String) {
+    let aside = crate::state::set_aside_files(state_path);
+    if aside.is_empty() {
+        return (true, "no unreadable state.json was set aside".to_string());
+    }
+    let list: Vec<String> = aside.iter().map(|p| p.display().to_string()).collect();
+    (
+        false,
+        format!(
+            "state.json was unreadable at a start and set aside (its site records are not in the agent until it is repaired and put back): {}",
+            list.join(", ")
+        ),
+    )
+}
+
 /// [`postgres_version_check`] of the running server.
 async fn postgres_version(sys: &dyn SystemCommands) -> (bool, String) {
     let num = sys
@@ -201,7 +218,9 @@ pub async fn doctor_rows(
             name,
             ok,
             // An old minor is for the operator to schedule, not a broken install.
-            warn_only: name == "postgres-version",
+            // A set-aside state file is for the operator to read, the
+            // agent runs.
+            warn_only: matches!(name, "postgres-version" | "state-set-aside"),
             detail: detail.to_string(),
         });
     };
@@ -280,6 +299,8 @@ pub async fn doctor_rows(
         crate::state::State::load(&config.state_path).is_ok(),
         &config.state_path.display().to_string(),
     );
+    let (aside_ok, aside_detail) = state_set_aside(&config.state_path);
+    row("state-set-aside", aside_ok, &aside_detail);
     row(
         "server-token",
         !config.server_token.is_empty(),
@@ -412,7 +433,7 @@ mod tests {
         }
     }
 
-    const NAMES: [&str; 14] = [
+    const NAMES: [&str; 15] = [
         "helper",
         "distro",
         "sudoers",
@@ -425,6 +446,7 @@ mod tests {
         "postgres",
         "postgres-version",
         "state-file",
+        "state-set-aside",
         "server-token",
         "control-plane",
     ];
@@ -476,6 +498,7 @@ mod tests {
             ..AgentConfig::default()
         };
         std::fs::write(&config.state_path, "not json").expect("write");
+        std::fs::write(dir.path().join("state.json.bad-1700000000"), "x").expect("write");
         let rows = doctor_rows(&config, &sys, &caddy, &probe).await;
         let failed: Vec<&str> = rows.iter().filter(|r| !r.ok).map(|r| r.name).collect();
         assert_eq!(failed, NAMES, "{rows:?}");
@@ -484,7 +507,15 @@ mod tests {
             .filter(|r| r.warn_only)
             .map(|r| r.name)
             .collect();
-        assert_eq!(warned, ["postgres-version"]);
+        assert_eq!(warned, ["postgres-version", "state-set-aside"]);
+        let aside = rows
+            .iter()
+            .find(|r| r.name == "state-set-aside")
+            .expect("row");
+        assert!(
+            aside.detail.contains("state.json.bad-1700000000"),
+            "{aside:?}"
+        );
     }
 
     const VERSION_LINE: &str = "sudo -n -u postgres psql -X -At -c SHOW server_version_num";

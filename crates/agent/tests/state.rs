@@ -257,3 +257,40 @@ fn a_state_record_from_before_aliases_has_none() {
             .expect("parse");
     assert_eq!(st.sites["aaaaaaaa"].aliases, vec![]);
 }
+
+/// S-L11: a corrupt `state.json` is moved aside, not overwritten by the
+/// next save, and the agent starts empty.
+#[test]
+fn a_corrupt_state_file_is_moved_aside_and_kept() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("state.json");
+    std::fs::write(&path, b"{\"sites\": 7}").expect("write");
+    let store = StateStore::open(&path);
+    assert!(store.snapshot().sites.is_empty());
+    let kept: Vec<_> = std::fs::read_dir(dir.path())
+        .expect("dir")
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().into_string().expect("utf-8"))
+        .filter(|n| n.starts_with("state.json.bad-"))
+        .collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    store.update(|_| ()).expect("save");
+    assert_eq!(
+        std::fs::read(dir.path().join(&kept[0])).expect("kept"),
+        b"{\"sites\": 7}",
+        "the bad file survives the next save"
+    );
+    // A second bad start does not reuse the name.
+    std::fs::write(&path, b"not json").expect("write");
+    drop(StateStore::open(&path));
+    let n = std::fs::read_dir(dir.path())
+        .expect("dir")
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("state.json.bad-")
+        })
+        .count();
+    assert_eq!(n, 2);
+}

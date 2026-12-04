@@ -230,6 +230,49 @@ impl State {
     }
 }
 
+/// Rename `path` to `<path>.bad-<unix seconds>` (a counter is added when
+/// that name is taken); the new path.
+fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let base = format!("{}.bad-{secs}", path.display());
+    for n in 0..100u32 {
+        let bad = PathBuf::from(if n == 0 {
+            base.clone()
+        } else {
+            format!("{base}-{n}")
+        });
+        if bad.symlink_metadata().is_err() {
+            std::fs::rename(path, &bad)?;
+            return Ok(bad);
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "every set-aside name is taken",
+    ))
+}
+
+/// The files [`StateStore::open`] set aside next to `path`
+/// (`<path>.bad-*`), sorted; empty when the directory cannot be read.
+pub fn set_aside_files(path: &Path) -> Vec<PathBuf> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Vec::new();
+    };
+    let prefix = format!("{}.bad-", name.to_string_lossy());
+    let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+                .map(|e| e.path())
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
 /// The in-process owner of `state.json`.
 #[derive(Debug)]
 pub struct StateStore {
@@ -239,11 +282,23 @@ pub struct StateStore {
 
 impl StateStore {
     /// Load `path` (missing = empty). An unreadable or corrupt file is
-    /// logged and replaced by empty state on the next save: the control
-    /// plane replays what it needs, refusing to start would not help.
+    /// moved aside to `<path>.bad-<unix seconds>` (kept for the operator:
+    /// the next save would overwrite it) and the agent starts empty;
+    /// reconcile then keeps the routes of every site whose tree is on
+    /// disk, so the sites stay served (S-L11).
     pub fn open(path: &Path) -> Self {
         let state = State::load(path).unwrap_or_else(|e| {
-            tracing::error!(error = %e, "state.json unreadable; starting empty");
+            let aside = set_aside(path);
+            match &aside {
+                Ok(bad) => tracing::error!(
+                    error = %e, kept = %bad.display(),
+                    "state.json unreadable; moved aside, starting empty"
+                ),
+                Err(r) => tracing::error!(
+                    error = %e, rename_error = %r,
+                    "state.json unreadable and not moved aside; starting empty"
+                ),
+            }
             State::default()
         });
         Self {

@@ -297,6 +297,28 @@ invalid.
 The procedure replaces the earlier manual SQL update, which could leave
 the agent with a token the control plane no longer accepted.
 
+## An unreadable agent state file
+
+`/var/lib/setu/state.json` is the agent's record of each site's port,
+domain, aliases and basic auth. When it cannot be read or parsed at a
+start (a disk error, a hand edit, a field an older agent does not know)
+the agent moves it to `state.json.bad-<unix seconds>`, logs it and starts
+with an empty state. Sites keep running and Caddy keeps their routes
+(reconcile removes no route of a site whose tree is under
+`/srv/setu/sites`), but the agent no longer repairs those routes, and
+`setu agent doctor` shows `state-set-aside` as a warning.
+
+To put it back:
+
+1. `systemctl stop setu-agent`.
+2. Fix the JSON in the set-aside file (`jq . state.json.bad-<n>` shows
+   where it breaks), then `install -o setu -g setu -m 0600
+   state.json.bad-<n> /var/lib/setu/state.json`. Merge by hand anything
+   the agent recorded since that start (sites created or changed since).
+3. `systemctl start setu-agent`, check that `setu agent doctor` passes
+   `state-file`, then remove the `.bad-*` file (the `state-set-aside`
+   warning stays while it exists).
+
 ## Rebuilding a server
 
 Phase 1 has no site move, and backups live on the server itself, so a

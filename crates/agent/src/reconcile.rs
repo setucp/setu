@@ -7,7 +7,9 @@
 //!   and moved to the front of the routes array when it is not there
 //!   (Caddy routes are first-match);
 //! - `setu-site-*` routes whose site is not in state (or has no domain)
-//!   are removed; routes Setu did not write are never touched;
+//!   are removed, except the routes of a site missing from state whose
+//!   tree is still under `sites_root` (the state is what was lost,
+//!   S-L11); routes Setu did not write are never touched;
 //! - unknown site trees and `site_*` databases are **reported** (logged
 //!   and returned in the inventory), never deleted.
 //!
@@ -104,12 +106,23 @@ where
     if let Err(e) = caddy.move_route_first(PANEL_ROUTE_ID).await {
         tracing::warn!(error = %e, "reconcile: cannot move the panel route first");
     }
+    let sites_on_disk = sites_on_disk(&config.sites_root);
     for id in caddy.list_route_ids().await? {
-        if id.starts_with("setu-site-") && !wanted.contains(&id) {
-            match caddy.remove_route(&id).await {
-                Ok(()) => tracing::info!(route = %id, "reconcile: removed stale route"),
-                Err(e) => tracing::warn!(route = %id, error = %e, "reconcile: cannot remove"),
+        if !id.starts_with("setu-site-") || wanted.contains(&id) {
+            continue;
+        }
+        // A site the state does not know but whose tree is still on
+        // disk: the state is the record that is missing (a lost or
+        // corrupt `state.json`, S-L11), not the site, so its routes stay.
+        if let Some(short) = route_site(&id) {
+            if !state.sites.contains_key(short) && sites_on_disk.iter().any(|s| s == short) {
+                tracing::warn!(route = %id, "reconcile: route of a site not in state kept (its tree exists)");
+                continue;
             }
+        }
+        match caddy.remove_route(&id).await {
+            Ok(()) => tracing::info!(route = %id, "reconcile: removed stale route"),
+            Err(e) => tracing::warn!(route = %id, error = %e, "reconcile: cannot remove"),
         }
     }
 
@@ -138,7 +151,6 @@ where
             restarts: status.n_restarts,
         });
     }
-    let sites_on_disk = sites_on_disk(&config.sites_root);
     let databases = postgres.list_databases().await.unwrap_or_else(|e| {
         tracing::warn!(error = %e, "reconcile: cannot list databases");
         Vec::new()
@@ -177,6 +189,15 @@ where
     let _routes = rt.route_lock().lock().await;
     let state = rt.state().snapshot();
     run(&state, rt.config(), rt.helper(), rt.caddy(), rt.postgres()).await
+}
+
+/// The site short id of a Setu site route id (`setu-site-<short>`, its
+/// `-www` and `-alias-<n>` routes); `None` for any other id.
+pub fn route_site(id: &str) -> Option<&str> {
+    let rest = id.strip_prefix("setu-site-")?;
+    let short = rest.get(..8)?;
+    let tail = &rest[8..];
+    (setu_common::is_short_id(short) && (tail.is_empty() || tail.starts_with('-'))).then_some(short)
 }
 
 /// Short ids with a tree under `sites_root`.

@@ -146,7 +146,11 @@ and port gets its route `setu-site-<short>` → `127.0.0.1:<port>`
 (upsert: `PATCH /id/<id>` when present, else `POST
 …/servers/setu/routes`), plus `setu-panel` from `agent.toml`;
 `setu-site-*` routes whose site is unknown or has no domain are
-removed; routes Setu did not write are never touched. Site trees under
+removed, except those of a site the state does not know whose tree is
+still under `/srv/setu/sites` (the state is what was lost: an unreadable
+`state.json` is moved to `state.json.bad-<unix seconds>` at start and the
+agent runs empty, see OPERATIONS.md); routes Setu did not write are never
+touched. Site trees under
 `/srv/setu/sites` and `site_*` databases the state does not know are
 logged as warnings, never deleted. This is how a Caddy that lost its
 autosave gets its routes back (e2e assertion 14).
@@ -169,6 +173,7 @@ failure. A `WARN` row is printed but does not fail it:
 | `postgres` | `sudo -n -u postgres psql -X -c 'select 1'` (peer auth) |
 | `postgres-version` | WARN below 17.6, 16.10, 15.14, 14.19 or 13.22 (CVE-2025-8714 and CVE-2025-8715: object names carried by `pg_dump` into a restore), on a major older than 13, or when `SHOW server_version_num` cannot be read |
 | `state-file` | `state.json` loads |
+| `state-set-aside` | no `state.json.bad-*` beside it (warning only: an unreadable `state.json` found at a start was moved there, S-L11) |
 | `server-token` | `agent.toml` holds a token |
 | `control-plane` | `GET <control_plane>/healthz` answers 2xx |
 
