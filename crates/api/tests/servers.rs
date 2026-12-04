@@ -226,6 +226,89 @@ async fn server_logs_page_by_cursor_and_refuse_other_units() {
     );
 }
 
+/// A 0.1.7 server, ready to be asked for its journal.
+async fn log_server(srv: &TestServer, owner: &reqwest::Client, name: &str) -> String {
+    let created: serde_json::Value = owner
+        .post(srv.url("/api/v1/servers"))
+        .json(&serde_json::json!({ "name": name }))
+        .send()
+        .await
+        .expect("create sends")
+        .json()
+        .await
+        .expect("json");
+    let id = created["server"]["id"].as_str().expect("id").to_string();
+    srv.db
+        .servers()
+        .heartbeat(
+            &id,
+            &setu_db::HeartbeatInput {
+                agent_version: "0.1.7",
+                boot_id: None,
+                load1: 0.0,
+                mem_free_mb: 0,
+                disk_free_mb: 0,
+                metrics: &[],
+            },
+        )
+        .await
+        .expect("heartbeat");
+    srv.url(&format!("/api/v1/servers/{id}/logs"))
+}
+
+#[tokio::test]
+async fn an_unreadable_log_page_is_a_502_not_an_empty_page() {
+    let tdb = TestDb::new().await;
+    let agent = FakeAgent::new();
+    agent.set_log_output(serde_json::json!({"unexpected": true}));
+    let srv = TestServer::spawn(tdb, agent).await;
+    let owner = srv.login_as_owner().await;
+    let url = log_server(&srv, &owner, "bad-logs").await;
+
+    let res = owner
+        .get(&url)
+        .query(&[("unit", "caddy"), ("cursor", "s=1")])
+        .send()
+        .await
+        .expect("sends");
+    assert_eq!(res.status(), reqwest::StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn an_empty_log_page_without_a_cursor_keeps_the_requested_one() {
+    let tdb = TestDb::new().await;
+    let agent = FakeAgent::new();
+    agent.set_log_output(serde_json::json!({"lines": [], "cursor": null}));
+    let srv = TestServer::spawn(tdb, agent).await;
+    let owner = srv.login_as_owner().await;
+    let url = log_server(&srv, &owner, "quiet-logs").await;
+
+    let page: serde_json::Value = owner
+        .get(&url)
+        .query(&[("unit", "caddy"), ("cursor", "s=1")])
+        .send()
+        .await
+        .expect("sends")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(page, serde_json::json!({"lines": [], "cursor": "s=1"}));
+
+    // With lines, the old cursor would repeat them: none is made up.
+    srv.agent
+        .set_log_output(serde_json::json!({"lines": ["one"], "cursor": null}));
+    let page: serde_json::Value = owner
+        .get(&url)
+        .query(&[("unit", "caddy"), ("cursor", "s=1")])
+        .send()
+        .await
+        .expect("sends")
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(page, serde_json::json!({"lines": ["one"], "cursor": null}));
+}
+
 #[tokio::test]
 async fn an_agent_older_than_0_1_7_is_not_asked_for_logs() {
     let tdb = TestDb::new().await;

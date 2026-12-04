@@ -381,7 +381,7 @@ pub struct SystemLogsOut {
 /// Journal of a service on the server (operator and above): `unit` is
 /// `caddy` or `agent`. Poll with the returned `cursor` for new lines.
 /// 400 for another unit or a malformed cursor, 502 when the agent does
-/// not answer or cannot read the journal.
+/// not answer, cannot read the journal or sends an unreadable answer.
 #[utoipa::path(
     get,
     path = "/api/v1/servers/{id}/logs",
@@ -426,7 +426,7 @@ pub async fn logs(
             None,
             setu_proto::Command::FetchSystemLogs {
                 unit,
-                cursor: q.cursor,
+                cursor: q.cursor.clone(),
                 lines,
             },
         )
@@ -437,9 +437,20 @@ pub async fn logs(
             "the agent could not read the logs",
         ));
     }
-    let page: setu_proto::LogsOutput = serde_json::from_value(result.output).unwrap_or_default();
+    let page: setu_proto::LogsOutput = serde_json::from_value(result.output).map_err(|e| {
+        tracing::warn!(server = %server.id, error = %e, "server logs: unreadable agent answer");
+        AppError::agent_unreachable("the agent's log answer could not be read")
+    })?;
+    // A quiet journal may name no cursor: the caller keeps its own, or
+    // the next poll would start again at the newest lines. A page with
+    // lines gets no old cursor, which would repeat them.
+    let cursor = if page.lines.is_empty() {
+        page.cursor.or(q.cursor)
+    } else {
+        page.cursor
+    };
     Ok(Json(SystemLogsOut {
         lines: page.lines,
-        cursor: page.cursor,
+        cursor,
     }))
 }

@@ -804,6 +804,42 @@ async fn logs_sse_streams_lines() {
 }
 
 #[tokio::test]
+async fn an_unreadable_site_log_page_ends_the_stream_with_an_error() {
+    let tdb = TestDb::new().await;
+    let srv = TestServer::spawn(tdb, FakeAgent::new()).await;
+    let owner = srv.login_as_owner().await;
+    publish(&srv, &owner, &hello_toml("0.1.0")).await;
+    let server_id = online_server(&srv, "badlogs-1", 8192).await;
+    let (site_id, job_id) = post_site(
+        &srv,
+        &owner,
+        Some(&server_id),
+        &format!("{}.example.com", unique("badlogs")),
+    )
+    .await;
+    poll_job(&srv, &owner, &job_id).await.expect("provisioned");
+
+    srv.agent
+        .set_log_output(serde_json::json!({"unexpected": true}));
+
+    let mut resp = owner
+        .get(srv.url(&format!("/api/v1/sites/{site_id}/logs")))
+        .send()
+        .await
+        .expect("logs sends");
+    let mut acc = String::new();
+    while let Some(bytes) = tokio::time::timeout(Duration::from_secs(15), resp.chunk())
+        .await
+        .expect("the stream ends")
+        .expect("chunk ok")
+    {
+        acc.push_str(&String::from_utf8_lossy(&bytes));
+    }
+    assert!(acc.contains("event: error"), "framing: {acc:?}");
+    assert!(acc.contains("fetching logs failed"), "message: {acc:?}");
+}
+
+#[tokio::test]
 async fn job_log_sse_contains_steps() {
     let tdb = TestDb::new().await;
     let srv = TestServer::spawn(tdb, FakeAgent::new()).await;

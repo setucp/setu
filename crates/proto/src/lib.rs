@@ -261,7 +261,9 @@ pub enum Command {
         domain: String,
     },
     /// Read the journal of one of the host's own services (server level,
-    /// read-only). Absent in older agents: they refuse it as unknown.
+    /// read-only). Agents older than 0.1.7 cannot decode it (the whole
+    /// poll fails), so the control plane never queues it for one
+    /// (`agent_at_least`).
     FetchSystemLogs {
         unit: SystemUnit,
         cursor: Option<String>,
