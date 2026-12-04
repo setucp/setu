@@ -1,5 +1,8 @@
-//! `site-remove {}`: stop, remove the drop-in, `userdel`, `rm -rf` the
-//! site tree. Idempotent: every missing piece is fine.
+//! `site-remove {}`: stop, remove the drop-in, `rm -rf` the site tree,
+//! then `userdel`. Idempotent: every missing piece is fine. The user goes
+//! last (S-L15): a removal that fails leaves a site that still owns its
+//! files and can be retried, never files under a freed uid that a later
+//! site could be given.
 
 use std::ffi::OsStr;
 use std::os::fd::AsFd;
@@ -27,11 +30,11 @@ pub fn site_remove(
         Err(HelperError::Io(..)) => {} // no unit dir (test root)
         Err(e) => return Err(e),
     }
-    ctx.users.remove(short)?;
     match walk_nofollow(root.as_fd(), &SITES) {
         Ok(sites) => remove_tree_at(sites.as_fd(), OsStr::new(short))?,
         Err(HelperError::Io(..)) => {}
         Err(e) => return Err(e),
     }
+    ctx.users.remove(short)?;
     Ok(json!({ "removed": true }))
 }

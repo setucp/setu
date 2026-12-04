@@ -1305,6 +1305,83 @@ fn site_remove_removes_tree() {
     t.run(Verb::SiteRemove, S, json!({})).expect("again");
 }
 
+/// `depth` nested `d` directories under `base`, built fd by fd (the
+/// path gets longer than PATH_MAX), with a file at the bottom.
+fn deep_tree(base: &Path, depth: usize) {
+    use nix::fcntl::{openat, OFlag};
+    use nix::sys::stat::{mkdirat, Mode};
+    use std::os::fd::AsFd;
+    let flags = OFlag::O_DIRECTORY | OFlag::O_RDONLY | OFlag::O_CLOEXEC;
+    std::fs::create_dir_all(base).expect("mkdir base");
+    let mut cur = openat(nix::fcntl::AT_FDCWD, base, flags, Mode::empty()).expect("open base");
+    for _ in 0..depth {
+        mkdirat(cur.as_fd(), "d", Mode::from_bits_truncate(0o755)).expect("mkdir");
+        cur = openat(cur.as_fd(), "d", flags, Mode::empty()).expect("open");
+    }
+    let f = openat(
+        cur.as_fd(),
+        "f",
+        OFlag::O_CREAT | OFlag::O_WRONLY | OFlag::O_CLOEXEC,
+        Mode::from_bits_truncate(0o644),
+    )
+    .expect("file");
+    drop(f);
+}
+
+/// S-L15: a tree deeper than the fd limit (1,024 by default) the site
+/// user built under run/ goes with the site.
+#[test]
+fn site_remove_removes_a_2000_level_tree() {
+    let t = setup();
+    t.create(&["media"]);
+    deep_tree(&t.site("run"), 2000);
+    deep_tree(&t.site("data/media"), 2000);
+    t.run(Verb::SiteRemove, S, json!({})).expect("remove");
+    assert!(!t.site("").exists(), "site tree gone");
+    assert!(t.users.get(S).is_none(), "user gone");
+}
+
+/// S-L15: when the tree cannot be removed, the user stays, so the files
+/// never belong to a freed uid and a retry can finish the job.
+#[test]
+fn site_remove_keeps_the_user_when_the_tree_stays() {
+    if nix::unistd::geteuid().is_root() {
+        return; // root ignores the directory mode this test relies on
+    }
+    let t = setup();
+    t.create(&["media"]);
+    let locked = t.site("data/media/locked");
+    std::fs::create_dir_all(&locked).expect("mkdir");
+    std::fs::write(locked.join("f"), b"x").expect("write");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).expect("chmod");
+    let err = t
+        .run(Verb::SiteRemove, S, json!({}))
+        .expect_err("tree stays");
+    assert!(matches!(err, HelperError::Io(..)), "{err:?}");
+    assert!(t.users.get(S).is_some(), "user kept while its files remain");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    t.run(Verb::SiteRemove, S, json!({})).expect("retry");
+    assert!(!t.site("").exists(), "site tree gone");
+    assert!(t.users.get(S).is_none(), "user gone");
+}
+
+/// S-L15: a backup refuses a tree past its depth bound by name instead of
+/// failing on the fd limit.
+#[test]
+fn backup_refuses_a_2000_level_tree_by_name() {
+    let t = setup();
+    t.create(&["media"]);
+    t.files_belong_to_site_user();
+    deep_tree(&t.site("data/media/deep"), 2000);
+    let err = t
+        .run_io(Verb::Backup, json!({"dirs": ["media"]}), b"")
+        .expect_err("too deep");
+    let msg = err.to_string();
+    assert!(matches!(err, HelperError::Refused(_)), "{msg}");
+    assert!(msg.starts_with("refused: data/media/deep/d/d/"), "{msg}");
+    assert!(msg.contains("256 directories deep"), "{msg}");
+}
+
 #[test]
 fn unit_show_reports_props_and_data_bytes() {
     let t = setup();

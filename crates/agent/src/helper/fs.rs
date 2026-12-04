@@ -229,22 +229,145 @@ pub fn write_atomic(
     result
 }
 
+/// Most directory fds [`remove_tree_at`] keeps open at once. A deeper
+/// tree drops the fds of its upper levels and opens them again by name
+/// from the nearest open one on the way back up, so the depth of a tree
+/// the site user built cannot exhaust the helper's fd limit (S-L15).
+pub const REMOVE_MAX_OPEN_DIRS: usize = 64;
+
+/// One directory level of [`remove_tree_at`]'s walk.
+struct Level {
+    /// Name in the parent level (or in the starting `dir`).
+    name: OsString,
+    /// Open fd, or `None` while dropped to bound the open fds.
+    fd: Option<OwnedFd>,
+    /// Entries not yet removed, popped from the end.
+    pending: Vec<OsString>,
+}
+
+impl Level {
+    fn open(fd: OwnedFd, name: OsString) -> Result<Self, HelperError> {
+        let mut pending = list_dir(fd.as_fd())?;
+        pending.reverse();
+        Ok(Self {
+            name,
+            fd: Some(fd),
+            pending,
+        })
+    }
+}
+
+/// Open the last level of `stack` again by walking names down from its
+/// nearest open ancestor (or from `dir`), keeping the fds of the last
+/// [`REMOVE_MAX_OPEN_DIRS`] levels so the next pops need no walk.
+fn reopen_last(dir: BorrowedFd<'_>, stack: &mut [Level]) -> Result<(), HelperError> {
+    let Some(last) = stack.len().checked_sub(1) else {
+        return Ok(());
+    };
+    if stack[last].fd.is_some() {
+        return Ok(());
+    }
+    let first = stack[..last]
+        .iter()
+        .rposition(|l| l.fd.is_some())
+        .map_or(0, |i| i + 1);
+    let keep_from = (last + 1).saturating_sub(REMOVE_MAX_OPEN_DIRS);
+    let mut walking: Option<OwnedFd> = None;
+    for k in first..=last {
+        let fd = {
+            let parent = match k.checked_sub(1) {
+                None => dir,
+                Some(p) => match (&stack[p].fd, &walking) {
+                    (Some(fd), _) | (None, Some(fd)) => fd.as_fd(),
+                    (None, None) => {
+                        return Err(HelperError::Refused(format!(
+                            "{} lost its parent while removing",
+                            stack[k].name.to_string_lossy()
+                        )))
+                    }
+                },
+            };
+            open_dir_nofollow(parent, &stack[k].name)?
+        };
+        if k >= keep_from {
+            stack[k].fd = Some(fd);
+            walking = None;
+        } else {
+            walking = Some(fd);
+        }
+    }
+    Ok(())
+}
+
 /// Remove `dir/name` recursively without ever following a symlink
 /// (symlinks are unlinked, not traversed). Missing is fine.
+///
+/// Iterative, with at most [`REMOVE_MAX_OPEN_DIRS`] directory fds open
+/// (plus one while one is opened again): a tree of any depth goes. The
+/// caller makes sure nothing writes into the tree meanwhile (the site
+/// unit is stopped); a directory swapped for a symlink is refused, never
+/// followed.
 pub fn remove_tree_at(dir: BorrowedFd<'_>, name: &OsStr) -> Result<(), HelperError> {
     match kind_at(dir, name)? {
-        None => Ok(()),
-        Some(Kind::Dir) => {
-            let child = open_dir_nofollow(dir, name)?;
-            for entry in list_dir(child.as_fd())? {
-                remove_tree_at(child.as_fd(), &entry)?;
-            }
-            unlinkat(dir, name, UnlinkatFlags::RemoveDir)
+        None => return Ok(()),
+        Some(Kind::Dir) => {}
+        Some(_) => {
+            return unlinkat(dir, name, UnlinkatFlags::NoRemoveDir)
                 .map_err(|e| HelperError::io(name.to_string_lossy(), e))
         }
-        Some(_) => unlinkat(dir, name, UnlinkatFlags::NoRemoveDir)
-            .map_err(|e| HelperError::io(name.to_string_lossy(), e)),
     }
+    let mut stack = vec![Level::open(
+        open_dir_nofollow(dir, name)?,
+        name.to_os_string(),
+    )?];
+    while let Some(top) = stack.last_mut() {
+        if let Some(entry) = top.pending.pop() {
+            reopen_last(dir, &mut stack)?;
+            let parent = match stack.last().and_then(|l| l.fd.as_ref()) {
+                Some(fd) => fd.as_fd(),
+                None => {
+                    return Err(HelperError::Refused(
+                        "directory fd lost while removing".into(),
+                    ))
+                }
+            };
+            match kind_at(parent, &entry)? {
+                None => {}
+                Some(Kind::Dir) => {
+                    let level = Level::open(open_dir_nofollow(parent, &entry)?, entry)?;
+                    // Keep only the fds of the last REMOVE_MAX_OPEN_DIRS levels.
+                    if let Some(l) = stack
+                        .len()
+                        .checked_sub(REMOVE_MAX_OPEN_DIRS)
+                        .and_then(|i| stack.get_mut(i))
+                    {
+                        l.fd = None;
+                    }
+                    stack.push(level);
+                }
+                Some(_) => unlinkat(parent, entry.as_os_str(), UnlinkatFlags::NoRemoveDir)
+                    .map_err(|e| HelperError::io(entry.to_string_lossy(), e))?,
+            }
+        } else {
+            let Some(done) = stack.pop() else { break };
+            drop(done.fd);
+            reopen_last(dir, &mut stack)?;
+            let parent = match stack.last() {
+                None => dir,
+                Some(l) => match &l.fd {
+                    Some(fd) => fd.as_fd(),
+                    None => {
+                        return Err(HelperError::Refused(
+                            "directory fd lost while removing".into(),
+                        ))
+                    }
+                },
+            };
+            unlinkat(parent, done.name.as_os_str(), UnlinkatFlags::RemoveDir)
+                .map_err(|e| HelperError::io(done.name.to_string_lossy(), e))?;
+        }
+    }
+    Ok(())
 }
 
 /// Entry names of an open directory (no `.`/`..`), sorted.
@@ -317,5 +440,55 @@ mod tests {
         assert!(!dir.path().join("tree").exists());
         assert!(outside.join("keep").is_file(), "symlink target untouched");
         remove_tree_at(root.as_fd(), OsStr::new("tree")).expect("missing is fine");
+    }
+
+    /// `depth` nested `d` directories under `root/name`, built fd by fd
+    /// (the path is longer than PATH_MAX), with a file and an empty
+    /// sibling directory at every `every`-th level.
+    fn deep_tree(root: BorrowedFd<'_>, name: &str, depth: usize, every: usize) {
+        let mode = Mode::from_bits_truncate(0o755);
+        mkdirat(root, name, mode).expect("mkdir top");
+        let mut cur = open_dir_nofollow(root, OsStr::new(name)).expect("open top");
+        for level in 0..depth {
+            if every > 0 && level % every == 0 {
+                drop(create_new(cur.as_fd(), OsStr::new("f")).expect("file"));
+                mkdirat(cur.as_fd(), "e", mode).expect("mkdir sibling");
+            }
+            mkdirat(cur.as_fd(), "d", mode).expect("mkdir");
+            cur = open_dir_nofollow(cur.as_fd(), OsStr::new("d")).expect("open");
+        }
+    }
+
+    #[test]
+    fn remove_tree_of_2000_levels() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = open_root(dir.path()).expect("root");
+        deep_tree(root.as_fd(), "tree", 2000, 0);
+        remove_tree_at(root.as_fd(), OsStr::new("tree")).expect("remove");
+        assert_eq!(list_dir(root.as_fd()).expect("ls"), Vec::<OsString>::new());
+    }
+
+    #[test]
+    fn remove_deep_tree_with_entries_on_many_levels() {
+        // Siblings left pending on levels whose fds were dropped must be
+        // found again when the walk comes back up.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = open_root(dir.path()).expect("root");
+        deep_tree(root.as_fd(), "tree", 3 * REMOVE_MAX_OPEN_DIRS + 7, 5);
+        std::fs::write(dir.path().join("keep"), b"x").expect("write");
+        remove_tree_at(root.as_fd(), OsStr::new("tree")).expect("remove");
+        assert_eq!(
+            list_dir(root.as_fd()).expect("ls"),
+            vec![OsString::from("keep")]
+        );
+    }
+
+    #[test]
+    fn remove_tree_of_a_plain_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("f"), b"x").expect("write");
+        let root = open_root(dir.path()).expect("root");
+        remove_tree_at(root.as_fd(), OsStr::new("f")).expect("remove");
+        assert!(!dir.path().join("f").exists());
     }
 }
