@@ -146,8 +146,10 @@ and port gets its route `setu-site-<short>` → `127.0.0.1:<port>`
 (upsert: `PATCH /id/<id>` when present, else `POST
 …/servers/setu/routes`), plus `setu-panel` from `agent.toml`;
 `setu-site-*` routes whose site is unknown or has no domain are
-removed, except those of a site the state does not know whose tree is
-still under `/srv/setu/sites` (the state is what was lost: an unreadable
+removed, except those of a site whose routes the state does not know
+(no record, or a record marked `route_unknown`: made by an update or
+rollback, not by `SetRoute`/`RemoveRoute`) whose tree is still under
+`/srv/setu/sites` (the state is what was lost: an unreadable
 `state.json` is moved to `state.json.bad-<unix seconds>` at start and the
 agent runs empty, see OPERATIONS.md); routes Setu did not write are never
 touched. Site trees under

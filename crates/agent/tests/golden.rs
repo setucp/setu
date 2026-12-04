@@ -188,7 +188,9 @@ fn nftables_conf_is_golden_and_never_flushes_the_ruleset() {
 # or a `flush chain`, so the load is idempotent on a first boot and on
 # every re-run, and a reload keeps the elements of `site_own`: each
 # running site's `uid . port`, added by its unit's ExecStartPre and
-# deleted by its ExecStopPost.
+# deleted by its ExecStopPost. The output drop matches only a new
+# connection (SYN without ACK): a site's replies to a client whose
+# ephemeral port is in 20000-29999 must pass.
 add table inet setu
 add chain inet setu input { type filter hook input priority 0; policy accept; }
 flush chain inet setu input
@@ -197,7 +199,7 @@ add set inet setu site_own { typeof meta skuid . tcp dport; }
 add chain inet setu output { type filter hook output priority 0; policy accept; }
 flush chain inet setu output
 add rule inet setu output meta skuid . tcp dport @site_own accept
-add rule inet setu output oifname \"lo\" meta skuid 30000-39999 tcp dport 20000-29999 drop
+add rule inet setu output oifname \"lo\" meta skuid 30000-39999 tcp dport 20000-29999 tcp flags & (syn | ack) == syn drop
 "
     );
     let rules: Vec<&str> = NFT_CONF
@@ -212,11 +214,12 @@ add rule inet setu output oifname \"lo\" meta skuid 30000-39999 tcp dport 20000-
             "{l}"
         );
     }
-    // The drop is limited to loopback and the site uid / port ranges,
+    // The drop is limited to loopback, the site uid / port ranges and
+    // new connections (a reply to a client port in the range passes),
     // and comes after the per-site allow.
     let allow = rules.iter().position(|l| l.contains("@site_own accept"));
     let drop = rules.iter().position(|l| {
-        l.contains("oifname \"lo\" meta skuid 30000-39999 tcp dport 20000-29999 drop")
+        l.contains("oifname \"lo\" meta skuid 30000-39999 tcp dport 20000-29999 tcp flags & (syn | ack) == syn drop")
     });
     assert!(
         matches!((allow, drop), (Some(a), Some(d)) if a < d),

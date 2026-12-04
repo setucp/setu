@@ -39,6 +39,7 @@ fn state_round_trips_and_caps_results() {
                 www_redirect: true,
                 aliases: vec![],
                 noindex: false,
+                route_unknown: false,
             }
         })
         .expect("site");

@@ -176,7 +176,9 @@ pub async fn fetch_verified_with(
 /// without it reqwest follows https to plain http, or to any host.
 fn redirect_policy(policy: DownloadPolicy) -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() >= MAX_REDIRECTS {
+        // reqwest has already pushed the current URL: `previous()` is 1 on
+        // the first redirect, so `>` follows exactly MAX_REDIRECTS hops.
+        if attempt.previous().len() > MAX_REDIRECTS {
             let hop = attempt.url().to_string();
             return attempt.error(DownloadError::Fetch(
                 hop,
@@ -200,6 +202,7 @@ fn refused_hop(e: &reqwest::Error) -> Option<DownloadError> {
                 DownloadError::PlainHttp(u) => DownloadError::PlainHttp(u.clone()),
                 DownloadError::BadUrl(u) => DownloadError::BadUrl(u.clone()),
                 DownloadError::Fetch(u, m) => DownloadError::Fetch(u.clone(), m.clone()),
+                // Unreachable: the policy only refuses with the three above.
                 other => DownloadError::Fetch(String::new(), other.to_string()),
             });
         }
@@ -539,10 +542,11 @@ mod tests {
         assert!(no_parts(dir.path()));
     }
 
-    /// A body over the cap is refused, by its length header or while it
-    /// streams, and nothing is kept (S-L1).
+    /// A body over the cap is refused, by its length header (before the
+    /// part file exists) or while it streams (S-L1). The part file of a
+    /// failed stream is removed by `fetch_verified_with`, tested above.
     #[tokio::test]
-    async fn download_over_the_cap_keeps_nothing() {
+    async fn download_over_the_cap_is_refused() {
         let body = vec![1u8; 4096];
         let base = serve_redirects(body.clone(), 8192).await;
         let dir = tempfile::tempdir().expect("tempdir");

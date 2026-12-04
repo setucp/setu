@@ -1243,19 +1243,33 @@ async fn a_moved_alias_goes_live_for_the_new_site_when_the_old_one_lets_go() {
 
 #[tokio::test]
 async fn health_does_not_follow_a_redirect() {
-    // A site that redirects the probe elsewhere (another site's port)
-    // fails its health check instead of passing on the target's answer.
-    let app = axum::Router::new()
-        .route(
-            "/healthz",
-            axum::routing::get(|| async {
+    // A site that redirects the probe at another port (a neighbour) is
+    // answered by its own 3xx, which counts as up; the target never gets
+    // a request (S-L7).
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = hits.clone();
+    let target = axum::Router::new().fallback(move || {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async { "neighbour" }
+    });
+    let tl = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind target");
+    let tport = tl.local_addr().expect("addr").port();
+    tokio::spawn(async move { axum::serve(tl, target).await.expect("serve") });
+    let location = format!("http://127.0.0.1:{tport}/readyz");
+    let app = axum::Router::new().route(
+        "/healthz",
+        axum::routing::get(move || {
+            let l = location.clone();
+            async move {
                 (
                     axum::http::StatusCode::FOUND,
-                    [(axum::http::header::LOCATION, "/elsewhere")],
+                    [(axum::http::header::LOCATION, l)],
                 )
-            }),
-        )
-        .route("/elsewhere", axum::routing::get(|| async { "ok" }));
+            }
+        }),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
@@ -1268,7 +1282,11 @@ async fn health_does_not_follow_a_redirect() {
     let mut site = test_site("01jredirect00000000000001", port);
     site.startup_grace_s = 1;
     let out = setu_agent::execute("cmd-1", &Command::Health { site }, &rt).await;
-    assert!(!out.ok, "a redirect must not pass: {:?}", out.output);
-    let err = out.error.unwrap_or_default();
-    assert!(err.contains("302"), "{err}");
+    assert!(out.ok, "a 3xx is an answer: {:?}", out.error);
+    assert_eq!(out.output, serde_json::json!({"http": 302}));
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the redirect target got a request"
+    );
 }

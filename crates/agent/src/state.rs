@@ -51,6 +51,12 @@ pub struct SiteRecord {
     pub version: String,
     #[serde(default)]
     pub db: Option<String>,
+    /// The record was made by a command other than `SiteCreate`/
+    /// `SetRoute` for a site the state did not know (after a lost
+    /// `state.json`, S-L11): its routes are not known, so reconcile keeps
+    /// them while the tree is on disk. Cleared by `SetRoute`/`RemoveRoute`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub route_unknown: bool,
 }
 
 impl std::fmt::Debug for SiteRecord {
@@ -70,6 +76,7 @@ impl std::fmt::Debug for SiteRecord {
             .field("noindex", &self.noindex)
             .field("version", &self.version)
             .field("db", &self.db)
+            .field("route_unknown", &self.route_unknown)
             .finish()
     }
 }
@@ -255,22 +262,27 @@ fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 /// The files [`StateStore::open`] set aside next to `path`
-/// (`<path>.bad-*`), sorted; empty when the directory cannot be read.
-pub fn set_aside_files(path: &Path) -> Vec<PathBuf> {
+/// (`<path>.bad-*`), sorted; empty when the directory does not exist,
+/// an error when it cannot be read.
+pub fn set_aside_files(path: &Path) -> std::io::Result<Vec<PathBuf>> {
+    use std::os::unix::ffi::OsStrExt;
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let prefix = format!("{}.bad-", name.to_string_lossy());
-    let mut out: Vec<PathBuf> = std::fs::read_dir(dir)
-        .map(|rd| {
-            rd.filter_map(Result::ok)
-                .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
-                .map(|e| e.path())
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut prefix = name.as_bytes().to_vec();
+    prefix.extend_from_slice(b".bad-");
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut out: Vec<PathBuf> = rd
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().as_bytes().starts_with(&prefix))
+        .map(|e| e.path())
+        .collect();
     out.sort();
-    out
+    Ok(out)
 }
 
 /// The in-process owner of `state.json`.
@@ -335,13 +347,23 @@ impl StateStore {
         Ok(out)
     }
 
-    /// Update one site's record (created when absent).
+    /// Update one site's record. One created here starts with
+    /// `route_unknown` set (the command that knows the routes clears it).
     pub fn update_site(
         &self,
         short: &str,
         f: impl FnOnce(&mut SiteRecord),
     ) -> Result<(), StateError> {
-        self.update(|st| f(st.sites.entry(short.to_string()).or_default()))
+        self.update(|st| {
+            let rec = st
+                .sites
+                .entry(short.to_string())
+                .or_insert_with(|| SiteRecord {
+                    route_unknown: true,
+                    ..SiteRecord::default()
+                });
+            f(rec);
+        })
     }
 
     /// Forget one site.

@@ -16,6 +16,7 @@ fn record(domain: Option<&str>, port: u16) -> SiteRecord {
         www_redirect: true,
         aliases: vec![],
         noindex: false,
+        route_unknown: false,
     }
 }
 
@@ -389,6 +390,53 @@ async fn reconcile_from_a_lost_state_keeps_the_routes_of_sites_on_disk() {
             route(&routes, "setu-site-zzzzzzzz").is_none(),
             "no tree: removed"
         );
+    }
+
+    // An update job (WriteUnit, SwitchVersion) records `aaaaaaaa`'s port
+    // and version but not its routes: they still stay (cb52937 F1).
+    store
+        .update_site("aaaaaaaa", |r| r.port = 20001)
+        .expect("port");
+    store
+        .update_site("aaaaaaaa", |r| r.version = "0.2.0".into())
+        .expect("version");
+    let state = store.snapshot();
+    assert!(state.sites["aaaaaaaa"].route_unknown);
+    setu_agent::reconcile::run(
+        &state,
+        &config,
+        &FakeHelper::new(),
+        &caddy,
+        &FakePostgres::new(),
+    )
+    .await
+    .expect("reconcile");
+    let routes = caddy.admin().routes();
+    for id in ["setu-site-aaaaaaaa", "setu-site-aaaaaaaa-www"] {
+        assert!(route(&routes, id).is_some(), "{id} kept after an update");
+    }
+    // RemoveRoute's record change: the routes are known (none) now, so a
+    // route left behind goes.
+    store
+        .update_site("aaaaaaaa", |r| {
+            r.domain = None;
+            r.route_unknown = false;
+        })
+        .expect("known");
+    for _ in 0..2 {
+        setu_agent::reconcile::run(
+            &store.snapshot(),
+            &config,
+            &FakeHelper::new(),
+            &caddy,
+            &FakePostgres::new(),
+        )
+        .await
+        .expect("reconcile");
+        let routes = caddy.admin().routes();
+        for id in ["setu-site-aaaaaaaa", "setu-site-aaaaaaaa-www"] {
+            assert!(route(&routes, id).is_none(), "{id} removed once known");
+        }
     }
 }
 

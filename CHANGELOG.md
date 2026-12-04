@@ -30,9 +30,12 @@ matching the tag.
   (300 s) of the new table loading every site reaches its own port
   again without a restart. `site-remove` deletes the user's elements
   itself, so a failed stop cannot leave one for the next site given that
-  uid. The drop is TCP only. The health probe no longer follows redirects
-  (S-L7): a site could point the agent, which may reach every site
-  port, at a neighbour.
+  uid. The drop is TCP only and matches only new connections, so a
+  site's replies to a client port in 20000–29999 pass. The health probe
+  no longer follows redirects (S-L7): a site could point the agent,
+  which may reach every site port, at a neighbour. A 3xx answer now
+  counts as healthy without being followed (before, the probe followed
+  it and judged the target's answer).
 - **A restore no longer runs a site's database dump as the Postgres
   superuser (S-H1, high).** `pg_restore` ran as `postgres` with
   `--role=site_<short>`; a function in the site's own dump (a `CHECK`, a
@@ -124,7 +127,9 @@ matching the tag.
   reconcile removed every site route, then the next save wrote the empty
   state over the old file. The file is now moved aside to
   `state.json.bad-<unix seconds>` and kept, reconcile keeps the routes of
-  any site whose tree is still under `/srv/setu/sites`, and
+  any site whose tree is still under `/srv/setu/sites` (also after an
+  update or rollback of that site, until a domain change records its
+  routes again), and
   `setu agent doctor` warns (`state-set-aside`) while such a file exists.
   Repair it as in OPERATIONS.md ("An unreadable agent state file").
 

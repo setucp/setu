@@ -170,7 +170,16 @@ fn distro_check(probe: &dyn Probe) -> (bool, String) {
 /// The `state-set-aside` row: no `state.json.bad-*` beside `state_path`
 /// (an unreadable `state.json` found at a start is moved there, S-L11).
 fn state_set_aside(state_path: &Path) -> (bool, String) {
-    let aside = crate::state::set_aside_files(state_path);
+    let aside = match crate::state::set_aside_files(state_path) {
+        Ok(aside) => aside,
+        Err(e) => {
+            let dir = state_path.parent().unwrap_or(state_path);
+            return (
+                false,
+                format!("cannot read the directory {}: {e}", dir.display()),
+            );
+        }
+    };
     if aside.is_empty() {
         return (true, "no unreadable state.json was set aside".to_string());
     }

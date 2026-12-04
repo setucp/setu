@@ -1,5 +1,6 @@
 //! `site-remove {}`: stop, delete the user's `site_own` firewall
-//! elements, remove the drop-in, `rm -rf` the site tree, then `userdel`. Idempotent: every missing piece is fine. The user goes
+//! elements, remove the drop-in, `rm -rf` the site tree, then `userdel`.
+//! Idempotent: every missing piece is fine. The user goes
 //! last (S-L15): a removal that fails leaves a site that still owns its
 //! files and can be retried, never files under a freed uid that a later
 //! site could be given.

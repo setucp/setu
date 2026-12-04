@@ -628,7 +628,8 @@ t_agent_exit_mid_provision_recovers() {
 }
 
 t_delete_site() {
-  local short=$HELLO_SHORT r j st code
+  local short=$HELLO_SHORT r j st code uid
+  uid=$(cx id -u "setu-site-$short") || { why "no user setu-site-$short before the delete"; return 1; }
   r=$(echo '{}' | api DELETE "/sites/$HELLO_ID")
   j=$(echo "$r" | jq -r '.job.id // empty')
   LAST_JOBS=$j
@@ -644,6 +645,11 @@ t_delete_site() {
   if cx test -e "/etc/systemd/system/setu-site@$short.service.d"; then why "unit drop-in remains"; return 1; fi
   if cx systemctl status "setu-site@$short.service" >/dev/null 2>&1; then why "systemctl status still succeeds"; return 1; fi
   if cx id "setu-site-$short" >/dev/null 2>&1; then why "user setu-site-$short remains"; return 1; fi
+  # site-remove deleted the uid's firewall elements itself (nft_del_uid).
+  if cx nft -n list set inet setu site_own | grep -Eq "(^|[^0-9])$uid \. "; then
+    why "site_own still holds an element of uid $uid"
+    return 1
+  fi
   if cx sudo -u postgres psql -X -lqt | cut -d'|' -f1 | grep -qw "site_$short"; then
     why "database site_$short remains"
     return 1
@@ -758,6 +764,22 @@ t_sites_cannot_reach_each_other() {
   line_ok "$two" ExecStartPre || { why "ExecStartPre nft line did not succeed: $(cx systemctl show -p ExecStartPre --value "setu-site@$two.service")"; return 1; }
   own_has "$tp" || { why "site_own lacks $tp after the unit started"; return 1; }
   wait_for 30 reaches_own "$two" "$tp" || { why "two.test cannot reach its own port $tp after a restart"; return 1; }
+
+  # Reload: the shipped file loaded again keeps every element (8871d8f Opus F1).
+  cx systemctl restart setu-nftables.service || { why "setu-nftables reload failed"; return 1; }
+  own_has "$tp" || { why "site_own lost $tp on a reload of the table"; return 1; }
+  # Upgrade: the pre-0.1.11 table, then the shipped file, then a reload with an
+  # element, on a scratch copy (table inet setuup) so the live table is untouched.
+  local up
+  up=$(cx sed -E 's/inet setu( |$)/inet setuup\1/' /etc/setu/nftables.conf) || { why "cannot read nftables.conf"; return 1; }
+  printf 'table inet setuup {\n\tchain input {\n\t\ttype filter hook input priority 0; policy accept;\n\t\tiifname != "lo" tcp dport 20000-29999 drop\n\t}\n}\n' |
+    docker exec -i "$CTN" nft -f - || { why "old-format table did not load"; return 1; }
+  echo "$up" | docker exec -i "$CTN" nft -f - || { why "shipped file did not load over the old table"; return 1; }
+  cx nft add element inet setuup site_own '{ 39999 . 29999 }' || { why "cannot add to the upgraded set"; return 1; }
+  echo "$up" | docker exec -i "$CTN" nft -f - || { why "shipped file did not reload"; return 1; }
+  cx nft list set inet setuup site_own | grep -q '39999 \. 29999' || { why "the upgraded set lost its element on a reload"; return 1; }
+  note "  nft $(cx nft --version | awk '{print $2}'), kernel $(cx uname -r)"
+  cx nft delete table inet setuup || { why "cannot delete the scratch table"; return 1; }
 }
 
 t_reconcile_repairs_lost_autosave() {

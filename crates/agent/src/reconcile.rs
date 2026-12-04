@@ -111,12 +111,21 @@ where
         if !id.starts_with("setu-site-") || wanted.contains(&id) {
             continue;
         }
-        // A site the state does not know but whose tree is still on
+        // A site the state does not know (or whose record a later
+        // command made without its routes) but whose tree is still on
         // disk: the state is the record that is missing (a lost or
         // corrupt `state.json`, S-L11), not the site, so its routes stay.
         if let Some(short) = route_site(&id) {
-            if !state.sites.contains_key(short) && sites_on_disk.iter().any(|s| s == short) {
-                tracing::warn!(route = %id, "reconcile: route of a site not in state kept (its tree exists)");
+            let unknown = state.sites.get(short).is_none_or(|r| r.route_unknown);
+            if unknown && sites_on_disk.iter().any(|s| s == short) {
+                // Once per agent start at warn; every pass repeats it.
+                static WARNED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::debug!(route = %id, "reconcile: route of a site whose routes are not in state kept");
+                } else {
+                    tracing::warn!(route = %id, "reconcile: route of a site whose routes are not in state kept (its tree exists; later ones at debug)");
+                }
                 continue;
             }
         }

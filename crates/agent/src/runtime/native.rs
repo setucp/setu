@@ -35,6 +35,11 @@ pub struct NativeRuntime<H, P, C> {
     /// Serialises route writes (`SetRoute`/`RemoveRoute`) against a
     /// reconcile pass, so a reconcile never resurrects a removed route.
     routes: Arc<tokio::sync::Mutex<()>>,
+    /// Serialises the reconcile pass's `own-port` against `site-remove`
+    /// and unit start/stop/restart: an `own-port` add that lands after a
+    /// stop's ExecStopPost (and a remove's own delete) would leave a
+    /// `uid . port` element nothing deletes (988fe6b review F1).
+    site_ops: Arc<tokio::sync::Mutex<()>>,
     journalctl: PathBuf,
 }
 
@@ -48,6 +53,7 @@ impl<H, P, C> NativeRuntime<H, P, C> {
             state: Arc::new(StateStore::open(&config.state_path)),
             config,
             routes: Arc::new(tokio::sync::Mutex::new(())),
+            site_ops: Arc::new(tokio::sync::Mutex::new(())),
             journalctl: PathBuf::from("journalctl"),
         }
     }
@@ -139,6 +145,11 @@ impl<H: Helper, P, C> NativeRuntime<H, P, C> {
                 tracing::debug!(site = %short, "own-port: no port recorded yet");
                 continue;
             }
+            let _ops = self.site_ops.lock().await;
+            // Removed while this pass waited for the lock: nothing to own.
+            if !self.state.snapshot().sites.contains_key(short) {
+                continue;
+            }
             match self
                 .call(Verb::OwnPort, short, json!({ "port": rec.port }))
                 .await
@@ -156,6 +167,8 @@ impl<H: Helper, P, C> NativeRuntime<H, P, C> {
         let short = spec_short(site)?;
         self.call(Verb::SiteCreate, &short, json!({ "dirs": site.dirs }))
             .await?;
+        // `route_unknown` stays as created: its `SetRoute` clears it (a
+        // new site has no route to keep before that).
         self.update_state(&short, |e| e.port = site.port)
     }
 
@@ -221,6 +234,12 @@ impl<H: Helper, P, C> NativeRuntime<H, P, C> {
     }
 
     async fn unit(&self, short: &str, op: &str) -> anyhow::Result<serde_json::Value> {
+        // `show` changes nothing: it never waits behind a stop.
+        let _ops = if op == "show" {
+            None
+        } else {
+            Some(self.site_ops.lock().await)
+        };
         self.call(Verb::Unit, short, json!({ "op": op })).await
     }
 
@@ -277,6 +296,9 @@ impl<H: Helper, P, C> NativeRuntime<H, P, C> {
     /// Helper `site-remove` (stop, drop-in, user, tree), then forget the
     /// site. The database goes with the separate `DropDatabase` command.
     pub async fn remove_inner(&self, short: &str) -> anyhow::Result<()> {
+        // Held until the site is out of the state, so a waiting own-port
+        // pass sees it gone.
+        let _ops = self.site_ops.lock().await;
         self.call(Verb::SiteRemove, short, json!({})).await?;
         self.state
             .remove_site(short)
@@ -333,7 +355,8 @@ impl<H: Helper, P, C> NativeRuntime<H, P, C> {
             .map(|_| ())
     }
 
-    /// Poll `http://127.0.0.1:<port><health>` until 2xx or the spec's
+    /// Poll `http://127.0.0.1:<port><health>` until 2xx or 3xx (not
+    /// followed) or the spec's
     /// `startup_grace_s` (at least 1 s) passes.
     pub async fn health_inner(&self, site: &SiteSpec) -> anyhow::Result<u16> {
         spec_short(site)?;
@@ -355,7 +378,9 @@ impl<H: Helper, P, C> NativeRuntime<H, P, C> {
                 .send()
                 .await
             {
-                Ok(resp) if resp.status().is_success() => {
+                // A 3xx is an answer (a health path may redirect to a
+                // login page); it is never followed (S-L7).
+                Ok(resp) if resp.status().is_success() || resp.status().is_redirection() => {
                     return Ok(resp.status().as_u16());
                 }
                 Ok(resp) if tokio::time::Instant::now() >= deadline => {

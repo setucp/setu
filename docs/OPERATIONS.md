@@ -301,12 +301,17 @@ the agent with a token the control plane no longer accepted.
 
 `/var/lib/setu/state.json` is the agent's record of each site's port,
 domain, aliases and basic auth. When it cannot be read or parsed at a
-start (a disk error, a hand edit, a field an older agent does not know)
-the agent moves it to `state.json.bad-<unix seconds>`, logs it and starts
-with an empty state. Sites keep running and Caddy keeps their routes
-(reconcile removes no route of a site whose tree is under
-`/srv/setu/sites`), but the agent no longer repairs those routes, and
-`setu agent doctor` shows `state-set-aside` as a warning.
+start (a disk error, a hand edit, a field whose type changed or a value
+an older agent does not know, such as a new alias mode) the agent moves
+it to `state.json.bad-<unix seconds>`, logs it and starts with an empty
+state. Sites keep running and Caddy keeps their routes: reconcile removes
+no route of a site whose tree is under `/srv/setu/sites` until a domain
+change (`SetRoute` or `RemoveRoute`) records that site's routes again; an
+update or rollback in the meantime keeps them too. The agent no longer
+repairs those routes, and `setu agent doctor` shows `state-set-aside` as
+a warning. Put the file back before changing domains: until then a new
+`www.` redirect or alias is checked only against the sites the agent
+knows, so it may claim a name a kept route of another site still serves.
 
 To put it back:
 

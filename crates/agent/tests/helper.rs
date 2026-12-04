@@ -293,6 +293,55 @@ fn own_port_brings_an_old_dropin_to_the_template_once() {
 }
 
 #[test]
+fn own_port_deletes_the_element_when_the_unit_stopped_meanwhile() {
+    let t = setup();
+    t.users.set(S, 30007, 30007);
+    let path = dropin_path(&t);
+    std::fs::create_dir_all(path.parent().expect("dir")).expect("mkdir");
+    std::fs::write(&path, include_str!("golden/dropin-abcd1234.conf")).expect("dropin");
+    t.units.set_active(&format!("setu-site@{S}.service"), true);
+    // The unit stops right after the helper read `is_active`: its
+    // ExecStopPost already ran, so the helper deletes the element itself.
+    t.units.stop_on_add(true);
+    let out = t
+        .run(Verb::OwnPort, S, json!({"port": 20001}))
+        .expect("own-port");
+    assert_eq!(out, json!({"changed": false, "added": false}));
+    let calls = t.units.calls();
+    let add = calls.iter().position(|c| c == "nft add 30007 . 20001");
+    let del = calls.iter().position(|c| c == "nft del 30007");
+    assert!(add.is_some() && del > add, "{calls:?}");
+}
+
+#[test]
+fn own_port_adds_the_dropin_element_and_refuses_another_uid() {
+    let t = setup();
+    t.users.set(S, 30007, 30007);
+    let path = dropin_path(&t);
+    std::fs::create_dir_all(path.parent().expect("dir")).expect("mkdir");
+    std::fs::write(&path, include_str!("golden/dropin-abcd1234.conf")).expect("dropin");
+    t.units.set_active(&format!("setu-site@{S}.service"), true);
+    // The drop-in's element wins over a different input port: that is
+    // the element its ExecStopPost deletes.
+    let out = t
+        .run(Verb::OwnPort, S, json!({"port": 20009}))
+        .expect("own-port");
+    assert_eq!(out, json!({"changed": false, "added": true}));
+    let calls = t.units.calls();
+    assert!(
+        calls.contains(&"nft add 30007 . 20001".to_string()),
+        "{calls:?}"
+    );
+    assert!(!calls.iter().any(|c| c.contains("20009")), "{calls:?}");
+
+    t.users.set(S, 30008, 30008);
+    let err = t
+        .run(Verb::OwnPort, S, json!({"port": 20001}))
+        .expect_err("another uid");
+    assert!(err.to_string().contains("uid 30007"), "{err}");
+}
+
+#[test]
 fn own_port_without_a_dropin_writes_nothing() {
     let t = setup();
     t.users.set(S, 30007, 30007);

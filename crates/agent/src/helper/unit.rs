@@ -287,7 +287,19 @@ pub fn own_port(
     };
     let text = String::from_utf8(bytes)
         .map_err(|_| HelperError::Refused(format!("{DROPIN_NAME} is not UTF-8")))?;
-    let own = own_element(uid, input.port);
+    // The element the unit's own lines add and delete: from the drop-in
+    // when it has them (an element ExecStopPost never deletes must not be
+    // added), else the input port, written now.
+    let port = match dropin_own(&text) {
+        Some((u, p)) if u == uid => p,
+        Some((u, _)) => {
+            return Err(HelperError::Refused(format!(
+                "{DROPIN_NAME} names uid {u}, the site user is {uid}"
+            )))
+        }
+        None => input.port,
+    };
+    let own = own_element(uid, port);
     let changed = if text
         .lines()
         .any(|l| l.starts_with("ExecStartPre=-+/usr/sbin/nft "))
@@ -327,11 +339,29 @@ pub fn own_port(
         ctx.units.daemon_reload()?;
         true
     };
-    let active = ctx.units.is_active(&unit_name(short))?;
-    if active {
-        ctx.units.nft_add_own(uid, input.port)?;
+    let unit = unit_name(short);
+    let mut added = ctx.units.is_active(&unit)?;
+    if added {
+        ctx.units.nft_add_own(uid, port)?;
+        // The unit may have stopped between the check and the add, after
+        // its ExecStopPost ran: nothing would delete the element then, and
+        // the next site given this uid could reach the port.
+        if !ctx.units.is_active(&unit)? {
+            ctx.units.nft_del_uid(uid)?;
+            added = false;
+        }
     }
-    Ok(json!({ "changed": changed, "added": active }))
+    Ok(json!({ "changed": changed, "added": added }))
+}
+
+/// `(uid, port)` of the drop-in's `ExecStartPre` `site_own` line, if any.
+fn dropin_own(text: &str) -> Option<(u32, u16)> {
+    const PREFIX: &str = "ExecStartPre=-+/usr/sbin/nft add element inet setu site_own { ";
+    text.lines().find_map(|l| {
+        let rest = l.strip_prefix(PREFIX)?.strip_suffix(" }")?;
+        let (u, p) = rest.split_once(" . ")?;
+        Some((u.trim().parse().ok()?, p.trim().parse().ok()?))
+    })
 }
 
 pub fn unit_op(
@@ -476,8 +506,12 @@ impl Systemctl for RealSystemctl {
     fn nft_del_uid(&self, uid: u32) -> Result<usize, HelperError> {
         let listed = match nft(&["-j", "-n", "list", "set", "inet", "setu", "site_own"]) {
             Ok(text) => text,
-            // No table or set (never installed, or not loaded yet): no element.
-            Err(HelperError::Command(_, e)) if e.contains("No such file or directory") => {
+            // No table or set (never installed, or not loaded yet): no
+            // element. Only a `list` nft ran and answered so; a failed
+            // spawn of nft itself (named plain `nft`) is an error.
+            Err(HelperError::Command(cmd, e))
+                if cmd.starts_with("nft -j") && e.contains("No such file or directory") =>
+            {
                 return Ok(0)
             }
             Err(e) => return Err(e),
@@ -555,6 +589,7 @@ pub fn own_ports_of(listed: &str, uid: u32) -> Result<Vec<u16>, HelperError> {
 struct FakeInner {
     active: std::collections::BTreeSet<String>,
     fail_stop: bool,
+    stop_on_add: bool,
     calls: Vec<String>,
     reloads: usize,
 }
@@ -591,6 +626,12 @@ impl FakeSystemctl {
     /// Every later `stop` fails (and leaves the unit active).
     pub fn fail_stop(&self, fail: bool) {
         self.lock().fail_stop = fail;
+    }
+
+    /// The next `nft_add_own` stops every unit (a crash right after the
+    /// helper read `is_active`).
+    pub fn stop_on_add(&self, stop: bool) {
+        self.lock().stop_on_add = stop;
     }
 
     pub fn reloads(&self) -> usize {
@@ -649,7 +690,11 @@ impl Systemctl for FakeSystemctl {
     }
 
     fn nft_add_own(&self, uid: u32, port: u16) -> Result<(), HelperError> {
-        self.lock().calls.push(format!("nft add {uid} . {port}"));
+        let mut inner = self.lock();
+        inner.calls.push(format!("nft add {uid} . {port}"));
+        if std::mem::take(&mut inner.stop_on_add) {
+            inner.active.clear();
+        }
         Ok(())
     }
 
