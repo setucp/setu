@@ -10,6 +10,15 @@ You should get an acknowledgement within three days. Fixes for the
 current minor release are published as a patch release with a security
 note in the changelog; reporters are credited unless they ask not to be.
 
+## What CI checks
+
+Every pull request runs `cargo deny` (advisories, licences, sources), an
+OSV scan of `Cargo.lock` and `ui/pnpm-lock.yaml` that fails on a new
+High or Critical finding, `pnpm audit` for the admin UI, and CodeQL for
+the TypeScript/JavaScript and workflow files. Every GitHub Action is
+pinned by full commit SHA. An accepted exception is written down with
+its reason and an expiry date in `deny.toml` or `osv-scanner.toml`.
+
 ## Supported versions
 
 | Version | Supported |
