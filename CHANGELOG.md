@@ -7,6 +7,13 @@ matching the tag.
 
 ### Security
 
+- **Release downloads check every redirect and stop at 2 GiB (S-L1,
+  low).** The agent checked only the first URL of a release download;
+  redirects were followed to plain http or to any host. Each hop now
+  passes the same https-only (loopback http excepted, or `--insecure`)
+  check, at most 10 hops, and an archive over 2 GiB is refused by its
+  length or while it streams, so a broken server cannot fill
+  `/var/lib/setu/downloads`. The sha256 check was already in place.
 - **A site can no longer connect to another site's port (S-M2,
   medium).** The firewall only dropped site ports on other interfaces,
   so a site reached its neighbours on 127.0.0.1 past Caddy's basic auth
