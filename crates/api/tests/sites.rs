@@ -98,7 +98,7 @@ strategy = "replace"
 }
 
 fn unique(prefix: &str) -> String {
-    format!("{prefix}-{}", setu_common::new_id()[..8].to_lowercase())
+    format!("{prefix}-{}", setu_common::new_id()[18..].to_lowercase())
 }
 
 /// Publish a manifest through the API (also covers `app.publish` audit).
@@ -468,7 +468,6 @@ async fn update_site_409_while_job_running() {
             domain: format!("{}.example.com", unique("busy")),
             owner_email: "owner@example.com".to_string(),
             env_sealed: json!([]),
-            plan_memory_mb: 512,
         })
         .await
         .expect("create site");

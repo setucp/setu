@@ -5,6 +5,20 @@ matching the tag.
 
 ## Unreleased
 
+### Added
+
+- **A site's limits can be changed after it is created.** `GET` and
+  `PUT /sites/{id}/limits` read and set the site's plan and per-site
+  overrides (memory, CPU); the panel's site page has a form for
+  them that shows the room left on the server and warns when the new
+  memory is below the site's 24 h peak. A change runs a
+  `limits_update` job: the agent rewrites the unit's drop-in, and its
+  `daemon-reload` gives a running site the new memory and CPU at once,
+  without a restart (a stopped site takes them on its next start).
+  Editing a plan re-applies its limits to every site that follows it,
+  and the plan form says how many sites that is. Server capacity counts
+  each site's effective memory.
+
 ### Security
 
 - **Viewers no longer see operator emails or client IPs in the audit
@@ -95,27 +109,6 @@ matching the tag.
   which may reach every site port, at a neighbour. A 3xx answer now
   counts as healthy without being followed (before, the probe followed
   it and judged the target's answer).
-- **A restore no longer runs a site's database dump as the Postgres
-  superuser (S-H1, high).** `pg_restore` ran as `postgres` with
-  `--role=site_<short>`; a function in the site's own dump (a `CHECK`, a
-  domain or a generated column, run during `COPY`) could `RESET ROLE` and
-  act as the superuser of the Postgres every site on the server shares,
-  on any restore, including the automatic one after a failed update. It
-  now runs as `setu` and logs in over TCP as `setu_restore_<short>`, a
-  role made for that one restore (random password in a 0600 password
-  file) whose only privilege is membership in the site role, and dropped
-  after (locked first, so a role that cannot be dropped cannot log in).
-  Grants in a dump are no longer restored (`--no-privileges`).
-  The sudoers rule no longer allows `pg_restore` as `postgres`; `setu
-  upgrade` does not rewrite `/etc/sudoers.d/setu`, so run `setu agent
-  install-system` once to drop the old line (it gives nothing `psql` as
-  `postgres` does not). The manual restore in OPERATIONS.md follows the
-  same pattern and keeps the password off every command line.
-- **A dump with an object only a superuser can create no longer
-  restores** (an extension that is not trusted and was installed by
-  hand, an event trigger, a subscription): `pg_restore` fails after the
-  database was replaced, also in the automatic restore after a failed
-  update. OPERATIONS.md ("Restore") has the manual way out.
 - **Every superuser script resets what a site set on its database**
   (review of S-H1): after the `search_path` pin it runs `SET ROLE NONE`
   (`RESET ROLE` would go back to a role the database's settings name) and
@@ -148,7 +141,7 @@ matching the tag.
   the server's command queue and 600-polls-a-minute budget with job
   steps; enough of them made every `stop`, `switch_version` or `restore`
   on that server time out. Job commands are now delivered before
-  read-only ones (migration 0009 adds `agent_commands.read_only`); an
+  read-only ones (migration 0010 adds `agent_commands.read_only`); an
   agent poll that delivers a command no longer counts against the limit
   (only polls of an empty queue do); log fetches and certificate checks
   expire after 15 s instead of 2 minutes; and `GET
@@ -191,6 +184,41 @@ matching the tag.
   routes again), and
   `setu agent doctor` warns (`state-set-aside`) while such a file exists.
   Repair it as in OPERATIONS.md ("An unreadable agent state file").
+
+## 0.1.9 — 2026-12-01
+
+0.1.8 was never tagged or released; this release follows 0.1.7.
+
+### Security
+
+- **A restore no longer runs a site's database dump as the Postgres
+  superuser (S-H1, high).** `pg_restore` ran as `postgres` with
+  `--role=site_<short>`; a function in the site's own dump (a `CHECK`, a
+  domain or a generated column, run during `COPY`) could `RESET ROLE` and
+  act as the superuser of the Postgres every site on the server shares,
+  on any restore, including the automatic one after a failed update. It
+  now runs as `setu` and logs in over TCP as `setu_restore_<short>`, a
+  role made for that one restore (random password in a 0600 password
+  file) whose only privilege is membership in the site role, and dropped
+  after (locked first, so a role that cannot be dropped cannot log in).
+  Grants in a dump are no longer restored (`--no-privileges`).
+  The sudoers rule no longer allows `pg_restore` as `postgres`; `setu
+  upgrade` does not rewrite `/etc/sudoers.d/setu`, so run `setu agent
+  install-system` once on each server to drop the old line (it gives
+  nothing `psql` as `postgres` does not), with the server's own flags:
+  `--tls internal` where it uses Caddy's internal CA (a run without it
+  switches the server to ACME certificates), and on the control plane
+  `--panel-host`/`--upstream` as at install
+  ([OPERATIONS.md](docs/OPERATIONS.md#changing-the-tls-mode-or-the-panel-host)).
+  The manual restore in OPERATIONS.md follows the same pattern and keeps
+  the password off every command line.
+- **A dump with an object only a superuser can create no longer
+  restores** (an extension that is not trusted and was installed by
+  hand, an event trigger, a subscription): `pg_restore` fails after the
+  database was replaced, also in the automatic restore after a failed
+  update. OPERATIONS.md ("Restore") has the manual way out.
+
+### Fixed
 
 - **The sites list no longer hangs on a large metrics history.** The
   latest-metrics lookup read every sample of every listed site (8-10 s

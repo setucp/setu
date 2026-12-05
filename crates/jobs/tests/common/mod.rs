@@ -159,7 +159,6 @@ pub async fn setup(manifest_src: &str) -> (setu_testkit::TestDb, Fx) {
             domain: "hello.example.com".to_string(),
             owner_email: "owner@example.com".to_string(),
             env_sealed: json!([]),
-            plan_memory_mb: i64::from(plan.memory_mb),
         },
     )
     .await;
@@ -211,7 +210,6 @@ pub fn ctx_with_logs(db: Db, agent: &FakeAgent) -> (JobCtx, Arc<Mutex<Vec<String
 /// same server.
 pub async fn add_site(db: &Db, like: &str, domain: &str) -> String {
     let base = db.sites().get(like).await.unwrap();
-    let plan = db.plans().get(&base.plan_id).await.unwrap();
     create_site(
         db,
         &NewSite {
@@ -223,7 +221,6 @@ pub async fn add_site(db: &Db, like: &str, domain: &str) -> String {
             domain: domain.to_string(),
             owner_email: "owner@example.com".to_string(),
             env_sealed: json!([]),
-            plan_memory_mb: i64::from(plan.memory_mb),
         },
     )
     .await

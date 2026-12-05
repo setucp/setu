@@ -20,6 +20,14 @@ import {
 
 const detail = {
   ...siteFixture(),
+  limits: {
+    plan_id: "plan1",
+    memory_mb: 512,
+    cpu_percent: 100,
+    disk_mb: 5120,
+    memory_override: null,
+    cpu_override: null,
+  },
   metrics: {
     at: "2026-10-09T00:00:00Z",
     cpu_seconds: 12.5,
