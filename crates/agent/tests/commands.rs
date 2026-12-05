@@ -979,9 +979,11 @@ fn fetch_logs() -> Command {
 
 #[tokio::test]
 async fn fetch_logs_survives_a_chatty_stderr() {
-    // 64 KiB of warnings before the entries: stderr is drained past the
+    // 1 MiB of warnings before the entries: stderr is drained past the
     // 4 KiB kept, so journalctl is not killed by SIGPIPE (review of
-    // 5f05934, finding 2).
+    // 5f05934, finding 2). Far past a pipe's 64 KiB, so the script must
+    // block and write again after the 4 KiB are read; with 64 KiB every
+    // write fit the pipe and the test passed without the drain.
     let dir = tempfile::tempdir().expect("tempdir");
     let bin = tempfile::tempdir().expect("bindir");
     let warn = "w".repeat(1023);
@@ -989,7 +991,7 @@ async fn fetch_logs_survives_a_chatty_stderr() {
         dir.path(),
         bin.path(),
         &format!(
-            "set -e\ni=0\nwhile [ $i -lt 64 ]; do echo '{warn}' >&2; i=$((i+1)); done\n\
+            "set -e\ni=0\nwhile [ $i -lt 1024 ]; do echo '{warn}' >&2; i=$((i+1)); done\n\
              echo '{{\"__CURSOR\":\"c1\",\"MESSAGE\":\"one\"}}'\n"
         ),
     );

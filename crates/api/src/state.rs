@@ -41,8 +41,11 @@ const MAX_AGENT_POLLS: usize = 600;
 /// most 12/min; 30/min leaves room for a restart and binds a token holder.
 const MAX_AGENT_HEARTBEATS: usize = 30;
 /// Result ceiling per server on `POST /agent/v1/commands/{id}/result`
-/// (S-L13). A result answers a delivered command, and deliveries are
-/// bounded by the poll limit, so the same 600/min.
+/// (S-L13). A result answers a delivered command. Deliveries are not
+/// counted against the poll limit (a poll that delivers is forgiven); what
+/// bounds them is the stream caps in `streams.rs` (8 streams per server,
+/// one `fetch_logs` each per 2 s: at most 240/min) plus job commands, so
+/// 600/min stays well clear. Raise this with those caps, not past them.
 const MAX_AGENT_RESULTS: usize = 600;
 const AGENT_RATE_WINDOW: Duration = Duration::from_secs(60);
 /// Hard cap on tracked servers, same eviction policy as the login table.
@@ -76,6 +79,7 @@ pub struct AppState {
     agent_heartbeats: Arc<tokio::sync::Mutex<HashMap<String, Vec<Instant>>>>,
     agent_heartbeat_limit: usize,
     agent_results: Arc<tokio::sync::Mutex<HashMap<String, Vec<Instant>>>>,
+    agent_result_limit: usize,
 }
 
 #[allow(clippy::missing_fields_in_debug)] // reviewed: kept as-is (R150)
@@ -120,6 +124,7 @@ impl AppState {
             agent_heartbeats: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             agent_heartbeat_limit: MAX_AGENT_HEARTBEATS,
             agent_results: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            agent_result_limit: MAX_AGENT_RESULTS,
         }
     }
 
@@ -135,6 +140,13 @@ impl AppState {
     #[must_use]
     pub fn with_agent_heartbeat_limit(mut self, limit: usize) -> Self {
         self.agent_heartbeat_limit = limit;
+        self
+    }
+
+    /// Override the per-server command-result ceiling (tests).
+    #[must_use]
+    pub fn with_agent_result_limit(mut self, limit: usize) -> Self {
+        self.agent_result_limit = limit;
         self
     }
 
@@ -272,12 +284,12 @@ impl AppState {
         .await
     }
 
-    /// Count one command result for the server: 429 past
-    /// [`MAX_AGENT_RESULTS`] per [`AGENT_RATE_WINDOW`] (S-L13).
+    /// Count one command result for the server: 429 past the result
+    /// limit (default [`MAX_AGENT_RESULTS`]) per [`AGENT_RATE_WINDOW`] (S-L13).
     pub async fn check_agent_result_rate(&self, server_id: &str) -> Result<(), AppError> {
         count_agent_hit(
             &self.agent_results,
-            MAX_AGENT_RESULTS,
+            self.agent_result_limit,
             server_id,
             "too many command results; back off and retry",
         )

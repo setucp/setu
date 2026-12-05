@@ -32,7 +32,7 @@ pub const MAX_RAW_BYTES: usize = 8 * MAX_PAGE_BYTES;
 
 /// The line shown for a message journalctl wrote as `null` (4,096 bytes
 /// or more, field name included).
-pub const LONG_LINE: &str = "… (a line over 4 KiB is not shown)";
+pub const LONG_LINE: &str = "… (a line of about 4 KiB or more is not shown)";
 
 /// Most bytes of journalctl's stderr kept for an error message.
 const MAX_STDERR: u64 = 4 * 1024;
@@ -273,8 +273,9 @@ async fn run(
             break;
         }
         if n > MAX_RAW_BYTES {
-            // One entry over the whole budget: journald's LineMax makes
-            // this a broken journal, not a page to cut.
+            // One entry over the whole budget: without `--all` journalctl
+            // nulls every field of 4 KiB or more, so only a broken journal
+            // (or an absurd field count) gets here, not a page to cut.
             anyhow::bail!("journal entry over {MAX_RAW_BYTES} bytes");
         }
         if !page.push(&String::from_utf8_lossy(&buf)) {

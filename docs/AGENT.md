@@ -187,10 +187,10 @@ token, 1-hour expiry, plus the nonce → server id and long-lived token),
 `GET /commands?wait=N` (N ≤ 30; `wait=0` checks once and returns 204 at
 once; 600 polls per minute per server), `POST /commands/{id}/result`
 (600 per minute per server), `POST /heartbeat` (30 per minute per
-server; at most two metric rows per site on the server plus eight, and
-rows dated more than 5 minutes ahead or 1 hour behind the control
-plane's clock are skipped). Both POSTs check the token before they read
-the body. Server status stays `pending` until the join, then
+server; at most two metric rows per site on the server plus eight are
+stored and the rest skipped, and rows dated more than 5 minutes ahead or
+1 hour behind the control plane's clock are skipped). Both POSTs check
+the token before they parse the body. Server status stays `pending` until the join, then
 is computed at read time (`online` within 60 s of the last heartbeat,
 else `offline`).
 

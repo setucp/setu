@@ -1016,7 +1016,40 @@ async fn heartbeat_rate_limit_429() {
     assert_eq!(poll.status(), reqwest::StatusCode::NO_CONTENT);
 }
 
-/// S-L13: the token is checked before the body is read, so an anonymous
+/// S-L13: command results are limited per server, apart from the
+/// heartbeats (an unknown id still counts: the limit runs before the
+/// lookup).
+#[tokio::test]
+async fn result_rate_limit_429() {
+    let tdb = TestDb::new().await;
+    let opts = setu_api::testing::TestOptions {
+        agent_result_limit: Some(2),
+        ..Default::default()
+    };
+    let srv = TestServer::spawn_with(tdb, FakeAgent::new(), opts).await;
+    let (_server_id, token) = joined(&srv, "result-rate").await;
+    let post = async || {
+        agent_client()
+            .post(srv.url("/agent/v1/commands/does-not-exist/result"))
+            .bearer_auth(&token)
+            .json(&json!({"id": "does-not-exist", "ok": true, "output": {}, "log": "ok", "error": null}))
+            .send()
+            .await
+            .expect("result sends")
+            .status()
+    };
+    assert_eq!(post().await, reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(post().await, reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(post().await, reqwest::StatusCode::TOO_MANY_REQUESTS);
+    // Heartbeats keep their own budget.
+    assert_eq!(
+        heartbeat_status(&srv, &token).await,
+        reqwest::StatusCode::NO_CONTENT
+    );
+}
+
+/// S-L13: the token is checked before the body is parsed (axum still
+/// reads it, up to the 2 MiB limit), so an anonymous
 /// caller gets 401 whatever it sends; with a token, a body that is not
 /// JSON is still the `validation` envelope.
 #[tokio::test]
@@ -1058,9 +1091,10 @@ async fn agent_posts_check_the_token_before_the_body() {
     }
 }
 
-/// S-L13: a batch larger than the server's sites allow is refused whole,
-/// and rows dated too far ahead or behind the control plane's clock are
-/// skipped (a future row would never be pruned).
+/// S-L13: rows past what the server's sites allow are skipped but the
+/// heartbeat itself still lands (last seen, boot id), and rows dated too
+/// far ahead or behind the control plane's clock are skipped (a future row
+/// would never be pruned).
 #[tokio::test]
 async fn heartbeat_metrics_are_bounded() {
     let tdb = TestDb::new().await;
@@ -1093,12 +1127,12 @@ async fn heartbeat_metrics_are_bounded() {
         json!({"short_id": site.short_id, "at": at.to_rfc3339(), "cpu_seconds": 1.0,
                "memory_bytes": 1, "disk_bytes": 1})
     };
-    let beat = async |metrics: Vec<Value>| {
+    let beat = async |boot_id: &str, metrics: Vec<Value>| {
         agent_client()
             .post(srv.url("/agent/v1/heartbeat"))
             .bearer_auth(&token)
             .json(
-                &json!({"agent_version": "0.1.0", "boot_id": "b1", "load1": 0.0,
+                &json!({"agent_version": "0.1.0", "boot_id": boot_id, "load1": 0.0,
                           "mem_free_mb": 1, "disk_free_mb": 1, "units": [], "metrics": metrics}),
             )
             .send()
@@ -1117,13 +1151,6 @@ async fn heartbeat_metrics_are_bounded() {
     };
     let now = chrono::Utc::now();
 
-    // One site: at most 1 × 2 + 8 = 10 rows.
-    let too_many: Vec<Value> = (0..11)
-        .map(|i| row(now - chrono::TimeDelta::seconds(i)))
-        .collect();
-    assert_eq!(beat(too_many).await, reqwest::StatusCode::BAD_REQUEST);
-    assert_eq!(count().await, 0, "a refused batch stores nothing");
-
     let in_window = now - chrono::TimeDelta::minutes(30);
     let rows = vec![
         row(now + chrono::TimeDelta::days(365)),
@@ -1132,7 +1159,7 @@ async fn heartbeat_metrics_are_bounded() {
         row(in_window),
         row(now),
     ];
-    assert_eq!(beat(rows).await, reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(beat("b1", rows).await, reqwest::StatusCode::NO_CONTENT);
     assert_eq!(
         count().await,
         2,
@@ -1147,4 +1174,24 @@ async fn heartbeat_metrics_are_bounded() {
             .try_get("c")
             .expect("count column");
     assert_eq!(future, 0, "no row is dated in the future");
+
+    // One site: at most 1 × 2 + 8 = 10 rows are stored; the beat is not
+    // refused, so the server's new boot id still lands.
+    let too_many: Vec<Value> = (0..11)
+        .map(|i| row(now - chrono::TimeDelta::seconds(100 + i)))
+        .collect();
+    assert_eq!(beat("b2", too_many).await, reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(count().await, 2 + 10, "ten of the eleven rows are stored");
+    let boot: Option<String> = sqlx::query("SELECT boot_id FROM servers WHERE id = $1")
+        .bind(&server_id)
+        .fetch_one(srv.db.pool())
+        .await
+        .expect("server row")
+        .try_get("boot_id")
+        .expect("boot_id column");
+    assert_eq!(
+        boot.as_deref(),
+        Some("b2"),
+        "the over-cap heartbeat committed"
+    );
 }

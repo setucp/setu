@@ -20,17 +20,18 @@ matching the tag.
   metric rows at any timestamp; a row dated in the future was never
   pruned and stayed the "latest" sample. Heartbeats are now limited to
   30 a minute per server and command results to 600 (429 past either),
-  a batch may carry at most two rows per site on the server plus eight
-  (400 past that, nothing stored), and a row dated more than 5 minutes
-  ahead of or 1 hour behind the control plane's clock is skipped. Both
-  endpoints check the bearer token before they read the body.
+  at most two metric rows per site on the server plus eight are stored
+  from one heartbeat (the rest are skipped with a warning; the heartbeat
+  itself still counts), and a row dated more than 5 minutes ahead of or
+  1 hour behind the control plane's clock is skipped with a warning.
+  Both endpoints check the bearer token before they parse the body.
 - **A log page has a byte budget (S-L8, low).** A page of site or host
   logs had a line count but no byte cap (5,000 lines of almost 4 KiB
   could be ~20 MiB), journalctl's whole output was read into memory, and
   every page was written into `state.json` before it was posted. A line
-  of 4 KiB or more, which journalctl leaves out of its JSON, now shows as
-  `… (a line over 4 KiB is not shown)` instead of vanishing; a page ends
-  at 1 MiB of lines or 8 MiB of journalctl output with the cursor of the
+  of 4 KiB or more, which journalctl leaves out of its JSON, now shows
+  as `… (a line of about 4 KiB or more is not shown)` instead of
+  vanishing; a page ends at 1 MiB of lines or 8 MiB of journalctl output with the cursor of the
   last entry it holds (the next page starts right after it), and
   journalctl is stopped once a page is full. Results of read-only commands
   (`status`, `fetch_logs`, `fetch_system_logs`, `inventory`,

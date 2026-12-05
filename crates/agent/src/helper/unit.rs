@@ -450,7 +450,11 @@ pub trait Systemctl: Send + Sync {
         Ok(!matches!(state, "inactive" | "failed" | ""))
     }
     /// Only `active`/`activating`/`reloading` count as running (not
-    /// `deactivating`).
+    /// `deactivating`). `activating` includes `auto-restart` (ExecStopPost
+    /// has run, the unit waits for `RestartSec`): an element added then
+    /// stays if the unit is stopped before it restarts, since that stop
+    /// runs no ExecStopPost. It is the site's own uid and port, and
+    /// `site-remove` deletes by uid, so nothing is exposed.
     fn is_running(&self, unit: &str) -> Result<bool, HelperError> {
         let props = self.show(unit)?;
         let state = props.get("ActiveState").map_or("", String::as_str);

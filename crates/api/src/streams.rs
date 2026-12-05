@@ -49,12 +49,6 @@ pub struct LogStreams {
     scope_full: &'static str,
 }
 
-impl Default for LogStreams {
-    fn default() -> Self {
-        Self::sites()
-    }
-}
-
 impl std::fmt::Debug for LogStreams {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LogStreams").finish_non_exhaustive()
@@ -175,7 +169,12 @@ mod tests {
         assert_eq!(mine.len(), MAX_JOB_STREAMS_PER_OPERATOR);
         assert!(jobs.open("op", JOB_SCOPE).is_err());
         let others: Vec<_> = (0..MAX_JOB_STREAMS - MAX_JOB_STREAMS_PER_OPERATOR)
-            .map(|i| jobs.open(&format!("other{}", i / 4), JOB_SCOPE))
+            .map(|i| {
+                jobs.open(
+                    &format!("other{}", i / MAX_JOB_STREAMS_PER_OPERATOR),
+                    JOB_SCOPE,
+                )
+            })
             .collect::<Result<_, _>>()
             .unwrap_or_default();
         assert_eq!(others.len(), MAX_JOB_STREAMS - MAX_JOB_STREAMS_PER_OPERATOR);
@@ -190,7 +189,7 @@ mod tests {
 
     #[test]
     fn an_operator_holds_at_most_four_streams_and_a_closed_one_frees_its_slot() {
-        let streams = LogStreams::default();
+        let streams = LogStreams::sites();
         let mut held: Vec<_> = (0..MAX_STREAMS_PER_OPERATOR)
             .map(|_| streams.open("op", "srv").ok())
             .collect();
@@ -209,7 +208,7 @@ mod tests {
 
     #[test]
     fn a_server_holds_at_most_eight_streams_over_all_operators() {
-        let streams = LogStreams::default();
+        let streams = LogStreams::sites();
         let held: Vec<_> = (0..MAX_STREAMS_PER_SERVER)
             .map(|i| streams.open(&format!("op{}", i / 2), "srv"))
             .collect::<Result<_, _>>()
