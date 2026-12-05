@@ -205,6 +205,12 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(embed::index))
         .route("/assets/{*path}", get(embed::asset))
         .fallback(embed::fallback)
+        // Browser security headers on every response, fallback included
+        // (S-L14).
+        .layer(middleware::map_response_with_state(
+            crate::security_headers::hsts_for(&state.config.public_url),
+            crate::security_headers::apply,
+        ))
         .with_state(state)
 }
 

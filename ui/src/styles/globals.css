@@ -1,7 +1,7 @@
 @import 'tailwindcss';
 
-/* Dark mode is a class on <html>, set before first paint by the inline
-   script in index.html and kept in sync by `src/lib/theme.ts`. */
+/* Dark mode is a class on <html>, set before first paint by the
+   script `public/theme-init.js` and kept in sync by `src/lib/theme.ts`. */
 @custom-variant dark (&:is(.dark *));
 
 @theme {

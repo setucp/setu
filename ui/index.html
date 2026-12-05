@@ -5,23 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="color-scheme" content="light dark" />
     <title>Setu</title>
-    <script>
-      // Apply the saved theme before first paint (no light flash in dark
-      // mode). Mirrors `applyTheme` in src/lib/theme.ts.
-      (function () {
-        var theme = "system";
-        try {
-          var saved = localStorage.getItem("setu-theme");
-          if (saved === "light" || saved === "dark" || saved === "system") theme = saved;
-        } catch (e) {}
-        var dark =
-          theme === "dark" ||
-          (theme === "system" &&
-            window.matchMedia &&
-            window.matchMedia("(prefers-color-scheme: dark)").matches);
-        document.documentElement.classList.toggle("dark", dark);
-      })();
-    </script>
+    <script src="/theme-init.js"></script>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="icon" href="/favicon.ico" sizes="48x48" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />

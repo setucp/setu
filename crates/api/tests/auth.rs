@@ -721,3 +721,37 @@ async fn delete_operator_refusals_audit_and_session_teardown() {
         .expect("audited");
     assert_eq!(row.target_id.as_deref(), Some(target.email.as_str()));
 }
+
+/// S-L14: every response of the real router (API, unknown-path fallback,
+/// health) carries the browser security headers; HSTS only for an `https`
+/// `public_url`.
+#[tokio::test]
+async fn every_response_carries_browser_security_headers() {
+    let srv = TestServer::spawn(TestDb::new().await, FakeAgent::new()).await;
+    for path in ["/healthz", "/api/v1/setup", "/api/v1/nope", "/sites/x"] {
+        let resp = srv.client.get(srv.url(path)).send().await.expect(path);
+        let h = resp.headers();
+        assert_eq!(
+            h["content-security-policy"],
+            setu_api::security_headers::CONTENT_SECURITY_POLICY,
+            "{path}"
+        );
+        assert_eq!(h["x-frame-options"], "DENY", "{path}");
+        assert_eq!(h["x-content-type-options"], "nosniff", "{path}");
+        assert!(h.get("strict-transport-security").is_none(), "{path}");
+    }
+
+    let https_url: url::Url = "https://control.example".parse().expect("https url parses");
+    let srv =
+        TestServer::spawn_with_public_url(TestDb::new().await, FakeAgent::new(), https_url).await;
+    let resp = srv
+        .client
+        .get(srv.url("/healthz"))
+        .send()
+        .await
+        .expect("healthz");
+    assert_eq!(
+        resp.headers()["strict-transport-security"],
+        setu_api::security_headers::STRICT_TRANSPORT_SECURITY
+    );
+}

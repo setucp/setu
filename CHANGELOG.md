@@ -7,6 +7,14 @@ matching the tag.
 
 ### Security
 
+- **The panel sends browser security headers (S-L14, low).** Every
+  control-plane response now carries a `Content-Security-Policy`
+  (scripts from the panel only, `frame-ancestors 'none'`),
+  `X-Frame-Options: DENY` and `X-Content-Type-Options: nosniff`, and
+  `Strict-Transport-Security` when `public_url` is `https`. Before, a
+  hosted site on the same domain could frame the panel with the
+  operator's session. The theme bootstrap moved from an inline script
+  to `/theme-init.js`.
 - **Agent heartbeats are bounded (S-L13, low).** A server token could
   post heartbeats without a rate limit, each with tens of thousands of
   metric rows at any timestamp; a row dated in the future was never
@@ -62,8 +70,9 @@ matching the tag.
   itself, so a failed stop cannot leave one for the next site given that
   uid. A unit that is stopping when its element is re-added has the
   element deleted again, and a drop-in whose `nft` line is not the
-  template's is refused rather than left as it is. The drop is TCP only and matches only new connections, so a
-  site's replies to a client port in 20000–29999 pass. The health probe
+  template's is refused rather than left as it is. The drop is TCP
+  only and matches only new connections, so a site's replies to a
+  client port in 20000–29999 pass. The health probe
   no longer follows redirects (S-L7): a site could point the agent,
   which may reach every site port, at a neighbour. A 3xx answer now
   counts as healthy without being followed (before, the probe followed
