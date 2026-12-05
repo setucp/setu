@@ -149,6 +149,17 @@ fn write_executable(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
+/// Copy `from` to `to` with mode exactly 0755 whatever root's umask is
+/// (the agent unit runs it as `setu`, and the helper refuses any other
+/// mode), synced before the caller renames it into place (S-I5).
+fn stage_binary(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::copy(from, to)?;
+    let f = std::fs::File::open(to)?;
+    f.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+    f.sync_all()
+}
+
 fn systemctl(args: &[&str]) -> bool {
     Command::new("systemctl")
         .args(args)
@@ -272,7 +283,7 @@ pub async fn run(args: UpgradeArgs) -> Result<(), String> {
     }
 
     let staged = Path::new(INSTALL_PATH).with_file_name(".setu.new");
-    std::fs::copy(&new_bin, &staged).map_err(|e| format!("cannot stage the binary: {e}"))?;
+    stage_binary(&new_bin, &staged).map_err(|e| format!("cannot stage the binary: {e}"))?;
     std::fs::rename(&staged, INSTALL_PATH)
         .map_err(|e| format!("cannot install {INSTALL_PATH}: {e}"))?;
     say(&format!("Installed setu {version}"));
@@ -312,6 +323,21 @@ pub async fn run(args: UpgradeArgs) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_binary_is_0755_whatever_the_source_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("setu");
+        std::fs::write(&from, b"bin").unwrap();
+        // What a 077 umask leaves of write_executable's 0755.
+        std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let to = dir.path().join(".setu.new");
+        stage_binary(&from, &to).unwrap();
+        let mode = std::fs::metadata(&to).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o755);
+        assert_eq!(std::fs::read(&to).unwrap(), b"bin");
+    }
 
     #[test]
     fn sums_match_text_and_binary_mode() {

@@ -33,6 +33,14 @@ matching the tag.
   directory) took that user's `database_url` and `data_dir`. Other
   users still prefer the current directory's file; `SETU_*` environment
   variables still override.
+- **An extra env name may no longer start with `_` (S-I3).** The
+  control plane now uses the agent's rule (`^[A-Z][A-Z0-9_]*$`, at most
+  128 characters). Before, `_FOO` was accepted and stored, then refused
+  by the agent when it wrote the env file, and the site went `failed`.
+- **`setu upgrade` installs the binary with mode 0755 whatever root's
+  umask is (S-I5).** Under `umask 077` the installed binary was 0700:
+  `setu-agent.service` could not start it and the helper refused every
+  verb.
 - **A published app version can no longer be replaced (S-L3, low).**
   `POST /apps` with a version already in the catalogue and a different
   manifest is refused (409) and changes nothing; with the same manifest
