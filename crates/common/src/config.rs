@@ -159,6 +159,12 @@ fn config_file_for(root: bool, cwd_has_config: bool, system_readable: bool) -> &
 impl Config {
     /// Load from `setu.toml` (if present) with `SETU_*` env overriding.
     pub fn load() -> Result<Self, ConfigError> {
+        Self::load_from(config_file())
+    }
+
+    /// [`Config::load`] with the config file named: tests pass a temporary
+    /// file, so they hold whether or not they run as root.
+    fn load_from(path: &str) -> Result<Self, ConfigError> {
         let cfg = config::Config::builder()
             .set_default("listen", "127.0.0.1:7000")
             .map_err(|e| ConfigError::Load(e.to_string()))?
@@ -168,7 +174,7 @@ impl Config {
             // site paths from the short id, never from this.
             .set_default("data_dir", "/var/lib/setu")
             .map_err(|e| ConfigError::Load(e.to_string()))?
-            .add_source(config::File::with_name(config_file()).required(false))
+            .add_source(config::File::with_name(path).required(false))
             .add_source(
                 config::Environment::with_prefix("SETU")
                     .prefix_separator("_")
@@ -268,21 +274,27 @@ mod tests {
         }
     }
 
-    /// Load with the required keys from env and `extra` set, in an empty
-    /// temp cwd (no `setu.toml`), restoring cwd and env afterwards.
+    /// A config path in `dir` that does not exist (defaults and env only).
+    fn absent(dir: &tempfile::TempDir) -> String {
+        dir.path()
+            .join("setu.toml")
+            .to_str()
+            .expect("utf-8 tempdir")
+            .to_string()
+    }
+
+    /// Load with the required keys from env and `extra` set and no config
+    /// file, restoring env afterwards.
     fn load_with(extra: &[(&str, &str)]) -> Result<Config, ConfigError> {
         clear_setu_env();
         let dir = tempfile::tempdir().expect("tempdir");
-        let orig_dir = std::env::current_dir().expect("cwd");
-        std::env::set_current_dir(dir.path()).expect("chdir to tempdir");
         env::set_var("SETU_DATABASE_URL", "postgres://localhost/db");
         env::set_var("SETU_SECRET_KEY", "ab".repeat(32));
         env::set_var("SETU_PUBLIC_URL", "https://panel.example.com");
         for (k, v) in extra {
             env::set_var(k, v);
         }
-        let loaded = Config::load();
-        std::env::set_current_dir(orig_dir).expect("restore cwd");
+        let loaded = Config::load_from(&absent(&dir));
         clear_setu_env();
         loaded
     }
@@ -316,11 +328,9 @@ mod tests {
             ),
         )
         .expect("write setu.toml");
-        let orig_dir = std::env::current_dir().expect("cwd");
-        std::env::set_current_dir(dir.path()).expect("chdir to tempdir");
         env::set_var("SETU_DATABASE_URL", "postgres://env/db");
-        let loaded = Config::load();
-        std::env::set_current_dir(orig_dir).expect("restore cwd");
+        let path = dir.path().join("setu.toml");
+        let loaded = Config::load_from(path.to_str().expect("utf-8 tempdir"));
         clear_setu_env();
         let cfg = loaded.expect("config must load");
         assert_eq!(cfg.database_url, "postgres://env/db");
@@ -379,12 +389,9 @@ mod tests {
     fn missing_database_url_is_an_error() {
         clear_setu_env();
         let dir = tempfile::tempdir().expect("tempdir");
-        let orig_dir = std::env::current_dir().expect("cwd");
-        std::env::set_current_dir(dir.path()).expect("chdir to tempdir");
         env::set_var("SETU_SECRET_KEY", "ab".repeat(32));
         env::set_var("SETU_PUBLIC_URL", "http://127.0.0.1:7000");
-        let err = Config::load().expect_err("missing database url must fail");
-        std::env::set_current_dir(orig_dir).expect("restore cwd");
+        let err = Config::load_from(&absent(&dir)).expect_err("missing database url must fail");
         clear_setu_env();
         assert!(format!("{err}").contains("DATABASE_URL"));
     }

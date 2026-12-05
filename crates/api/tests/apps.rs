@@ -186,9 +186,20 @@ async fn a_published_version_cannot_be_replaced() {
     assert_eq!(srv.db.apps().get("hello").await.unwrap().name, "Hello");
     assert_eq!(targets().await.len(), 2, "a refused publish is not audited");
 
-    // A new version still publishes.
-    let next = publish(hello("0.2.0", SHA_B)).await.unwrap();
+    // A new version still publishes, and renames the app.
+    let renamed = |v| hello(v, SHA_B).replace("name = \"Hello\"", "name = \"Renamed\"");
+    let next = publish(renamed("0.2.0")).await.unwrap();
     assert_eq!(next.status(), reqwest::StatusCode::CREATED);
+    let app = srv.db.apps().get("hello").await.unwrap();
+    assert_eq!(app.name, "Renamed");
+
+    // Re-posting the older version is a no-op that leaves the app as the
+    // newer version set it.
+    let old = publish(hello("0.1.0", SHA_A)).await.unwrap();
+    assert_eq!(old.status(), reqwest::StatusCode::OK);
+    let after = srv.db.apps().get("hello").await.unwrap();
+    assert_eq!(after.name, "Renamed");
+    assert_eq!(after.updated_at, app.updated_at);
 }
 
 #[tokio::test]

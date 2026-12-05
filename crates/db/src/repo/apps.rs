@@ -59,8 +59,13 @@ impl<'a> Apps<'a> {
     /// validated manifest JSON object (`{ app: { id, name, version,
     /// homepage? }, … }`). A published version is immutable (S-L3):
     /// publishing it again with the same manifest is a no-op
-    /// (`created == false`), and with a different manifest a conflict
-    /// that changes nothing.
+    /// (`created == false`, the `apps` row is not refreshed either), and
+    /// with a different manifest a conflict that changes nothing.
+    ///
+    /// "The same manifest" is JSON equality with the stored one. Callers
+    /// re-serialise a parsed manifest, so a field added to the manifest
+    /// types later must carry `skip_serializing_if` for its empty value,
+    /// or every version published before it would read as changed.
     #[allow(clippy::redundant_closure_for_method_calls)] // reviewed: kept as-is (R150)
     pub async fn publish_version(&self, manifest: &Value) -> Result<Published, AppError> {
         let app = manifest
@@ -133,7 +138,12 @@ impl<'a> Apps<'a> {
             }
             (existing, false)
         };
-        tx.commit().await.map_err(map_db_error)?;
+        if created {
+            tx.commit().await.map_err(map_db_error)?;
+        } else {
+            // A no-op: roll the `apps` refresh back with it.
+            tx.rollback().await.map_err(map_db_error)?;
+        }
         Ok(Published {
             version: row.into_version(),
             created,

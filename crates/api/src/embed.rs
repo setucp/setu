@@ -211,7 +211,9 @@ mod tests {
     #[test]
     fn the_shell_has_no_inline_script() {
         let html = String::from_utf8(index_html().expect("index.html embedded")).expect("utf-8");
-        for tag in html.split("<script").skip(1) {
+        // HTML tag and attribute names are case-insensitive.
+        let lower = html.to_ascii_lowercase();
+        for tag in lower.split("<script").skip(1) {
             let open = &tag[..tag.find('>').expect("script tag closes")];
             assert!(open.contains("src="), "inline <script{open}> in index.html");
         }

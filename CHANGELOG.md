@@ -44,7 +44,9 @@ matching the tag.
 - **A published app version can no longer be replaced (S-L3, low).**
   `POST /apps` with a version already in the catalogue and a different
   manifest is refused (409) and changes nothing; with the same manifest
-  it is a no-op that answers 200 instead of 201. Before, it silently
+  it is a no-op that answers 200 instead of 201 and leaves the app's
+  name and homepage as they are (posted by `url`, that URL still
+  becomes the app's followed URL). Before, it silently
   replaced the manifest that sites on that version retry, restore and
   reset from. The `app.publish` audit row now carries the manifest's
   SHA-256 (`hello/0.1.0 sha256:…`), marked `(unchanged)` for a no-op.
@@ -55,7 +57,9 @@ matching the tag.
   only other sites' aliases, so a second Caddy route could shadow a
   site called `www.<domain>`. Creating a site runs the same checks on
   its `www.` name, and a `www.<x>` domain is refused while site `<x>`
-  redirects it.
+  redirects it. A site whose domain already starts with `www.` also
+  reserves the `www.` name in front of it (`www.www.<x>`), which is
+  harmless.
 - **The manifest fetch refuses five more address ranges (S-L12, low).**
   Azure's host agent `168.63.129.16`, `192.0.0.0/24`, Teredo
   `2001::/32`, site-local `fec0::/10` and v4-translated

@@ -640,6 +640,35 @@ async fn env_get_masks_secrets() {
             "PUT {key}: unexpected message {err}"
         );
     }
+
+    // S-I3: an extra name the agent would refuse is refused here, before
+    // anything is stored or `sites.env` is written.
+    let writes = srv.agent.transcript().len();
+    let bad = owner
+        .put(srv.url(&format!("/api/v1/sites/{site_id}/env")))
+        .json(&json!({"extra": {"_FOO": {"value": "x"}}}))
+        .send()
+        .await
+        .expect("bad extra put sends");
+    assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
+    let err: Value = bad.json().await.expect("error body is json");
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("starting with a letter"),
+        "{err}"
+    );
+    let env3: Value = owner
+        .get(srv.url(&format!("/api/v1/sites/{site_id}/env")))
+        .send()
+        .await
+        .expect("get env sends")
+        .json()
+        .await
+        .expect("env body is json");
+    assert_eq!(env3, env2, "a refused extra changed the stored env");
+    assert_eq!(srv.agent.transcript().len(), writes, "the agent was called");
 }
 
 #[tokio::test]

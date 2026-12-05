@@ -149,6 +149,12 @@ fn write_executable(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
+/// `fsync` the directory holding `path`, making a rename into it durable.
+fn sync_parent(path: &Path) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("/"));
+    std::fs::File::open(dir)?.sync_all()
+}
+
 /// Copy `from` to `to` with mode exactly 0755 whatever root's umask is
 /// (the agent unit runs it as `setu`, and the helper refuses any other
 /// mode), synced before the caller renames it into place (S-I5).
@@ -286,6 +292,14 @@ pub async fn run(args: UpgradeArgs) -> Result<(), String> {
     stage_binary(&new_bin, &staged).map_err(|e| format!("cannot stage the binary: {e}"))?;
     std::fs::rename(&staged, INSTALL_PATH)
         .map_err(|e| format!("cannot install {INSTALL_PATH}: {e}"))?;
+    // Sync the directory too, so the rename itself survives a power loss.
+    // The binary is already in place, so a failure here is only reported:
+    // the next `setu upgrade` repeats the step.
+    if let Err(e) = sync_parent(Path::new(INSTALL_PATH)) {
+        say(&format!(
+            "warning: cannot sync the directory of {INSTALL_PATH}: {e}"
+        ));
+    }
     say(&format!("Installed setu {version}"));
 
     if control_plane {
@@ -399,5 +413,12 @@ mod tests {
             0o755
         );
         assert!(extract_binary(b"not gzip", dir.path()).is_err());
+    }
+
+    #[test]
+    fn sync_parent_syncs_an_existing_directory_only() {
+        let dir = tempfile::tempdir().expect("tmp");
+        sync_parent(&dir.path().join("setu")).expect("existing directory");
+        assert!(sync_parent(&dir.path().join("gone/setu")).is_err());
     }
 }

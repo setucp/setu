@@ -2,7 +2,9 @@
 
 Day-two tasks for a Setu install. Commands run as root unless shown
 otherwise. The control plane reads `setu.toml` from its working
-directory, so its own commands run as `setu` from `/etc/setu`.
+directory when one is there, else `/etc/setu/setu.toml`; as root it
+reads only `/etc/setu/setu.toml`. Its own commands run as `setu` from
+`/etc/setu`.
 
 ## What runs where
 

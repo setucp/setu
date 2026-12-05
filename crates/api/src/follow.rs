@@ -78,6 +78,10 @@ async fn check_inner(
         AppError::internal()
     })?;
     let published = db.apps().publish_version(&json).await?;
+    if !published.created {
+        // Published by someone else between the lookup above and now.
+        return Ok(None);
+    }
     let row = published.version;
     audit(
         db,
