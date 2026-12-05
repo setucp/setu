@@ -146,6 +146,20 @@ mod tests {
             .unwrap_or("")
             .to_string();
         assert!(ct.starts_with("image/svg"), "favicon served as {ct}");
+        // The theme bootstrap is a script under `nosniff`: served as the
+        // HTML shell, the browser would refuse it (S-L14).
+        let uri: Uri = "/theme-init.js".parse().expect("uri");
+        let resp = fallback(Method::GET, uri).await.into_response();
+        let ct = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            ct.starts_with("text/javascript"),
+            "theme-init.js served as {ct}"
+        );
         let uri: Uri = "/nested/favicon.svg".parse().expect("uri");
         let resp = fallback(Method::GET, uri).await.into_response();
         let ct = resp
@@ -189,6 +203,18 @@ mod tests {
     async fn non_get_never_serves_the_spa() {
         let (status, _) = status_of(Method::POST, "/nope").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// The CSP allows scripts from `'self'` only (S-L14), so the shell
+    /// must carry no inline script: every `<script` tag has a `src`.
+    #[cfg(setu_ui)]
+    #[test]
+    fn the_shell_has_no_inline_script() {
+        let html = String::from_utf8(index_html().expect("index.html embedded")).expect("utf-8");
+        for tag in html.split("<script").skip(1) {
+            let open = &tag[..tag.find('>').expect("script tag closes")];
+            assert!(open.contains("src="), "inline <script{open}> in index.html");
+        }
     }
 
     /// Root-path behaviour depends on the build: with the UI embedded

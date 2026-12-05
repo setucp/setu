@@ -190,8 +190,8 @@ once; 600 polls per minute per server), `POST /commands/{id}/result`
 server; at most two metric rows per site on the server plus eight are
 stored and the rest skipped, and rows dated more than 5 minutes ahead or
 1 hour behind the control plane's clock are skipped). Both POSTs check
-the token before they parse the body. Server status stays `pending` until the join, then
-is computed at read time (`online` within 60 s of the last heartbeat,
+the token before they parse the body. Server status stays `pending`
+until the join, then is computed at read time (`online` within 60 s of the last heartbeat,
 else `offline`).
 
 ## Privilege model
