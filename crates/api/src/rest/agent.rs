@@ -10,6 +10,7 @@
 use std::time::Duration;
 
 use axum::{
+    body::Bytes,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
@@ -22,7 +23,7 @@ use setu_proto::{CommandEnvelope, CommandResult, Heartbeat, JoinRequest, JoinRes
 
 use crate::state::AppState;
 
-use super::ApiJson;
+use super::{json_body, ApiJson};
 
 /// Long-poll ceiling: default and cap (spec §5: `?wait=30`).
 const MAX_WAIT_SECS: u64 = 30;
@@ -185,15 +186,20 @@ pub async fn commands(
         (status = 400, body = super::ErrorBody),
         (status = 401, body = super::ErrorBody),
         (status = 404, body = super::ErrorBody),
+        (status = 429, body = super::ErrorBody),
     )
 )]
 pub async fn result(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-    ApiJson(body): ApiJson<CommandResult>,
+    raw: Bytes,
 ) -> Result<impl IntoResponse, AppError> {
+    // The token is checked before the body is parsed, so an anonymous
+    // caller cannot make the server parse 2 MiB (S-L13).
     let server = agent_server(&headers, &state).await?;
+    state.check_agent_result_rate(&server.id).await?;
+    let body: CommandResult = json_body(&headers, &raw)?;
     if body.id != id {
         return Err(AppError::validation("result id does not match command id"));
     }
@@ -215,14 +221,18 @@ pub async fn result(
         (status = 204, description = "Heartbeat recorded"),
         (status = 400, body = super::ErrorBody),
         (status = 401, body = super::ErrorBody),
+        (status = 429, body = super::ErrorBody),
     )
 )]
 pub async fn heartbeat(
     State(state): State<AppState>,
     headers: HeaderMap,
-    ApiJson(body): ApiJson<Heartbeat>,
+    raw: Bytes,
 ) -> Result<impl IntoResponse, AppError> {
+    // Token first, then the per-server limit, then the body (S-L13).
     let server = agent_server(&headers, &state).await?;
+    state.check_agent_heartbeat_rate(&server.id).await?;
+    let body: Heartbeat = json_body(&headers, &raw)?;
     // A new `boot_id` (agent restart or host reboot) requeues every
     // command delivered to the old process (spec §5).
     let boot_id = (!body.boot_id.is_empty()).then_some(body.boot_id.as_str());

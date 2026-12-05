@@ -68,6 +68,38 @@ where
     }
 }
 
+/// Parse a JSON body read as raw bytes, with [`ApiJson`]'s rules and error
+/// envelope: `Content-Type` must be `application/json` (or `+json`), and a
+/// malformed body is `validation`. Handlers that must authenticate before
+/// they parse take `Bytes` and call this after the check (S-L13).
+pub(crate) fn json_body<T: serde::de::DeserializeOwned>(
+    headers: &axum::http::HeaderMap,
+    bytes: &[u8],
+) -> Result<T, AppError> {
+    let is_json = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| {
+            v.split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .is_some_and(|m| {
+            m.strip_prefix("application/")
+                .is_some_and(|sub| sub == "json" || sub.ends_with("+json"))
+        });
+    if !is_json {
+        return Err(AppError::validation(
+            "invalid request body: Expected request with `Content-Type: application/json`",
+        ));
+    }
+    axum::Json::<T>::from_bytes(bytes)
+        .map(|axum::Json(value)| value)
+        .map_err(|e| AppError::validation(format!("invalid request body: {e}")))
+}
+
 /// Assemble the full control-plane router: health probes, `/api/v1`
 /// (sessions, the `Origin` guard, the OpenAPI document behind a session;
 /// no Swagger UI, spec §7), `/agent/v1` (bearer tokens) and the embedded

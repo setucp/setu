@@ -983,3 +983,168 @@ async fn rotate_join_command_trusts_caddy_ca_under_tls_internal() {
         )
     );
 }
+
+/// S-L13: heartbeats are limited per server like the polls.
+#[tokio::test]
+async fn heartbeat_rate_limit_429() {
+    let tdb = TestDb::new().await;
+    let opts = setu_api::testing::TestOptions {
+        agent_heartbeat_limit: Some(2),
+        ..Default::default()
+    };
+    let srv = TestServer::spawn_with(tdb, FakeAgent::new(), opts).await;
+    let (_server_id, token) = joined(&srv, "hb-rate").await;
+    assert_eq!(
+        heartbeat_status(&srv, &token).await,
+        reqwest::StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        heartbeat_status(&srv, &token).await,
+        reqwest::StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        heartbeat_status(&srv, &token).await,
+        reqwest::StatusCode::TOO_MANY_REQUESTS
+    );
+    // Polls keep their own budget.
+    let poll = agent_client()
+        .get(srv.url("/agent/v1/commands?wait=0"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("poll sends");
+    assert_eq!(poll.status(), reqwest::StatusCode::NO_CONTENT);
+}
+
+/// S-L13: the token is checked before the body is read, so an anonymous
+/// caller gets 401 whatever it sends; with a token, a body that is not
+/// JSON is still the `validation` envelope.
+#[tokio::test]
+async fn agent_posts_check_the_token_before_the_body() {
+    let tdb = TestDb::new().await;
+    let srv = TestServer::spawn(tdb, FakeAgent::new()).await;
+    let (_server_id, token) = joined(&srv, "hb-auth-first").await;
+    let agent = agent_client();
+    for path in ["/agent/v1/heartbeat", "/agent/v1/commands/c1/result"] {
+        let anon = agent
+            .post(srv.url(path))
+            .header("content-type", "application/json")
+            .body("{not json")
+            .send()
+            .await
+            .expect("anonymous post sends");
+        assert_eq!(anon.status(), reqwest::StatusCode::UNAUTHORIZED, "{path}");
+
+        let bad = agent
+            .post(srv.url(path))
+            .bearer_auth(&token)
+            .header("content-type", "application/json")
+            .body("{not json")
+            .send()
+            .await
+            .expect("bad body sends");
+        assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST, "{path}");
+        let err: Value = bad.json().await.expect("error body is json");
+        assert_eq!(err["error"]["code"], json!("validation"), "{path}");
+
+        let no_type = agent
+            .post(srv.url(path))
+            .bearer_auth(&token)
+            .body("{}")
+            .send()
+            .await
+            .expect("untyped body sends");
+        assert_eq!(no_type.status(), reqwest::StatusCode::BAD_REQUEST, "{path}");
+    }
+}
+
+/// S-L13: a batch larger than the server's sites allow is refused whole,
+/// and rows dated too far ahead or behind the control plane's clock are
+/// skipped (a future row would never be pruned).
+#[tokio::test]
+async fn heartbeat_metrics_are_bounded() {
+    let tdb = TestDb::new().await;
+    let srv = TestServer::spawn(tdb, FakeAgent::new()).await;
+    let (server_id, token) = joined(&srv, "hb-bounds").await;
+    srv.db
+        .apps()
+        .upsert_version(&json!({"app": {"id": "hello", "name": "Hello", "version": "0.1.0"}}))
+        .await
+        .expect("upsert app");
+    let plan = srv.db.plans().seed_default().await.expect("seed plan");
+    let unique = setu_common::new_id()[..8].to_lowercase();
+    let site = srv
+        .db
+        .sites()
+        .create(&setu_db::NewSite {
+            name: format!("bounds-{unique}"),
+            app_id: "hello".to_string(),
+            app_version: "0.1.0".to_string(),
+            server_id: Some(server_id.clone()),
+            plan_id: plan.id.clone(),
+            domain: format!("bounds-{unique}.example.com"),
+            owner_email: "owner@example.com".to_string(),
+            env_sealed: json!([]),
+            plan_memory_mb: 64,
+        })
+        .await
+        .expect("create site");
+    let row = |at: chrono::DateTime<chrono::Utc>| {
+        json!({"short_id": site.short_id, "at": at.to_rfc3339(), "cpu_seconds": 1.0,
+               "memory_bytes": 1, "disk_bytes": 1})
+    };
+    let beat = async |metrics: Vec<Value>| {
+        agent_client()
+            .post(srv.url("/agent/v1/heartbeat"))
+            .bearer_auth(&token)
+            .json(
+                &json!({"agent_version": "0.1.0", "boot_id": "b1", "load1": 0.0,
+                          "mem_free_mb": 1, "disk_free_mb": 1, "units": [], "metrics": metrics}),
+            )
+            .send()
+            .await
+            .expect("heartbeat sends")
+            .status()
+    };
+    let count = async || -> i64 {
+        sqlx::query("SELECT COUNT(*) AS c FROM site_metrics WHERE site_id = $1")
+            .bind(&site.id)
+            .fetch_one(srv.db.pool())
+            .await
+            .expect("count metrics")
+            .try_get("c")
+            .expect("count column")
+    };
+    let now = chrono::Utc::now();
+
+    // One site: at most 1 × 2 + 8 = 10 rows.
+    let too_many: Vec<Value> = (0..11)
+        .map(|i| row(now - chrono::TimeDelta::seconds(i)))
+        .collect();
+    assert_eq!(beat(too_many).await, reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(count().await, 0, "a refused batch stores nothing");
+
+    let in_window = now - chrono::TimeDelta::minutes(30);
+    let rows = vec![
+        row(now + chrono::TimeDelta::days(365)),
+        row(now + chrono::TimeDelta::minutes(10)),
+        row(now - chrono::TimeDelta::hours(2)),
+        row(in_window),
+        row(now),
+    ];
+    assert_eq!(beat(rows).await, reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(
+        count().await,
+        2,
+        "only the two rows inside the window are stored"
+    );
+    let future: i64 =
+        sqlx::query("SELECT COUNT(*) AS c FROM site_metrics WHERE site_id = $1 AND at > now()")
+            .bind(&site.id)
+            .fetch_one(srv.db.pool())
+            .await
+            .expect("count future")
+            .try_get("c")
+            .expect("count column");
+    assert_eq!(future, 0, "no row is dated in the future");
+}

@@ -35,6 +35,8 @@ pub struct TestOptions {
     pub public_url: Option<url::Url>,
     /// Per-server agent poll ceiling (default 600/min).
     pub agent_poll_limit: Option<usize>,
+    /// Per-server heartbeat ceiling (default 30/min).
+    pub agent_heartbeat_limit: Option<usize>,
     /// `trusted_proxies` (default `127.0.0.1/32`).
     pub trusted_proxies: Option<Vec<ipnet::IpNet>>,
     /// The `listen` the config reports (the server itself always serves
@@ -160,6 +162,9 @@ impl TestServer {
         );
         if let Some(limit) = opts.agent_poll_limit {
             state = state.with_agent_poll_limit(limit);
+        }
+        if let Some(limit) = opts.agent_heartbeat_limit {
+            state = state.with_agent_heartbeat_limit(limit);
         }
         if let Some(fetcher) = opts.fetcher {
             state = state.with_fetcher(fetcher);

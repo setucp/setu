@@ -36,6 +36,14 @@ const MAX_LOGIN_ACCOUNTS: usize = 10_000;
 /// A well-behaved agent holds one `?wait=30` request open at a time
 /// (~2 polls/min); 600/min only bites a spinning client, which gets 429.
 const MAX_AGENT_POLLS: usize = 600;
+/// Heartbeat ceiling per server on `POST /agent/v1/heartbeat` (S-L13).
+/// The agent posts one every `heartbeat_secs` (default 15, floor 5), so at
+/// most 12/min; 30/min leaves room for a restart and binds a token holder.
+const MAX_AGENT_HEARTBEATS: usize = 30;
+/// Result ceiling per server on `POST /agent/v1/commands/{id}/result`
+/// (S-L13). A result answers a delivered command, and deliveries are
+/// bounded by the poll limit, so the same 600/min.
+const MAX_AGENT_RESULTS: usize = 600;
 const AGENT_RATE_WINDOW: Duration = Duration::from_secs(60);
 /// Hard cap on tracked servers, same eviction policy as the login table.
 const MAX_AGENT_SERVERS: usize = 10_000;
@@ -65,6 +73,9 @@ pub struct AppState {
     account_failures: Arc<tokio::sync::Mutex<AccountLimiter>>,
     agent_polls: Arc<tokio::sync::Mutex<HashMap<String, Vec<Instant>>>>,
     agent_poll_limit: usize,
+    agent_heartbeats: Arc<tokio::sync::Mutex<HashMap<String, Vec<Instant>>>>,
+    agent_heartbeat_limit: usize,
+    agent_results: Arc<tokio::sync::Mutex<HashMap<String, Vec<Instant>>>>,
 }
 
 #[allow(clippy::missing_fields_in_debug)] // reviewed: kept as-is (R150)
@@ -106,6 +117,9 @@ impl AppState {
             account_failures: Arc::new(tokio::sync::Mutex::new(AccountLimiter::default())),
             agent_polls: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             agent_poll_limit: MAX_AGENT_POLLS,
+            agent_heartbeats: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            agent_heartbeat_limit: MAX_AGENT_HEARTBEATS,
+            agent_results: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -114,6 +128,13 @@ impl AppState {
     #[allow(clippy::return_self_not_must_use)] // reviewed: kept as-is (R150)
     pub fn with_agent_poll_limit(mut self, limit: usize) -> Self {
         self.agent_poll_limit = limit;
+        self
+    }
+
+    /// Override the per-server heartbeat ceiling (tests).
+    #[must_use]
+    pub fn with_agent_heartbeat_limit(mut self, limit: usize) -> Self {
+        self.agent_heartbeat_limit = limit;
         self
     }
 
@@ -229,30 +250,72 @@ impl AppState {
     /// (every poll counts, not just failures); stale entries prune first
     /// and the oldest server evicts past [`MAX_AGENT_SERVERS`].
     pub async fn check_agent_rate(&self, server_id: &str) -> Result<(), AppError> {
-        let mut table = self.agent_polls.lock().await;
-        let now = Instant::now();
-        prune_agent_table(&mut table, now);
-        let entry = table.entry(server_id.to_string()).or_default();
-        if entry.len() >= self.agent_poll_limit {
-            return Err(AppError::rate_limited(
-                "too many agent polls; back off and retry",
-            ));
-        }
-        entry.push(now);
-        while table.len() > MAX_AGENT_SERVERS {
-            let oldest = table
-                .iter()
-                .min_by_key(|(_, hits)| hits.iter().max().copied())
-                .map(|(id, _)| id.clone());
-            match oldest {
-                Some(id) => {
-                    table.remove(&id);
-                }
-                None => break,
-            }
-        }
-        Ok(())
+        count_agent_hit(
+            &self.agent_polls,
+            self.agent_poll_limit,
+            server_id,
+            "too many agent polls; back off and retry",
+        )
+        .await
     }
+
+    /// Count one `POST /agent/v1/heartbeat` for the server: 429 past the
+    /// heartbeat limit (default [`MAX_AGENT_HEARTBEATS`]) per
+    /// [`AGENT_RATE_WINDOW`] (S-L13). Same table rules as the polls.
+    pub async fn check_agent_heartbeat_rate(&self, server_id: &str) -> Result<(), AppError> {
+        count_agent_hit(
+            &self.agent_heartbeats,
+            self.agent_heartbeat_limit,
+            server_id,
+            "too many heartbeats; back off and retry",
+        )
+        .await
+    }
+
+    /// Count one command result for the server: 429 past
+    /// [`MAX_AGENT_RESULTS`] per [`AGENT_RATE_WINDOW`] (S-L13).
+    pub async fn check_agent_result_rate(&self, server_id: &str) -> Result<(), AppError> {
+        count_agent_hit(
+            &self.agent_results,
+            MAX_AGENT_RESULTS,
+            server_id,
+            "too many command results; back off and retry",
+        )
+        .await
+    }
+}
+
+/// Check and record one agent request in `table` as one atomic step:
+/// stale entries prune first, 429 at `limit` hits per
+/// [`AGENT_RATE_WINDOW`], and the server with the oldest newest hit evicts
+/// past [`MAX_AGENT_SERVERS`].
+async fn count_agent_hit(
+    table: &tokio::sync::Mutex<HashMap<String, Vec<Instant>>>,
+    limit: usize,
+    server_id: &str,
+    message: &'static str,
+) -> Result<(), AppError> {
+    let mut table = table.lock().await;
+    let now = Instant::now();
+    prune_agent_table(&mut table, now);
+    let entry = table.entry(server_id.to_string()).or_default();
+    if entry.len() >= limit {
+        return Err(AppError::rate_limited(message));
+    }
+    entry.push(now);
+    while table.len() > MAX_AGENT_SERVERS {
+        let oldest = table
+            .iter()
+            .min_by_key(|(_, hits)| hits.iter().max().copied())
+            .map(|(id, _)| id.clone());
+        match oldest {
+            Some(id) => {
+                table.remove(&id);
+            }
+            None => break,
+        }
+    }
+    Ok(())
 }
 
 /// Drop timestamps outside the rate-limit window, then drop IPs with no

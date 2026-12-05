@@ -143,10 +143,24 @@ impl<'a> Metrics<'a> {
     }
 }
 
+/// Rows a heartbeat may carry per site on its server. The agent sends one
+/// sample per site; the slack covers a site the agent still runs while
+/// the control plane has already deleted it (S-L13).
+const METRICS_PER_SITE: usize = 2;
+const METRICS_SLACK: usize = 8;
+/// How far ahead of the control plane's clock a sample may be dated:
+/// a future row would never be pruned and would stay the "latest" (S-L13).
+const METRIC_MAX_AHEAD: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
+/// How far behind: the agent stamps a sample when it collects it and keeps
+/// no backlog, so an older row is clock skew or a forged batch (S-L13).
+const METRIC_MAX_BEHIND: chrono::TimeDelta = chrono::TimeDelta::hours(1);
+
 /// Insert one server's batch inside the caller's transaction (the
 /// heartbeat path commits the server update and the metrics together).
 /// Short ids resolve against that server's sites only, so an agent can
-/// never write another server's metrics.
+/// never write another server's metrics. A batch with more than
+/// [`METRICS_PER_SITE`] rows per site (plus [`METRICS_SLACK`]) is refused
+/// whole; a row dated outside [now − 1 h, now + 5 min] is skipped (S-L13).
 pub(crate) async fn insert_metrics_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     server_id: &str,
@@ -162,12 +176,27 @@ pub(crate) async fn insert_metrics_tx(
     .fetch_all(&mut **tx)
     .await
     .map_err(map_db_error)?;
+    let cap = owned
+        .len()
+        .saturating_mul(METRICS_PER_SITE)
+        .saturating_add(METRICS_SLACK);
+    if metrics.len() > cap {
+        return Err(AppError::validation(format!(
+            "heartbeat carries {} metric rows; at most {cap} for this server's sites",
+            metrics.len()
+        )));
+    }
+    let now = Utc::now();
     let mut count = 0u64;
     for m in metrics {
         let Some(site) = owned.iter().find(|r| r.short_id == m.short_id) else {
             tracing::debug!(server_id = %server_id, "heartbeat ignored a foreign metric");
             continue;
         };
+        if m.at > now + METRIC_MAX_AHEAD || m.at < now - METRIC_MAX_BEHIND {
+            tracing::debug!(server_id = %server_id, at = %m.at, "heartbeat skipped a metric out of the time window");
+            continue;
+        }
         sqlx::query!(
             "INSERT INTO site_metrics (site_id, at, cpu_seconds, memory_bytes, disk_bytes)
              VALUES ($1, $2, $3, $4, $5)

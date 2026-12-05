@@ -7,6 +7,15 @@ matching the tag.
 
 ### Security
 
+- **Agent heartbeats are bounded (S-L13, low).** A server token could
+  post heartbeats without a rate limit, each with tens of thousands of
+  metric rows at any timestamp; a row dated in the future was never
+  pruned and stayed the "latest" sample. Heartbeats are now limited to
+  30 a minute per server and command results to 600 (429 past either),
+  a batch may carry at most two rows per site on the server plus eight
+  (400 past that, nothing stored), and a row dated more than 5 minutes
+  ahead of or 1 hour behind the control plane's clock is skipped. Both
+  endpoints check the bearer token before they read the body.
 - **A log page has a byte budget (S-L8, low).** A page of site or host
   logs had a line count but no byte cap (journald keeps lines up to
   48 KiB, so 200 lines could be ~10 MiB), journalctl's whole output was
