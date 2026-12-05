@@ -5,7 +5,7 @@
 
 use std::os::unix::fs::PermissionsExt;
 
-use setu_agent::state::{SiteRecord, StateStore, RECENT_CAP};
+use setu_agent::state::{SiteRecord, StateStore, HELD_CAP, RECENT_CAP};
 use setu_agent::{AgentConfig, State};
 use setu_proto::CommandResult;
 
@@ -85,11 +85,31 @@ fn state_round_trips_and_caps_results() {
         store.read(|s| s.recent.iter().filter(|r| r.id == "c1004").count()),
         1
     );
-    // Read-only results leave once posted (a log page is large).
+    // A read-only result is held in memory, never saved, and leaves once
+    // posted (S-L8: a log page is large).
+    let saved = std::fs::read(&path).expect("read");
     store.record_result(&result("ro"), true).expect("ro");
     assert!(store.cached("ro").is_some(), "kept until posted");
+    assert!(store.unposted().contains(&result("ro")), "re-posted");
+    assert_eq!(std::fs::read(&path).expect("read"), saved, "not saved");
+    assert!(StateStore::open(&path).cached("ro").is_none());
     store.mark_posted("ro").expect("posted");
     assert!(store.cached("ro").is_none(), "dropped once posted");
+    assert_eq!(std::fs::read(&path).expect("read"), saved, "not saved");
+    // Held results are capped, the oldest dropped first.
+    for i in 0..=HELD_CAP {
+        store
+            .record_result(&result(&format!("ro{i}")), true)
+            .expect("ro");
+    }
+    assert!(store.cached("ro0").is_none(), "oldest dropped");
+    assert!(store.cached(&format!("ro{HELD_CAP}")).is_some());
+    // A read-only entry an older agent saved still leaves once posted.
+    store
+        .update(|s| s.push_result(result("old-ro"), true))
+        .expect("old");
+    store.mark_posted("old-ro").expect("posted");
+    assert!(store.cached("old-ro").is_none(), "dropped once posted");
 
     store.remove_site("abcd1234").expect("remove");
     assert!(State::load(&path).expect("load").sites.is_empty());

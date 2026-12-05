@@ -3,9 +3,10 @@
 //!
 //! The control plane is the source of truth; this file lets the agent
 //! rebuild Caddy routes ([`crate::reconcile`]) after a restart and
-//! dedupe a command delivered twice: every result is persisted here
-//! **before** it is posted, so a redelivered id returns the cached
-//! result without executing again.
+//! dedupe a command delivered twice: every result of a command that
+//! changes something is persisted here **before** it is posted, so a
+//! redelivered id returns the cached result without executing again.
+//! A read-only result is only held in memory until posted (S-L8).
 //!
 //! [`StateStore`] is the one in-process owner: commands run
 //! concurrently (one task each), so every change is a short critical
@@ -21,6 +22,10 @@ use crate::config::atomic_write;
 
 /// How many results `recent` keeps (spec §5: "last 1000").
 pub const RECENT_CAP: usize = 1000;
+
+/// How many read-only results [`StateStore`] holds in memory until they
+/// are posted; the oldest is dropped beyond it (a log page can be 1 MiB).
+pub const HELD_CAP: usize = 8;
 
 /// One site the agent knows about. `Debug` redacts the bcrypt hash.
 #[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -83,8 +88,10 @@ impl std::fmt::Debug for SiteRecord {
 
 /// One persisted command result; `posted` once the control plane
 /// acknowledged it. Results of read-only commands (`status`,
-/// `fetch_logs`, `fetch_system_logs`, `inventory`: re-running them is harmless, and a log
-/// page can be megabytes) are dropped once posted.
+/// `fetch_logs`, `fetch_system_logs`, `inventory`) are not written here
+/// any more (S-L8: re-running one is harmless, and a log page can be
+/// 1 MiB); `read_only` marks the ones an older agent wrote, dropped once
+/// posted.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecentResult {
     pub id: String,
@@ -290,6 +297,8 @@ pub fn set_aside_files(path: &Path) -> std::io::Result<Vec<PathBuf>> {
 pub struct StateStore {
     path: PathBuf,
     inner: Mutex<State>,
+    /// Read-only results not yet posted, oldest first, never saved.
+    held: Mutex<VecDeque<CommandResult>>,
 }
 
 impl StateStore {
@@ -316,6 +325,7 @@ impl StateStore {
         Self {
             path: path.to_path_buf(),
             inner: Mutex::new(state),
+            held: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -373,18 +383,43 @@ impl StateStore {
         })
     }
 
-    pub fn cached(&self, id: &str) -> Option<CommandResult> {
-        self.read(|st| st.cached(id).cloned())
+    fn held(&self) -> std::sync::MutexGuard<'_, VecDeque<CommandResult>> {
+        self.held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Persist a result (before it is posted).
+    pub fn cached(&self, id: &str) -> Option<CommandResult> {
+        self.read(|st| st.cached(id).cloned())
+            .or_else(|| self.held().iter().find(|r| r.id == id).cloned())
+    }
+
+    /// Persist a result (before it is posted). A read-only result is only
+    /// held in memory until posted, up to [`HELD_CAP`] of them: it is not
+    /// worth a `state.json` rewrite, and a lost one is re-run (S-L8).
     pub fn record_result(&self, result: &CommandResult, read_only: bool) -> Result<(), StateError> {
+        if read_only {
+            let mut held = self.held();
+            held.retain(|r| r.id != result.id);
+            held.push_back(result.clone());
+            while held.len() > HELD_CAP {
+                held.pop_front();
+            }
+            return Ok(());
+        }
         self.update(|st| st.push_result(result.clone(), read_only))
     }
 
     /// Mark `id` acknowledged by the control plane (a read-only result
     /// is dropped instead).
     pub fn mark_posted(&self, id: &str) -> Result<(), StateError> {
+        {
+            let mut held = self.held();
+            if let Some(i) = held.iter().position(|r| r.id == id) {
+                held.remove(i);
+                return Ok(());
+            }
+        }
         self.update(|st| {
             if let Some(i) = st.recent.iter().position(|r| r.id == id) {
                 if st.recent[i].read_only {
@@ -396,15 +431,18 @@ impl StateStore {
         })
     }
 
-    /// Results never acknowledged, oldest first.
+    /// Results never acknowledged, oldest first; the held read-only
+    /// ones after the saved ones.
     pub fn unposted(&self) -> Vec<CommandResult> {
-        self.read(|st| {
+        let mut out = self.read(|st| {
             st.recent
                 .iter()
                 .filter(|r| !r.posted)
                 .map(|r| r.result.clone())
-                .collect()
-        })
+                .collect::<Vec<_>>()
+        });
+        out.extend(self.held().iter().cloned());
+        out
     }
 }
 

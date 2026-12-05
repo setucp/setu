@@ -896,6 +896,59 @@ async fn fetch_logs_returns_cursor() {
 }
 
 #[tokio::test]
+async fn fetch_logs_stops_a_page_at_its_byte_budget() {
+    // 400 lines of 8 KiB, then journalctl keeps running: the page ends at
+    // 1 MiB of 4 KiB lines, journalctl is stopped, and the cursor is the
+    // last entry the page holds (S-L8).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = tempfile::tempdir().expect("bindir");
+    let script = bin.path().join("journalctl");
+    let long = "x".repeat(8 * 1024);
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ni=0\nwhile [ $i -lt 400 ]; do\n\
+             printf '{{\"__CURSOR\":\"c%d\",\"MESSAGE\":\"%s\"}}\\n' $i '{long}'\n\
+             i=$((i+1))\ndone\nexec sleep 30\n"
+        ),
+    )
+    .expect("script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let rt: FakeRt = NativeRuntime::new(
+        FakeHelper::new(),
+        FakePostgres::new(),
+        FakeCaddy::new(),
+        fake_config(dir.path()),
+    )
+    .with_journalctl(script);
+    let agent = Agent::new(rt);
+    let cmd = Command::FetchLogs {
+        site: "abcd1234".into(),
+        cursor: None,
+        lines: 5000,
+    };
+    let started = Instant::now();
+    let r = setu_agent::handle(&envelope("big", cmd), &agent).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "journalctl was waited for"
+    );
+    assert!(r.ok, "{:?}", r.error);
+    let out: LogsOutput = serde_json::from_value(r.output).expect("logs output");
+    let per_page = setu_agent::journal::MAX_PAGE_BYTES / setu_agent::journal::MAX_LINE_BYTES;
+    assert_eq!(out.lines.len(), per_page);
+    assert!(out
+        .lines
+        .iter()
+        .all(|l| l.len() <= setu_agent::journal::MAX_LINE_BYTES && l.ends_with('…')));
+    assert_eq!(out.cursor, Some(format!("c{}", per_page - 1)));
+    // Held until posted, never written to state.json.
+    let saved = std::fs::read_to_string(agent.runtime().state().path()).unwrap_or_default();
+    assert!(!saved.contains("big"), "a log page is not persisted");
+    assert!(agent.runtime().state().cached("big").is_some());
+}
+
+#[tokio::test]
 async fn fetch_system_logs_reads_the_fixed_unit() {
     let dir = tempfile::tempdir().expect("tempdir");
     let bin = tempfile::tempdir().expect("bindir");
