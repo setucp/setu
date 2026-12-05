@@ -563,6 +563,8 @@ pub async fn create(
         return Err(AppError::validation("owner_email must contain @"));
     }
     refuse_reserved_domain(&state, &domain).await?;
+    // A new site redirects its `www.` name, so that name is claimed too (S-L4).
+    refuse_reserved_domain(&state, &format!("www.{domain}")).await?;
     // Pre-check for the friendly 409 before resolving env; `create`
     // re-checks inside its transaction.
     if state

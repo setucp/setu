@@ -641,7 +641,7 @@
         "tags": [
           "super::jobs"
         ],
-        "summary": "Recent audit rows, newest first (viewer and above — the authz matrix\ngrants viewers every GET).",
+        "summary": "Recent audit rows, newest first (viewer and above — the authz matrix\ngrants viewers every GET). Below owner the rows are masked (S-L5):\nno client `ip`, and no `target` on operator, login and setup rows,\nwhose target is an operator's email or id (`GET /operators` is\nowner-only).",
         "operationId": "audit_list",
         "parameters": [
           {
@@ -4270,7 +4270,7 @@
         "tags": [
           "super::www_redirect"
         ],
-        "summary": "Turn the `www.` redirect on or off (operator and above); queues a route\nupdate. 409 (and nothing stored) when the site has an active job or is\nnot running or stopped.",
+        "summary": "Turn the `www.` redirect on or off (operator and above); queues a route\nupdate. 409 (and nothing stored) when the site has an active job, is\nnot running or stopped, or `www.<domain>` is another site's alias or\ndomain; 400 when that name is reserved (the panel, a server).",
         "operationId": "set",
         "parameters": [
           {

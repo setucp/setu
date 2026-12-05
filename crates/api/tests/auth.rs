@@ -755,3 +755,68 @@ async fn every_response_carries_browser_security_headers() {
         setu_api::security_headers::STRICT_TRANSPORT_SECURITY
     );
 }
+
+/// S-L5: below owner the audit log carries no client IP and no target on
+/// operator, login and setup rows (operator emails and ids); the owner
+/// sees every field, and other rows keep their target for everyone.
+#[tokio::test]
+async fn audit_rows_are_masked_below_owner() {
+    let tdb = TestDb::new().await;
+    let srv = TestServer::spawn(tdb, FakeAgent::new()).await;
+    let owner = srv.login_as_owner().await;
+    let audit = srv.db.audit();
+    let rows = [
+        ("operator.create", "someone@example.com"),
+        ("auth.login", "owner-login@example.com"),
+        ("setup.create-owner", "first@example.com"),
+        ("site.create", "site-kept-1"),
+    ];
+    for (action, target) in rows {
+        audit
+            .record(None, action, None, Some(target), Some("203.0.113.7"))
+            .await
+            .expect("record");
+    }
+    let fetch = |client: reqwest::Client| {
+        let url = srv.url("/api/v1/audit?limit=500");
+        async move {
+            let body: Value = client
+                .get(url)
+                .send()
+                .await
+                .expect("audit sends")
+                .json()
+                .await
+                .expect("json");
+            body["audit"].as_array().expect("audit array").clone()
+        }
+    };
+    let seen = fetch(owner).await;
+    for (action, target) in rows {
+        let r = seen
+            .iter()
+            .find(|r| r["action"] == json!(action) && r["target"] == json!(target))
+            .unwrap_or_else(|| panic!("owner sees {action}"));
+        assert_eq!(r["ip"], json!("203.0.113.7"), "owner sees the ip");
+    }
+    for role in ["operator", "viewer"] {
+        let list = fetch(srv.login_as(role).await).await;
+        assert!(
+            list.iter().all(|r| r["ip"].is_null()),
+            "{role} sees no ip: {list:?}"
+        );
+        for action in ["operator.create", "auth.login", "setup.create-owner"] {
+            assert!(
+                list.iter()
+                    .filter(|r| r["action"] == json!(action))
+                    .all(|r| r["target"].is_null()),
+                "{role} sees no {action} target"
+            );
+        }
+        assert!(
+            list.iter()
+                .any(|r| r["action"] == json!("site.create") && r["target"] == json!("site-kept-1")),
+            "{role} sees the site.create target"
+        );
+    }
+}

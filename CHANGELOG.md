@@ -7,6 +7,23 @@ matching the tag.
 
 ### Security
 
+- **Viewers no longer see operator emails or client IPs in the audit
+  log (S-L5, low).** `GET /audit` is still open to viewers, but below
+  owner a row has no `ip`, and operator, login and setup rows have no
+  `target` (an operator's email or id). The owner sees every field, as
+  `GET /operators` is owner-only.
+- **A site's `www.` name is checked like an alias (S-L4, low).**
+  Turning the `www.` redirect on is refused when `www.<domain>` is
+  another site's domain (409) or a reserved name: the panel's host,
+  localhost or a server's hostname (400). Before, the toggle checked
+  only other sites' aliases, so a second Caddy route could shadow a
+  site called `www.<domain>`. Creating a site runs the same checks on
+  its `www.` name, and a `www.<x>` domain is refused while site `<x>`
+  redirects it.
+- **The manifest fetch refuses five more address ranges (S-L12, low).**
+  Azure's host agent `168.63.129.16`, `192.0.0.0/24`, Teredo
+  `2001::/32`, site-local `fec0::/10` and v4-translated
+  `::ffff:0:0:0/96` are now refused like the private ranges.
 - **The panel sends browser security headers (S-L14, low).** Every
   control-plane response now carries a `Content-Security-Policy`
   (scripts from the panel only, `frame-ancestors 'none'`),
@@ -31,9 +48,9 @@ matching the tag.
   every page was written into `state.json` before it was posted. A line
   of 4 KiB or more, which journalctl leaves out of its JSON, now shows
   as `… (a line of about 4 KiB or more is not shown)` instead of
-  vanishing; a page ends at 1 MiB of lines or 8 MiB of journalctl output with the cursor of the
-  last entry it holds (the next page starts right after it), and
-  journalctl is stopped once a page is full. Results of read-only commands
+  vanishing; a page ends at 1 MiB of lines or 8 MiB of journalctl
+  output with the cursor of the last entry it holds (the next page
+  starts right after it), and journalctl is stopped once a page is full. Results of read-only commands
   (`status`, `fetch_logs`, `fetch_system_logs`, `inventory`,
   `cert_status`) are held in memory until posted, at most 8, and never
   written to `state.json`: one lost to a restart is not re-posted, and

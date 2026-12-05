@@ -32,8 +32,9 @@ pub struct WwwRedirectResponse {
 }
 
 /// Turn the `www.` redirect on or off (operator and above); queues a route
-/// update. 409 (and nothing stored) when the site has an active job or is
-/// not running or stopped.
+/// update. 409 (and nothing stored) when the site has an active job, is
+/// not running or stopped, or `www.<domain>` is another site's alias or
+/// domain; 400 when that name is reserved (the panel, a server).
 #[utoipa::path(
     put,
     path = "/api/v1/sites/{id}/www-redirect",
@@ -64,6 +65,11 @@ pub async fn set(
         )));
     }
     require_no_running_job(&state.db, &site.id).await?;
+    if body.enabled {
+        // The `www.` name is claimed like an alias (S-L4): not the panel's
+        // host, localhost or a server's hostname.
+        super::sites::refuse_reserved_domain(&state, &format!("www.{}", site.domain)).await?;
+    }
     let job = state
         .db
         .sites()

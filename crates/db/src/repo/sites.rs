@@ -247,6 +247,27 @@ impl<'a> Sites<'a> {
         if www_aliased.is_some() {
             return Err(CreateError::DomainTaken);
         }
+        // ... and not another site's domain (S-L4).
+        let www_site: Option<String> = sqlx::query_scalar("SELECT id FROM sites WHERE domain = $1")
+            .bind(format!("www.{}", new.domain))
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        if www_site.is_some() {
+            return Err(CreateError::DomainTaken);
+        }
+        // A `www.<x>` domain is taken while site `<x>` redirects it.
+        if let Some(apex) = new.domain.strip_prefix("www.") {
+            let redirected: Option<String> =
+                sqlx::query_scalar("SELECT id FROM sites WHERE domain = $1 AND www_redirect")
+                    .bind(apex)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+            if redirected.is_some() {
+                return Err(CreateError::DomainTaken);
+            }
+        }
 
         let server_id = match &new.server_id {
             Some(id) => id.clone(),
@@ -429,7 +450,8 @@ impl<'a> Sites<'a> {
 
     /// Store the `www.` redirect setting and queue the [`ROUTE_JOB`] that
     /// applies it, in one transaction (`conflict` when the site has an
-    /// active job: nothing changes then).
+    /// active job, or when turning it on and `www.<domain>` is another
+    /// site's alias or domain: nothing changes then).
     pub async fn set_www_redirect_with_route_job(
         &self,
         id: &str,
@@ -451,6 +473,21 @@ impl<'a> Sites<'a> {
             if let Some(host) = clash {
                 return Err(AppError::conflict(format!(
                     "{host} is an alias of another site"
+                )));
+            }
+            // ... nor another site's domain (S-L4): Caddy routes are
+            // first-match, so a second route would shadow that site.
+            let site_clash: Option<String> = sqlx::query_scalar(
+                "SELECT o.domain FROM sites o JOIN sites s ON s.id = $1
+                 WHERE o.domain = 'www.' || s.domain AND o.id <> $1",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_db_error)?;
+            if let Some(host) = site_clash {
+                return Err(AppError::conflict(format!(
+                    "{host} is the domain of another site"
                 )));
             }
         }

@@ -219,7 +219,10 @@ export interface paths {
         };
         /**
          * Recent audit rows, newest first (viewer and above — the authz matrix
-         *     grants viewers every GET).
+         *     grants viewers every GET). Below owner the rows are masked (S-L5):
+         *     no client `ip`, and no `target` on operator, login and setup rows,
+         *     whose target is an operator's email or id (`GET /operators` is
+         *     owner-only).
          */
         get: operations["audit_list"];
         put?: never;
@@ -1113,8 +1116,9 @@ export interface paths {
         get?: never;
         /**
          * Turn the `www.` redirect on or off (operator and above); queues a route
-         *     update. 409 (and nothing stored) when the site has an active job or is
-         *     not running or stopped.
+         *     update. 409 (and nothing stored) when the site has an active job, is
+         *     not running or stopped, or `www.<domain>` is another site's alias or
+         *     domain; 400 when that name is reserved (the panel, a server).
          */
         put: operations["set"];
         post?: never;

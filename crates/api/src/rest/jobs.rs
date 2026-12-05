@@ -184,7 +184,10 @@ pub struct AuditListOut {
 }
 
 /// Recent audit rows, newest first (viewer and above — the authz matrix
-/// grants viewers every GET).
+/// grants viewers every GET). Below owner the rows are masked (S-L5):
+/// no client `ip`, and no `target` on operator, login and setup rows,
+/// whose target is an operator's email or id (`GET /operators` is
+/// owner-only).
 #[utoipa::path(
     get,
     path = "/api/v1/audit",
@@ -199,20 +202,33 @@ pub async fn audit_list(
     session: Session,
     Query(query): Query<AuditQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    require_role(&session, Role::Viewer).await?;
+    let caller = require_role(&session, Role::Viewer).await?;
+    let owner = Role::parse(&caller.role)? >= Role::Owner;
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
     let rows = state.db.audit().list_recent(limit).await?;
     Ok(Json(AuditListOut {
         audit: rows
             .into_iter()
-            .map(|e| AuditEntryOut {
-                id: e.id,
-                operator_id: e.operator_id,
-                action: e.action,
-                target: e.target_id,
-                ip: e.ip,
-                at: e.at,
+            .map(|e| {
+                let names_an_operator = OPERATOR_TARGET_PREFIXES
+                    .iter()
+                    .any(|p| e.action.starts_with(p));
+                AuditEntryOut {
+                    id: e.id,
+                    operator_id: e.operator_id,
+                    target: if owner || !names_an_operator {
+                        e.target_id
+                    } else {
+                        None
+                    },
+                    ip: if owner { e.ip } else { None },
+                    action: e.action,
+                    at: e.at,
+                }
             })
             .collect(),
     }))
 }
+
+/// Audit actions whose `target` is an operator's email or id.
+const OPERATOR_TARGET_PREFIXES: &[&str] = &["operator.", "auth.", "setup.create-owner"];
