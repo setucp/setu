@@ -225,6 +225,11 @@ pub fn write_unit(
         .users
         .site_ids(short)?
         .ok_or_else(|| HelperError::Refused(format!("{} does not exist", user_name(short))))?;
+    // A site's port never changes: the control plane writes `sites.port`
+    // only when it inserts the site (crates/db, `UNIQUE (server_id, port)`).
+    // If it ever could, a rewrite with a new port on a running unit would
+    // leave `{ uid . old port }` in `site_own` (the reloaded ExecStopPost
+    // deletes the new one): delete the uid's elements here then.
     let text = render_dropin(&input, uid)?;
     let root = open_root(&ctx.root)?;
     let units = walk_create(root.as_fd(), &UNITS)?;
@@ -300,10 +305,17 @@ pub fn own_port(
         None => input.port,
     };
     let own = own_element(uid, port);
-    let changed = if text
+    let has_own = text
         .lines()
-        .any(|l| l.starts_with("ExecStartPre=-+/usr/sbin/nft "))
-    {
+        .any(|l| l.starts_with("ExecStartPre=-+/usr/sbin/nft "));
+    if has_own && dropin_own(&text).is_none() {
+        // An own line ExecStopPost may not delete the input port's
+        // element for: adding that element could leave it behind.
+        return Err(HelperError::Refused(format!(
+            "{DROPIN_NAME} has an nft line that is not the template's"
+        )));
+    }
+    let changed = if has_own {
         false
     } else {
         // After the last `ExecStart=` line, where the template has them.
@@ -345,8 +357,12 @@ pub fn own_port(
         ctx.units.nft_add_own(uid, port)?;
         // The unit may have stopped between the check and the add, after
         // its ExecStopPost ran: nothing would delete the element then, and
-        // the next site given this uid could reach the port.
-        if !ctx.units.is_active(&unit)? {
+        // the next site given this uid could reach the port. Only a
+        // running state keeps it: a `deactivating` unit may be past its
+        // ExecStopPost already. The reverse race (a `Restart=` whose
+        // ExecStartPre added the element between the two reads) loses
+        // the element until the next pass re-adds it; that heals itself.
+        if !ctx.units.is_running(&unit)? {
             ctx.units.nft_del_uid(uid)?;
             added = false;
         }
@@ -430,6 +446,13 @@ pub trait Systemctl: Send + Sync {
         let props = self.show(unit)?;
         let state = props.get("ActiveState").map_or("", String::as_str);
         Ok(!matches!(state, "inactive" | "failed" | ""))
+    }
+    /// Only `active`/`activating`/`reloading` count as running (not
+    /// `deactivating`).
+    fn is_running(&self, unit: &str) -> Result<bool, HelperError> {
+        let props = self.show(unit)?;
+        let state = props.get("ActiveState").map_or("", String::as_str);
+        Ok(matches!(state, "active" | "activating" | "reloading"))
     }
 }
 
@@ -590,6 +613,8 @@ struct FakeInner {
     active: std::collections::BTreeSet<String>,
     fail_stop: bool,
     stop_on_add: bool,
+    deactivate_on_add: bool,
+    deactivating: std::collections::BTreeSet<String>,
     calls: Vec<String>,
     reloads: usize,
 }
@@ -612,6 +637,7 @@ impl FakeSystemctl {
 
     pub fn set_active(&self, unit: &str, active: bool) {
         let mut inner = self.lock();
+        inner.deactivating.remove(unit);
         if active {
             inner.active.insert(unit.to_string());
         } else {
@@ -634,6 +660,12 @@ impl FakeSystemctl {
         self.lock().stop_on_add = stop;
     }
 
+    /// The next `nft_add_own` puts every active unit in `deactivating`
+    /// (a stop whose ExecStopPost ran, not yet `inactive`).
+    pub fn deactivate_on_add(&self, on: bool) {
+        self.lock().deactivate_on_add = on;
+    }
+
     pub fn reloads(&self) -> usize {
         self.lock().reloads
     }
@@ -645,6 +677,7 @@ impl Systemctl for FakeSystemctl {
         inner.calls.push(format!("{} {unit}", op.as_str()));
         match op {
             UnitOp::Start | UnitOp::Restart => {
+                inner.deactivating.remove(unit);
                 inner.active.insert(unit.to_string());
             }
             UnitOp::Stop if inner.fail_stop => {
@@ -662,9 +695,17 @@ impl Systemctl for FakeSystemctl {
     }
 
     fn show(&self, unit: &str) -> Result<BTreeMap<String, String>, HelperError> {
-        let active = self.lock().active.contains(unit);
+        let (active, deactivating) = {
+            let inner = self.lock();
+            (
+                inner.active.contains(unit),
+                inner.deactivating.contains(unit),
+            )
+        };
         let mut m = BTreeMap::new();
-        let (state, sub, pid) = if active {
+        let (state, sub, pid) = if deactivating {
+            ("deactivating", "stop-post", "0")
+        } else if active {
             ("active", "running", "4242")
         } else {
             ("inactive", "dead", "0")
@@ -694,6 +735,10 @@ impl Systemctl for FakeSystemctl {
         inner.calls.push(format!("nft add {uid} . {port}"));
         if std::mem::take(&mut inner.stop_on_add) {
             inner.active.clear();
+        }
+        if std::mem::take(&mut inner.deactivate_on_add) {
+            let active = std::mem::take(&mut inner.active);
+            inner.deactivating.extend(active);
         }
         Ok(())
     }

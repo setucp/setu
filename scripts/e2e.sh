@@ -646,7 +646,9 @@ t_delete_site() {
   if cx systemctl status "setu-site@$short.service" >/dev/null 2>&1; then why "systemctl status still succeeds"; return 1; fi
   if cx id "setu-site-$short" >/dev/null 2>&1; then why "user setu-site-$short remains"; return 1; fi
   # site-remove deleted the uid's firewall elements itself (nft_del_uid).
-  if cx nft -n list set inet setu site_own | grep -Eq "(^|[^0-9])$uid \. "; then
+  local own
+  own=$(cx nft -n list set inet setu site_own) || { why "cannot list site_own"; return 1; }
+  if grep -Eq "(^|[^0-9])$uid \. " <<<"$own"; then
     why "site_own still holds an element of uid $uid"
     return 1
   fi
@@ -768,8 +770,19 @@ t_sites_cannot_reach_each_other() {
   # Reload: the shipped file loaded again keeps every element (8871d8f Opus F1).
   cx systemctl restart setu-nftables.service || { why "setu-nftables reload failed"; return 1; }
   own_has "$tp" || { why "site_own lost $tp on a reload of the table"; return 1; }
-  # Upgrade: the pre-0.1.11 table, then the shipped file, then a reload with an
-  # element, on a scratch copy (table inet setuup) so the live table is untouched.
+  # Upgrade, on a scratch copy (table inet setuup) so the live table is
+  # untouched. The scratch table hooks real traffic, so it goes on every path.
+  local rc=0
+  nft_upgrade_replay || rc=1
+  if ! cx nft delete table inet setuup 2>/dev/null && [ "$rc" = 0 ]; then
+    why "cannot delete the scratch table"
+    rc=1
+  fi
+  return "$rc"
+}
+
+# The pre-0.1.11 table, then the shipped file, then a reload with an element.
+nft_upgrade_replay() {
   local up
   up=$(cx sed -E 's/inet setu( |$)/inet setuup\1/' /etc/setu/nftables.conf) || { why "cannot read nftables.conf"; return 1; }
   printf 'table inet setuup {\n\tchain input {\n\t\ttype filter hook input priority 0; policy accept;\n\t\tiifname != "lo" tcp dport 20000-29999 drop\n\t}\n}\n' |
@@ -779,7 +792,6 @@ t_sites_cannot_reach_each_other() {
   echo "$up" | docker exec -i "$CTN" nft -f - || { why "shipped file did not reload"; return 1; }
   cx nft list set inet setuup site_own | grep -q '39999 \. 29999' || { why "the upgraded set lost its element on a reload"; return 1; }
   note "  nft $(cx nft --version | awk '{print $2}'), kernel $(cx uname -r)"
-  cx nft delete table inet setuup || { why "cannot delete the scratch table"; return 1; }
 }
 
 t_reconcile_repairs_lost_autosave() {

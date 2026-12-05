@@ -1728,3 +1728,48 @@ fn own_port_backfills_a_dropin_whose_argument_says_site_own() {
         "{text}"
     );
 }
+
+/// 59a1a68 Opus 1 / Fable 4: a unit left `deactivating` after the add
+/// (its ExecStopPost may have run) is not running: the element goes.
+#[test]
+fn own_port_deletes_the_element_when_the_unit_is_deactivating() {
+    let t = setup();
+    t.users.set(S, 30007, 30007);
+    let path = dropin_path(&t);
+    std::fs::create_dir_all(path.parent().expect("dir")).expect("mkdir");
+    std::fs::write(&path, include_str!("golden/dropin-abcd1234.conf")).expect("dropin");
+    t.units.set_active(&format!("setu-site@{S}.service"), true);
+    t.units.deactivate_on_add(true);
+    let out = t
+        .run(Verb::OwnPort, S, json!({"port": 20001}))
+        .expect("own-port");
+    assert_eq!(out, json!({"changed": false, "added": false}));
+    let calls = t.units.calls();
+    let add = calls.iter().position(|c| c == "nft add 30007 . 20001");
+    let del = calls.iter().position(|c| c == "nft del 30007");
+    assert!(add.is_some() && del > add, "{calls:?}");
+}
+
+/// 59a1a68 Opus 5: an own `nft` line that is not the template's is
+/// refused, not taken as "already up to date" with the input port added.
+#[test]
+fn own_port_refuses_an_unparsable_own_line() {
+    let t = setup();
+    t.users.set(S, 30007, 30007);
+    let path = dropin_path(&t);
+    std::fs::create_dir_all(path.parent().expect("dir")).expect("mkdir");
+    let golden = include_str!("golden/dropin-abcd1234.conf");
+    let bad = golden.replacen("site_own { 30007 . 20001 }", "site_own { 30007 }", 1);
+    assert_ne!(bad, golden);
+    std::fs::write(&path, &bad).expect("dropin");
+    t.units.set_active(&format!("setu-site@{S}.service"), true);
+    let err = t
+        .run(Verb::OwnPort, S, json!({"port": 20001}))
+        .expect_err("unparsable own line");
+    assert!(err.to_string().contains("not the template's"), "{err}");
+    assert!(
+        !t.units.calls().iter().any(|c| c.starts_with("nft add")),
+        "{:?}",
+        t.units.calls()
+    );
+}

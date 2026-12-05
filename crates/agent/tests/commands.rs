@@ -553,6 +553,42 @@ async fn route_commands_key_off_the_site_short_id() {
     assert_eq!(rt.caddy().admin().routes(), [] as [serde_json::Value; 0]);
 }
 
+/// A record made before its routes are known (`route_unknown`, S-L11) is
+/// cleared by `SetRoute` and by `RemoveRoute`: both know the routes.
+#[tokio::test]
+async fn route_commands_clear_route_unknown() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (rt, _units) = test_runtime(dir.path());
+    let unknown = |rt: &Rt| rt.state().read(|st| st.sites["abcd1234"].route_unknown);
+    // A record created by any other command starts unknown.
+    rt.update_state("abcd1234", |r| r.port = 20001)
+        .expect("seed");
+    assert!(unknown(&rt));
+    let set = Command::SetRoute {
+        site_short_id: "abcd1234".to_string(),
+        domain: "a.example.test".to_string(),
+        port: 20001,
+        basic_auth: None,
+        www_redirect: false,
+        force_reload: false,
+        aliases: vec![],
+        noindex: false,
+    };
+    let r = setu_agent::execute("c1", &set, &rt).await;
+    assert!(r.ok, "{:?}", r.error);
+    assert!(!unknown(&rt), "SetRoute clears route_unknown");
+
+    rt.update_state("abcd1234", |r| r.route_unknown = true)
+        .expect("mark");
+    let remove = Command::RemoveRoute {
+        site_short_id: "abcd1234".to_string(),
+        domain: "a.example.test".to_string(),
+    };
+    let r = setu_agent::execute("c2", &remove, &rt).await;
+    assert!(r.ok, "{:?}", r.error);
+    assert!(!unknown(&rt), "RemoveRoute clears route_unknown");
+}
+
 /// `DeleteBackup` refuses a hostile id and is idempotent.
 #[tokio::test]
 async fn delete_backup_refuses_traversal_and_repeats_ok() {

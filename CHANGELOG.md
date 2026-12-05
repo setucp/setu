@@ -37,7 +37,9 @@ matching the tag.
   (300 s) of the new table loading every site reaches its own port
   again without a restart. `site-remove` deletes the user's elements
   itself, so a failed stop cannot leave one for the next site given that
-  uid. The drop is TCP only and matches only new connections, so a
+  uid. A unit that is stopping when its element is re-added has the
+  element deleted again, and a drop-in whose `nft` line is not the
+  template's is refused rather than left as it is. The drop is TCP only and matches only new connections, so a
   site's replies to a client port in 20000–29999 pass. The health probe
   no longer follows redirects (S-L7): a site could point the agent,
   which may reach every site port, at a neighbour. A 3xx answer now
