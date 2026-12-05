@@ -179,10 +179,12 @@ pub async fn validate(
     path = "/api/v1/apps",
     request_body = PublishRequest,
     responses(
-        (status = 201, body = PublishResponse),
+        (status = 201, body = PublishResponse, description = "a new version"),
+        (status = 200, body = PublishResponse, description = "the same manifest was already published"),
         (status = 400, body = super::ErrorBody),
         (status = 401, body = super::ErrorBody),
         (status = 403, body = super::ErrorBody),
+        (status = 409, body = super::ErrorBody, description = "the version is published with another manifest"),
     )
 )]
 pub async fn publish(
@@ -207,7 +209,8 @@ pub async fn publish(
         tracing::error!(error = %e, "manifest re-serialisation failed");
         AppError::internal()
     })?;
-    let row = state.db.apps().upsert_version(&json).await?;
+    let published = state.db.apps().publish_version(&json).await?;
+    let row = published.version;
     let app = state.db.apps().get(&row.app_id).await?;
     let source = match body.url.as_deref() {
         Some(url) => Some(state.db.app_sources().set(&app.id, url).await?),
@@ -217,12 +220,26 @@ pub async fn publish(
         &state.db,
         Some(&caller.id),
         "app.publish",
-        Some(&format!("{}/{}", row.app_id, row.version)),
+        Some(&format!(
+            "{}/{} sha256:{}{}",
+            row.app_id,
+            row.version,
+            published.sha256,
+            if published.created {
+                ""
+            } else {
+                " (unchanged)"
+            }
+        )),
         ip.as_deref(),
     )
     .await;
     Ok((
-        StatusCode::CREATED,
+        if published.created {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
         Json(PublishResponse {
             app: AppOut {
                 id: app.id,

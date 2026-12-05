@@ -119,6 +119,78 @@ async fn post_apps_from_url_refuses_private_hosts() {
     assert_eq!(body["version"]["version"], serde_json::json!("0.1.0"));
 }
 
+/// S-L3: a published version is immutable. The same manifest again is a
+/// 200 no-op; another manifest for that version is a 409 that changes
+/// nothing (not the manifest, not the app's name); every publish audits
+/// the manifest's sha256.
+#[tokio::test]
+async fn a_published_version_cannot_be_replaced() {
+    let srv = TestServer::spawn(TestDb::new().await, FakeAgent::new()).await;
+    let owner = srv.login_as_owner().await;
+    let publish = |toml: String| {
+        owner
+            .post(srv.url("/api/v1/apps"))
+            .json(&serde_json::json!({ "toml": toml }))
+            .send()
+    };
+    let targets = || async {
+        srv.db
+            .audit()
+            .list_recent(20)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.action == "app.publish")
+            .filter_map(|e| e.target_id)
+            .collect::<Vec<_>>()
+    };
+
+    let first = publish(hello("0.1.0", SHA_A)).await.unwrap();
+    assert_eq!(first.status(), reqwest::StatusCode::CREATED);
+    let first: serde_json::Value = first.json().await.unwrap();
+    let published = targets().await;
+    assert_eq!(published.len(), 1, "{published:?}");
+    let hash = published[0]
+        .strip_prefix("hello/0.1.0 sha256:")
+        .unwrap_or_else(|| panic!("target carries the hash: {}", published[0]));
+    assert_eq!(hash.len(), 64);
+    assert!(hash
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+
+    // The same manifest: a no-op, same row, audited as unchanged.
+    let again = publish(hello("0.1.0", SHA_A)).await.unwrap();
+    assert_eq!(again.status(), reqwest::StatusCode::OK);
+    let again: serde_json::Value = again.json().await.unwrap();
+    assert_eq!(again["version"]["id"], first["version"]["id"]);
+    assert_eq!(
+        again["version"]["published_at"],
+        first["version"]["published_at"]
+    );
+    assert!(
+        targets()
+            .await
+            .contains(&format!("hello/0.1.0 sha256:{hash} (unchanged)")),
+        "{:?}",
+        targets().await
+    );
+
+    // Other binaries (and another name) for 0.1.0: refused, nothing changes.
+    let other = hello("0.1.0", SHA_B).replace("name = \"Hello\"", "name = \"Renamed\"");
+    let resp = publish(other).await.unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "conflict");
+    let stored = srv.db.apps().version("hello", "0.1.0").await.unwrap();
+    assert!(stored.manifest.to_string().contains(SHA_A), "manifest kept");
+    assert_eq!(srv.db.apps().get("hello").await.unwrap().name, "Hello");
+    assert_eq!(targets().await.len(), 2, "a refused publish is not audited");
+
+    // A new version still publishes.
+    let next = publish(hello("0.2.0", SHA_B)).await.unwrap();
+    assert_eq!(next.status(), reqwest::StatusCode::CREATED);
+}
+
 #[tokio::test]
 async fn malformed_json_uses_the_validation_envelope() {
     let tdb = TestDb::new().await;
@@ -250,9 +322,11 @@ async fn published_url_is_followed_and_checked() {
     assert_eq!(out["published"], "0.2.0");
     srv.db.apps().version("hello", "0.2.0").await.unwrap();
     let audit = srv.db.audit().list_recent(5).await.unwrap();
-    let entry = audit
-        .iter()
-        .find(|e| e.target_id.as_deref() == Some("hello/0.2.0 (followed)"));
+    let entry = audit.iter().find(|e| {
+        e.target_id
+            .as_deref()
+            .is_some_and(|t| t.starts_with("hello/0.2.0 sha256:") && t.ends_with(" (followed)"))
+    });
     assert!(entry.is_some_and(|e| e.action == "app.publish" && e.operator_id.is_none()));
 
     // The app list carries the source.

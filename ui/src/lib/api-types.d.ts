@@ -2434,6 +2434,16 @@ export interface operations {
             };
         };
         responses: {
+            /** @description the same manifest was already published */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublishResponse"];
+                };
+            };
+            /** @description a new version */
             201: {
                 headers: {
                     [name: string]: unknown;
@@ -2459,6 +2469,15 @@ export interface operations {
                 };
             };
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description the version is published with another manifest */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

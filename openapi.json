@@ -302,8 +302,18 @@
           "required": true
         },
         "responses": {
+          "200": {
+            "description": "the same manifest was already published",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublishResponse"
+                }
+              }
+            }
+          },
           "201": {
-            "description": "",
+            "description": "a new version",
             "content": {
               "application/json": {
                 "schema": {
@@ -334,6 +344,16 @@
           },
           "403": {
             "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "the version is published with another manifest",
             "content": {
               "application/json": {
                 "schema": {

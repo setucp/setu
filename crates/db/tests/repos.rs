@@ -64,7 +64,7 @@ async fn online_server(db: &Db, memory_mb: i64, is_control_plane: bool) -> setu_
 /// App "hello" 0.1.0 plus a plan of `memory_mb`; returns the plan id.
 async fn catalogue(db: &Db, memory_mb: i32) -> String {
     db.apps()
-        .upsert_version(&serde_json::json!({
+        .publish_version(&serde_json::json!({
             "app": {"id": "hello", "name": "hello", "version": "0.1.0"}
         }))
         .await

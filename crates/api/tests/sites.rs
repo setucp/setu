@@ -102,6 +102,7 @@ fn unique(prefix: &str) -> String {
 }
 
 /// Publish a manifest through the API (also covers `app.publish` audit).
+/// Publishing the same manifest again is a no-op (200, S-L3).
 async fn publish(srv: &TestServer, owner: &reqwest::Client, toml: &str) {
     let resp = owner
         .post(srv.url("/api/v1/apps"))
@@ -109,10 +110,13 @@ async fn publish(srv: &TestServer, owner: &reqwest::Client, toml: &str) {
         .send()
         .await
         .expect("publish sends");
-    assert_eq!(
-        resp.status(),
-        reqwest::StatusCode::CREATED,
-        "publish {toml}"
+    assert!(
+        matches!(
+            resp.status(),
+            reqwest::StatusCode::CREATED | reqwest::StatusCode::OK
+        ),
+        "publish {toml}: {}",
+        resp.status()
     );
 }
 
@@ -1118,14 +1122,19 @@ async fn env_put_persists_var_missing_from_stored_env() {
     .await;
     poll_job(&srv, &owner, &job_id).await.expect("provisioned");
 
-    // The manifest gains a var after provisioning (republish same
-    // version with an extra `value` entry).
-    let mut grown = hello_toml("0.1.0");
-    grown = grown.replace(
-        "HELLO_LABEL = { value = \"hello-world\" }",
-        "HELLO_LABEL = { value = \"hello-world\" }\nHELLO_EXTRA = { value = \"dflt\" }",
-    );
-    publish(&srv, &owner, &grown).await;
+    // The stored manifest gains a var after provisioning. A re-publish
+    // can no longer do this (S-L3), but a version replaced before that
+    // fix can be in the catalogue, so write it in the database: a copy
+    // of HELLO_LABEL's `value` entry named HELLO_EXTRA.
+    sqlx::query(
+        "UPDATE app_versions
+         SET manifest = jsonb_set(manifest, '{env,HELLO_EXTRA}',
+             replace((manifest #> '{env,HELLO_LABEL}')::text, 'hello-world', 'dflt')::jsonb)
+         WHERE app_id = 'hello' AND version = '0.1.0'",
+    )
+    .execute(srv.db.pool())
+    .await
+    .expect("grow the stored manifest");
 
     let put = owner
         .put(srv.url(&format!("/api/v1/sites/{site_id}/env")))

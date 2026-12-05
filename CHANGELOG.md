@@ -26,6 +26,13 @@ matching the tag.
   owner a row has no `ip`, and operator, login and setup rows have no
   `target` (an operator's email or id). The owner sees every field, as
   `GET /operators` is owner-only.
+- **A published app version can no longer be replaced (S-L3, low).**
+  `POST /apps` with a version already in the catalogue and a different
+  manifest is refused (409) and changes nothing; with the same manifest
+  it is a no-op that answers 200 instead of 201. Before, it silently
+  replaced the manifest that sites on that version retry, restore and
+  reset from. The `app.publish` audit row now carries the manifest's
+  SHA-256 (`hello/0.1.0 sha256:…`), marked `(unchanged)` for a no-op.
 - **A site's `www.` name is checked like an alias (S-L4, low).**
   Turning the `www.` redirect on is refused when `www.<domain>` is
   another site's domain (409) or a reserved name: the panel's host,
@@ -64,12 +71,13 @@ matching the tag.
   as `… (a line of about 4 KiB or more is not shown)` instead of
   vanishing; a page ends at 1 MiB of lines or 8 MiB of journalctl
   output with the cursor of the last entry it holds (the next page
-  starts right after it), and journalctl is stopped once a page is full. Results of read-only commands
-  (`status`, `fetch_logs`, `fetch_system_logs`, `inventory`,
-  `cert_status`) are held in memory until posted, at most 8, and never
-  written to `state.json`: one lost to a restart is not re-posted, and
-  asking again is harmless; acknowledging one already dropped from memory
-  does not rewrite the file either.
+  starts right after it), and journalctl is stopped once a page is
+  full. Results of read-only commands (`status`, `fetch_logs`,
+  `fetch_system_logs`, `inventory`, `cert_status`) are held in memory
+  until posted, at most 8, and never written to `state.json`: one lost
+  to a restart is not re-posted, and asking again is harmless;
+  acknowledging one already dropped from memory does not rewrite the
+  file either.
 - **Job log streams are capped (S-L6, low).** A viewer could keep any
   number of `GET /api/v1/jobs/{id}/log` tails open, each reading the job
   row every 500 ms from the control plane's ten database connections.

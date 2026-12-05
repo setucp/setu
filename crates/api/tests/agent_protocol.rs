@@ -382,7 +382,7 @@ async fn heartbeat_updates_last_seen_and_metrics() {
     // Metrics reference sites (FK), so create the app + site rows first.
     srv.db
         .apps()
-        .upsert_version(&json!({"app": {"id": "hello", "name": "Hello", "version": "0.1.0"}}))
+        .publish_version(&json!({"app": {"id": "hello", "name": "Hello", "version": "0.1.0"}}))
         .await
         .expect("upsert app");
     let plan = srv.db.plans().seed_default().await.expect("seed plan");
@@ -670,7 +670,7 @@ async fn heartbeat_ignores_foreign_site_metrics() {
 
     srv.db
         .apps()
-        .upsert_version(&json!({"app": {"id": "hello", "name": "Hello", "version": "0.1.0"}}))
+        .publish_version(&json!({"app": {"id": "hello", "name": "Hello", "version": "0.1.0"}}))
         .await
         .expect("upsert app");
     let plan = srv.db.plans().seed_default().await.expect("seed plan");
@@ -1100,11 +1100,11 @@ async fn heartbeat_metrics_are_bounded() {
     let (server_id, token) = joined(&srv, "hb-bounds").await;
     srv.db
         .apps()
-        .upsert_version(&json!({"app": {"id": "hello", "name": "Hello", "version": "0.1.0"}}))
+        .publish_version(&json!({"app": {"id": "hello", "name": "Hello", "version": "0.1.0"}}))
         .await
         .expect("upsert app");
     let plan = srv.db.plans().seed_default().await.expect("seed plan");
-    let unique = setu_common::new_id()[..8].to_lowercase();
+    let unique = setu_common::new_id()[18..].to_lowercase();
     let site = srv
         .db
         .sites()
