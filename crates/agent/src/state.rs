@@ -3,9 +3,10 @@
 //!
 //! The control plane is the source of truth; this file lets the agent
 //! rebuild Caddy routes ([`crate::reconcile`]) after a restart and
-//! dedupe a command delivered twice: every result is persisted here
-//! **before** it is posted, so a redelivered id returns the cached
-//! result without executing again.
+//! dedupe a command delivered twice: every result of a command that
+//! changes something is persisted here **before** it is posted, so a
+//! redelivered id returns the cached result without executing again.
+//! A read-only result is only held in memory until posted (S-L8).
 //!
 //! [`StateStore`] is the one in-process owner: commands run
 //! concurrently (one task each), so every change is a short critical
@@ -21,6 +22,10 @@ use crate::config::atomic_write;
 
 /// How many results `recent` keeps (spec §5: "last 1000").
 pub const RECENT_CAP: usize = 1000;
+
+/// How many read-only results [`StateStore`] holds in memory until they
+/// are posted; the oldest is dropped beyond it (a log page can be 1 MiB).
+pub const HELD_CAP: usize = 8;
 
 /// One site the agent knows about. `Debug` redacts the bcrypt hash.
 #[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -51,6 +56,12 @@ pub struct SiteRecord {
     pub version: String,
     #[serde(default)]
     pub db: Option<String>,
+    /// The record was made by a command other than `SiteCreate`/
+    /// `SetRoute` for a site the state did not know (after a lost
+    /// `state.json`, S-L11): its routes are not known, so reconcile keeps
+    /// them while the tree is on disk. Cleared by `SetRoute`/`RemoveRoute`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub route_unknown: bool,
 }
 
 impl std::fmt::Debug for SiteRecord {
@@ -70,14 +81,17 @@ impl std::fmt::Debug for SiteRecord {
             .field("noindex", &self.noindex)
             .field("version", &self.version)
             .field("db", &self.db)
+            .field("route_unknown", &self.route_unknown)
             .finish()
     }
 }
 
 /// One persisted command result; `posted` once the control plane
 /// acknowledged it. Results of read-only commands (`status`,
-/// `fetch_logs`, `fetch_system_logs`, `inventory`: re-running them is harmless, and a log
-/// page can be megabytes) are dropped once posted.
+/// `fetch_logs`, `fetch_system_logs`, `inventory`, `cert_status`) are not written here
+/// any more (S-L8: re-running one is harmless, and a log page can be
+/// 1 MiB); `read_only` marks the ones an older agent wrote, dropped once
+/// posted.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecentResult {
     pub id: String,
@@ -230,25 +244,88 @@ impl State {
     }
 }
 
+/// Rename `path` to `<path>.bad-<unix seconds>` (a counter is added when
+/// that name is taken); the new path.
+fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let base = format!("{}.bad-{secs}", path.display());
+    for n in 0..100u32 {
+        let bad = PathBuf::from(if n == 0 {
+            base.clone()
+        } else {
+            format!("{base}-{n}")
+        });
+        if bad.symlink_metadata().is_err() {
+            std::fs::rename(path, &bad)?;
+            return Ok(bad);
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "every set-aside name is taken",
+    ))
+}
+
+/// The files [`StateStore::open`] set aside next to `path`
+/// (`<path>.bad-*`), sorted; empty when the directory does not exist,
+/// an error when it cannot be read.
+pub fn set_aside_files(path: &Path) -> std::io::Result<Vec<PathBuf>> {
+    use std::os::unix::ffi::OsStrExt;
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(Vec::new());
+    };
+    let mut prefix = name.as_bytes().to_vec();
+    prefix.extend_from_slice(b".bad-");
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut out: Vec<PathBuf> = rd
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().as_bytes().starts_with(&prefix))
+        .map(|e| e.path())
+        .collect();
+    out.sort();
+    Ok(out)
+}
+
 /// The in-process owner of `state.json`.
 #[derive(Debug)]
 pub struct StateStore {
     path: PathBuf,
     inner: Mutex<State>,
+    /// Read-only results not yet posted, oldest first, never saved.
+    held: Mutex<VecDeque<CommandResult>>,
 }
 
 impl StateStore {
     /// Load `path` (missing = empty). An unreadable or corrupt file is
-    /// logged and replaced by empty state on the next save: the control
-    /// plane replays what it needs, refusing to start would not help.
+    /// moved aside to `<path>.bad-<unix seconds>` (kept for the operator:
+    /// the next save would overwrite it) and the agent starts empty;
+    /// reconcile then keeps the routes of every site whose tree is on
+    /// disk, so the sites stay served (S-L11).
     pub fn open(path: &Path) -> Self {
         let state = State::load(path).unwrap_or_else(|e| {
-            tracing::error!(error = %e, "state.json unreadable; starting empty");
+            let aside = set_aside(path);
+            match &aside {
+                Ok(bad) => tracing::error!(
+                    error = %e, kept = %bad.display(),
+                    "state.json unreadable; moved aside, starting empty"
+                ),
+                Err(r) => tracing::error!(
+                    error = %e, rename_error = %r,
+                    "state.json unreadable and not moved aside; starting empty"
+                ),
+            }
             State::default()
         });
         Self {
             path: path.to_path_buf(),
             inner: Mutex::new(state),
+            held: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -280,13 +357,23 @@ impl StateStore {
         Ok(out)
     }
 
-    /// Update one site's record (created when absent).
+    /// Update one site's record. One created here starts with
+    /// `route_unknown` set (the command that knows the routes clears it).
     pub fn update_site(
         &self,
         short: &str,
         f: impl FnOnce(&mut SiteRecord),
     ) -> Result<(), StateError> {
-        self.update(|st| f(st.sites.entry(short.to_string()).or_default()))
+        self.update(|st| {
+            let rec = st
+                .sites
+                .entry(short.to_string())
+                .or_insert_with(|| SiteRecord {
+                    route_unknown: true,
+                    ..SiteRecord::default()
+                });
+            f(rec);
+        })
     }
 
     /// Forget one site.
@@ -296,38 +383,71 @@ impl StateStore {
         })
     }
 
-    pub fn cached(&self, id: &str) -> Option<CommandResult> {
-        self.read(|st| st.cached(id).cloned())
+    fn held(&self) -> std::sync::MutexGuard<'_, VecDeque<CommandResult>> {
+        self.held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Persist a result (before it is posted).
+    pub fn cached(&self, id: &str) -> Option<CommandResult> {
+        self.read(|st| st.cached(id).cloned())
+            .or_else(|| self.held().iter().find(|r| r.id == id).cloned())
+    }
+
+    /// Persist a result (before it is posted). A read-only result is only
+    /// held in memory until posted, up to [`HELD_CAP`] of them: it is not
+    /// worth a `state.json` rewrite, and a lost one is re-run (S-L8).
     pub fn record_result(&self, result: &CommandResult, read_only: bool) -> Result<(), StateError> {
+        if read_only {
+            let mut held = self.held();
+            held.retain(|r| r.id != result.id);
+            held.push_back(result.clone());
+            while held.len() > HELD_CAP {
+                held.pop_front();
+            }
+            return Ok(());
+        }
         self.update(|st| st.push_result(result.clone(), read_only))
     }
 
     /// Mark `id` acknowledged by the control plane (a read-only result
     /// is dropped instead).
     pub fn mark_posted(&self, id: &str) -> Result<(), StateError> {
-        self.update(|st| {
-            if let Some(i) = st.recent.iter().position(|r| r.id == id) {
-                if st.recent[i].read_only {
-                    st.recent.remove(i);
-                } else {
-                    st.recent[i].posted = true;
-                }
+        {
+            let mut held = self.held();
+            if let Some(i) = held.iter().position(|r| r.id == id) {
+                held.remove(i);
+                return Ok(());
             }
-        })
+        }
+        // An id in neither place (a read-only result evicted from `held`,
+        // or one already posted) changes nothing: no rewrite, no fsync.
+        let mut st = self.lock();
+        let Some(i) = st.recent.iter().position(|r| r.id == id) else {
+            return Ok(());
+        };
+        if st.recent[i].read_only {
+            st.recent.remove(i);
+        } else if st.recent[i].posted {
+            return Ok(());
+        } else {
+            st.recent[i].posted = true;
+        }
+        st.save(&self.path)
     }
 
-    /// Results never acknowledged, oldest first.
+    /// Results never acknowledged, oldest first; the held read-only
+    /// ones after the saved ones.
     pub fn unposted(&self) -> Vec<CommandResult> {
-        self.read(|st| {
+        let mut out = self.read(|st| {
             st.recent
                 .iter()
                 .filter(|r| !r.posted)
                 .map(|r| r.result.clone())
-                .collect()
-        })
+                .collect::<Vec<_>>()
+        });
+        out.extend(self.held().iter().cloned());
+        out
     }
 }
 

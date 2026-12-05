@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "UPDATE agent_commands\n             SET status = 'delivered', delivered_at = now(), attempts = attempts + 1\n             WHERE id = (\n                 SELECT id FROM agent_commands\n                 WHERE server_id = $1 AND status = 'queued' AND expires_at > now()\n                 ORDER BY created_at, id\n                 FOR UPDATE SKIP LOCKED\n                 LIMIT 1\n             )\n             RETURNING id, site_short_id, command, created_at, expires_at",
+  "query": "UPDATE agent_commands\n             SET status = 'delivered', delivered_at = now(), attempts = attempts + 1\n             WHERE id = (\n                 SELECT id FROM agent_commands\n                 WHERE server_id = $1 AND status = 'queued' AND expires_at > now()\n                 ORDER BY read_only, created_at, id\n                 FOR UPDATE SKIP LOCKED\n                 LIMIT 1\n             )\n             RETURNING id, site_short_id, command, created_at, expires_at",
   "describe": {
     "columns": [
       {
@@ -72,5 +72,5 @@
       false
     ]
   },
-  "hash": "0456a2eb9e780154585f299ec56ece178fcd2fdf021f6193456e52af6d49a1af"
+  "hash": "815ad0a0ca39b300d949f3fba98d87ddbd8d08a9597c4e7c519c6e2038400425"
 }

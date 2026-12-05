@@ -25,6 +25,26 @@ pub struct AppVersion {
     pub published_at: DateTime<Utc>,
 }
 
+/// The outcome of [`Apps::publish_version`].
+#[derive(Debug, Clone)]
+pub struct Published {
+    pub version: AppVersion,
+    /// `false` when the same manifest was already published.
+    pub created: bool,
+    /// Lowercase hex SHA-256 of the manifest JSON as given, for the audit row.
+    pub sha256: String,
+}
+
+/// SHA-256 of a manifest's compact JSON.
+fn manifest_sha256(manifest: &Value) -> Result<String, AppError> {
+    use sha2::{Digest, Sha256};
+    let bytes = serde_json::to_vec(manifest).map_err(|e| {
+        tracing::error!(error = %e, "manifest serialisation failed");
+        AppError::internal()
+    })?;
+    Ok(hex::encode(Sha256::digest(&bytes)))
+}
+
 /// Repository accessor; build via [`crate::Db::apps`].
 pub struct Apps<'a> {
     pool: &'a PgPool,
@@ -35,12 +55,19 @@ impl<'a> Apps<'a> {
         Self { pool }
     }
 
-    /// Insert (or refresh) an app and one of its versions from a
+    /// Insert (or refresh) an app and publish one of its versions from a
     /// validated manifest JSON object (`{ app: { id, name, version,
-    /// homepage? }, … }`). Re-publishing the same version replaces the
-    /// stored manifest; the original `published_at` is kept.
+    /// homepage? }, … }`). A published version is immutable (S-L3):
+    /// publishing it again with the same manifest is a no-op
+    /// (`created == false`, the `apps` row is not refreshed either), and
+    /// with a different manifest a conflict that changes nothing.
+    ///
+    /// "The same manifest" is JSON equality with the stored one. Callers
+    /// re-serialise a parsed manifest, so a field added to the manifest
+    /// types later must carry `skip_serializing_if` for its empty value,
+    /// or every version published before it would read as changed.
     #[allow(clippy::redundant_closure_for_method_calls)] // reviewed: kept as-is (R150)
-    pub async fn upsert_version(&self, manifest: &Value) -> Result<AppVersion, AppError> {
+    pub async fn publish_version(&self, manifest: &Value) -> Result<Published, AppError> {
         let app = manifest
             .get("app")
             .ok_or_else(|| AppError::validation("manifest.app missing"))?;
@@ -58,6 +85,8 @@ impl<'a> Apps<'a> {
             .and_then(|v| v.as_str())
             .map(str::to_string);
 
+        let sha256 = manifest_sha256(manifest)?;
+        let mut tx = self.pool.begin().await.map_err(map_db_error)?;
         sqlx::query!(
             "INSERT INTO apps (id, name, homepage, updated_at)
              VALUES ($1, $2, $3, now())
@@ -69,26 +98,57 @@ impl<'a> Apps<'a> {
             name,
             homepage,
         )
-        .execute(self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_db_error)?;
 
-        sqlx::query_as!(
+        let inserted = sqlx::query_as!(
             AppVersionRow,
             "INSERT INTO app_versions (id, app_id, version, manifest)
              VALUES ($1, $2, $3, $4)
-             ON CONFLICT (app_id, version) DO UPDATE
-               SET manifest = excluded.manifest
+             ON CONFLICT (app_id, version) DO NOTHING
              RETURNING id, app_id, version, manifest, channel, published_at",
             setu_common::new_id(),
             app_id,
             version,
             manifest,
         )
-        .fetch_one(self.pool)
+        .fetch_optional(&mut *tx)
         .await
-        .map_err(map_db_error)
-        .map(|r| r.into_version())
+        .map_err(map_db_error)?;
+        let (row, created) = if let Some(row) = inserted {
+            (row, true)
+        } else {
+            let existing = sqlx::query_as!(
+                AppVersionRow,
+                "SELECT id, app_id, version, manifest, channel, published_at
+                 FROM app_versions WHERE app_id = $1 AND version = $2",
+                app_id,
+                version,
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_db_error)?;
+            if existing.manifest != *manifest {
+                // Dropping `tx` rolls the apps refresh back too.
+                return Err(AppError::conflict(format!(
+                    "{app_id} {version} is already published with another manifest; \
+                     publish a new version"
+                )));
+            }
+            (existing, false)
+        };
+        if created {
+            tx.commit().await.map_err(map_db_error)?;
+        } else {
+            // A no-op: roll the `apps` refresh back with it.
+            tx.rollback().await.map_err(map_db_error)?;
+        }
+        Ok(Published {
+            version: row.into_version(),
+            created,
+            sha256,
+        })
     }
 
     pub async fn list(&self) -> Result<Vec<App>, AppError> {

@@ -73,19 +73,14 @@ const RESERVED_ENV_PREFIXES: &[&str] = &[
     "SETU_",
 ];
 
-/// An extra env variable's name: `^[A-Z_][A-Z0-9_]{0,127}$` and not
-/// reserved. Whether it collides with the site's manifest is the
-/// caller's check.
+/// An extra env variable's name: [`env_name`] (the helper's rule, so a
+/// name stored here is never refused by `write_env`), at most 128
+/// characters, and not reserved. Whether it collides with the site's
+/// manifest is the caller's check.
 pub fn extra_env_name(name: &str) -> Result<(), String> {
-    let mut chars = name.chars();
-    let shape = name.len() <= 128
-        && chars
-            .next()
-            .is_some_and(|c| c.is_ascii_uppercase() || c == '_')
-        && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
-    if !shape {
+    if name.len() > 128 || !env_name(name) {
         return Err(format!(
-            "env var name {name:?} must be upper-case letters, digits and _ (not starting with a digit)"
+            "env var name {name:?} must be upper-case letters, digits and _, starting with a letter"
         ));
     }
     if RESERVED_ENV.contains(&name) || RESERVED_ENV_PREFIXES.iter().any(|p| name.starts_with(p)) {
@@ -100,11 +95,12 @@ mod tests {
 
     #[test]
     fn extra_env_names() {
-        for ok in ["VYASA_DEMO__ENABLED", "_X", "A1"] {
+        for ok in ["VYASA_DEMO__ENABLED", "X_", "A1"] {
             assert!(extra_env_name(ok).is_ok(), "{ok}");
         }
         for bad in [
             "",
+            "_X",
             "1A",
             "lower",
             "A-B",

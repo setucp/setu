@@ -46,6 +46,13 @@ pub fn main(args: HelperArgs) -> i32 {
 
 /// Build the context for `args`: production, or (feature `test-root`)
 /// an unprivileged fake context at `--root`, never under sudo.
+#[cfg_attr(
+    not(feature = "test-root"),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "fallible only with feature test-root (--root under sudo)"
+    )
+)]
 fn context(args: &HelperArgs, under_sudo: bool) -> Result<Ctx, HelperError> {
     #[cfg(feature = "test-root")]
     if let Some(root) = &args.root {

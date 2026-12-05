@@ -10,20 +10,39 @@ use setu_api::self_backup::{self, SelfBackupRecord, KEEP};
 use setu_jobs::SchedulerConfig;
 use setu_testkit::TestDb;
 
-/// Writes 1 KiB where `pg_dump -f <out>` would, or fails.
+/// Writes 1 KiB to its stdout as `pg_dump -Fc` would, or fails.
 struct FakeDump {
     fail: bool,
     seen: Mutex<Vec<Invocation>>,
 }
 
 impl Runner for FakeDump {
-    fn run(&self, inv: &Invocation) -> Result<(), String> {
+    fn run(&self, inv: &Invocation, stdout: Option<std::fs::File>) -> Result<(), String> {
         self.seen.lock().unwrap().push(inv.clone());
         if self.fail {
             return Err("pg_dump failed: exit status: 1".into());
         }
-        let out = inv.args.last().unwrap();
-        std::fs::write(out, vec![0u8; 1024]).map_err(|e| e.to_string())
+        std::io::Write::write_all(&mut stdout.unwrap(), &[0u8; 1024]).map_err(|e| e.to_string())
+    }
+}
+
+/// S-M4 race 2: swaps the `.partial` entry for a symlink to `victim`
+/// while "pg_dump" runs, then writes the dump.
+struct SwapsThePartial {
+    dir: std::path::PathBuf,
+    victim: std::path::PathBuf,
+}
+
+impl Runner for SwapsThePartial {
+    fn run(&self, _inv: &Invocation, stdout: Option<std::fs::File>) -> Result<(), String> {
+        let partial = std::fs::read_dir(&self.dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.to_string_lossy().ends_with(".dump.partial"))
+            .unwrap();
+        std::fs::remove_file(&partial).unwrap();
+        std::os::unix::fs::symlink(&self.victim, &partial).unwrap();
+        std::io::Write::write_all(&mut stdout.unwrap(), b"PGDMP dump").map_err(|e| e.to_string())
     }
 }
 
@@ -341,4 +360,94 @@ async fn an_unusable_backup_directory_is_a_recorded_failed_attempt() {
         .unwrap();
     assert_eq!(rec.last_attempt_at, Some(now));
     assert!(rec.last_error.is_some());
+}
+
+/// S-M4: symlinks planted in the backup directory are never followed. One
+/// at the finished dump's name is replaced, not written through; one
+/// swapped in for the `.partial` while pg_dump runs neither receives the
+/// dump nor ends up under the dump's name.
+#[tokio::test]
+async fn symlinks_in_the_backup_directory_are_not_followed() {
+    let tdb = TestDb::new().await;
+    let db = setu_db::Db::new(tdb.pool.clone());
+    let data = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let victim = outside.path().join("victim");
+    std::fs::write(&victim, b"keep me").unwrap();
+    let dir = self_backup::backup_dir(data.path());
+    std::fs::create_dir_all(&dir).unwrap();
+    let now = Utc.with_ymd_and_hms(2026, 10, 10, 3, 1, 0).unwrap();
+    let planted = dir.join("setu-20261010T030100Z.dump");
+    std::os::unix::fs::symlink(&victim, &planted).unwrap();
+    std::os::unix::fs::symlink(&victim, dir.join("setu-20261010T030100Z.dump.partial")).unwrap();
+
+    let runner = Arc::new(FakeDump {
+        fail: false,
+        seen: Mutex::new(vec![]),
+    });
+    let rec = self_backup::run_once(&db, runner, DB_URL, data.path(), now)
+        .await
+        .unwrap();
+    assert_eq!(rec.last_error, None);
+    assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
+    let meta = std::fs::symlink_metadata(&planted).unwrap();
+    assert!(meta.file_type().is_file(), "the dump replaced the symlink");
+    assert_eq!(meta.len(), 1024);
+
+    let later = Utc.with_ymd_and_hms(2026, 10, 11, 3, 1, 0).unwrap();
+    let swap = Arc::new(SwapsThePartial {
+        dir: dir.clone(),
+        victim: victim.clone(),
+    });
+    let rec = self_backup::run_once(&db, swap, DB_URL, data.path(), later)
+        .await
+        .unwrap();
+    assert_eq!(
+        rec.last_error.as_deref(),
+        Some("the dump file was replaced while pg_dump ran")
+    );
+    assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
+    let names = dumps(&dir);
+    assert!(
+        !names.iter().any(|n| n.starts_with("setu-20261011")),
+        "nothing left under the new dump's name: {names:?}"
+    );
+    assert_eq!(rec.file.as_deref(), Some("setu-20261010T030100Z.dump"));
+}
+
+/// Review 0adf3f9, 1: `<data_dir>/backups` swapped for a symlink to a
+/// directory that holds a `setu` directory. The run is a recorded failure;
+/// that directory keeps its mode and its files.
+#[tokio::test]
+async fn a_symlinked_backups_directory_is_a_recorded_failure() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tdb = TestDb::new().await;
+    let db = setu_db::Db::new(tdb.pool.clone());
+    let data = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let victim = elsewhere.path().join("setu");
+    std::fs::create_dir(&victim).unwrap();
+    std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    for day in 1..=9 {
+        std::fs::write(
+            victim.join(format!("setu-202610{day:02}T030000Z.dump")),
+            b"theirs",
+        )
+        .unwrap();
+    }
+    let before = dumps(&victim);
+    std::os::unix::fs::symlink(elsewhere.path(), data.path().join("backups")).unwrap();
+    let runner = Arc::new(FakeDump {
+        fail: false,
+        seen: Mutex::new(vec![]),
+    });
+    let now = Utc.with_ymd_and_hms(2026, 10, 10, 3, 1, 0).unwrap();
+    let rec = self_backup::run_once(&db, runner.clone(), DB_URL, data.path(), now)
+        .await
+        .unwrap();
+    assert!(rec.last_error.is_some(), "a recorded failure");
+    assert!(runner.seen.lock().unwrap().is_empty(), "pg_dump never ran");
+    assert_eq!(dumps(&victim), before, "nothing written or pruned there");
+    let mode = std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o755);
 }

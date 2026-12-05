@@ -145,7 +145,12 @@ pub async fn setup(manifest_src: &str) -> (setu_testkit::TestDb, Fx) {
     let manifest = Manifest::parse(manifest_src)
         .unwrap_or_else(|errors| panic!("test manifest must parse: {errors:?}"));
     let manifest_json = serde_json::to_value(&manifest).unwrap();
-    let app_version = db.apps().upsert_version(&manifest_json).await.unwrap();
+    let app_version = db
+        .apps()
+        .publish_version(&manifest_json)
+        .await
+        .unwrap()
+        .version;
 
     let plan = db.plans().seed_default().await.unwrap();
     let site = create_site(
@@ -183,7 +188,7 @@ pub async fn publish_version(db: &Db, manifest_src: &str) {
     let manifest = Manifest::parse(manifest_src)
         .unwrap_or_else(|errors| panic!("test manifest must parse: {errors:?}"));
     let manifest_json = serde_json::to_value(&manifest).unwrap();
-    db.apps().upsert_version(&manifest_json).await.unwrap();
+    db.apps().publish_version(&manifest_json).await.unwrap();
 }
 
 pub fn test_sealer() -> Sealer {

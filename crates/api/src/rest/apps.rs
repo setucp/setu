@@ -179,10 +179,12 @@ pub async fn validate(
     path = "/api/v1/apps",
     request_body = PublishRequest,
     responses(
-        (status = 201, body = PublishResponse),
+        (status = 201, body = PublishResponse, description = "a new version"),
+        (status = 200, body = PublishResponse, description = "the same manifest was already published"),
         (status = 400, body = super::ErrorBody),
         (status = 401, body = super::ErrorBody),
         (status = 403, body = super::ErrorBody),
+        (status = 409, body = super::ErrorBody, description = "the version is published with another manifest"),
     )
 )]
 pub async fn publish(
@@ -207,7 +209,8 @@ pub async fn publish(
         tracing::error!(error = %e, "manifest re-serialisation failed");
         AppError::internal()
     })?;
-    let row = state.db.apps().upsert_version(&json).await?;
+    let published = state.db.apps().publish_version(&json).await?;
+    let row = published.version;
     let app = state.db.apps().get(&row.app_id).await?;
     let source = match body.url.as_deref() {
         Some(url) => Some(state.db.app_sources().set(&app.id, url).await?),
@@ -217,12 +220,26 @@ pub async fn publish(
         &state.db,
         Some(&caller.id),
         "app.publish",
-        Some(&format!("{}/{}", row.app_id, row.version)),
+        Some(&format!(
+            "{}/{} sha256:{}{}",
+            row.app_id,
+            row.version,
+            published.sha256,
+            if published.created {
+                ""
+            } else {
+                " (unchanged)"
+            }
+        )),
         ip.as_deref(),
     )
     .await;
     Ok((
-        StatusCode::CREATED,
+        if published.created {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
         Json(PublishResponse {
             app: AppOut {
                 id: app.id,
@@ -386,8 +403,10 @@ pub(crate) fn parse_or_validation(src: &str) -> Result<setu_manifest::Manifest, 
 /// True for addresses a manifest URL must never resolve to: loopback,
 /// private, link-local, unspecified, broadcast, multicast, documentation,
 /// benchmarking (198.18.0.0/15), reserved (240.0.0.0/4), software-scope
-/// (0.0.0.0/8) and carrier-grade-NAT ranges (v4, incl. the cloud metadata
-/// address 169.254.169.254 which is link-local), and the v6 equivalents.
+/// (0.0.0.0/8), carrier-grade-NAT and IETF protocol (192.0.0.0/24) ranges
+/// (v4, incl. the cloud metadata address 169.254.169.254 which is
+/// link-local, and Azure's wireserver 168.63.129.16), and the v6
+/// equivalents (incl. Teredo, site-local and v4-translated).
 fn is_non_public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -409,6 +428,12 @@ fn is_non_public(ip: IpAddr) -> bool {
                 || (raw & 0xf000_0000) == 0xf000_0000
                 // 100.64.0.0/10 carrier-grade NAT.
                 || (raw & 0xffc0_0000) == 0x6440_0000
+                // 192.0.0.0/24 IETF protocol assignments (192.0.0.192 was
+                // a metadata address on Oracle's older cloud).
+                || (raw & 0xffff_ff00) == 0xc000_0000
+                // Azure's host agent ("wireserver"): a public-range
+                // address that answers only from inside an Azure VM.
+                || ip == IpAddr::from([168, 63, 129, 16])
         }
         IpAddr::V6(v6) => {
             let seg = v6.segments();
@@ -420,6 +445,10 @@ fn is_non_public(ip: IpAddr) -> bool {
                 || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001)
                 // 2002::/16 6to4: relays to the embedded v4 address.
                 || seg[0] == 0x2002
+                // 2001::/32 Teredo: carries an embedded v4 address.
+                || (seg[0] == 0x2001 && seg[1] == 0)
+                // ::ffff:0:a.b.c.d/96 v4-translated (SIIT).
+                || (seg[..4] == [0, 0, 0, 0] && seg[4] == 0xffff && seg[5] == 0)
                 // ::a.b.c.d v4-compatible (deprecated, still routable by
                 // some stacks).
                 || (seg[..6] == [0, 0, 0, 0, 0, 0] && !v6.is_loopback())
@@ -428,6 +457,8 @@ fn is_non_public(ip: IpAddr) -> bool {
                 // for v6).
                 || (v6.segments()[0] == 0x2001 && v6.segments()[1] == 0x0db8)
                 || (v6.segments()[0] & 0xffc0) == 0xfe80
+                // fec0::/10 deprecated site-local.
+                || (v6.segments()[0] & 0xffc0) == 0xfec0
                 || (v6.segments()[0] & 0xfe00) == 0xfc00
                 || v6
                     .to_ipv4_mapped()
@@ -538,6 +569,39 @@ mod tests {
             assert!(is_non_public(ip), "{bad} must be refused");
         }
         for good in ["2606:4700::1111", "8.8.8.8", "::ffff:8.8.8.8"] {
+            let ip: IpAddr = good.parse().expect(good);
+            assert!(!is_non_public(ip), "{good} is public");
+        }
+    }
+
+    /// The ranges the security review's S-L12 found missing: Azure's
+    /// wireserver, 192.0.0.0/24, Teredo, site-local and v4-translated.
+    #[test]
+    fn non_public_covers_the_s_l12_ranges() {
+        for bad in [
+            "168.63.129.16",
+            "192.0.0.0",
+            "192.0.0.192",
+            "192.0.0.255",
+            "2001::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            "fec0::1",
+            "feff::1",
+            "::ffff:0:808:808",
+            "::ffff:0:a9fe:a9fe",
+        ] {
+            let ip: IpAddr = bad.parse().expect(bad);
+            assert!(is_non_public(ip), "{bad} must be refused");
+        }
+        for good in [
+            "168.63.129.15",
+            "168.63.129.17",
+            "192.0.1.1",
+            "191.255.255.255",
+            "2001:1::1",
+            "2001:4860::8888",
+            "fe7f::1",
+        ] {
             let ip: IpAddr = good.parse().expect(good);
             assert!(!is_non_public(ip), "{good} is public");
         }

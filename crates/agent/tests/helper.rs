@@ -215,8 +215,178 @@ fn unit_input(args: &[&str]) -> Value {
         "args": args,
         "workdir": "exec_dir",
         "memory_mb": 512,
-        "cpu_percent": 50
+        "cpu_percent": 50,
+        "port": 20001
     })
+}
+
+#[test]
+fn write_unit_refuses_a_missing_site_user_and_a_non_site_port() {
+    let t = setup();
+    let err = t
+        .run(Verb::WriteUnit, S, unit_input(&[]))
+        .expect_err("no site user");
+    assert!(matches!(err, HelperError::Refused(_)), "{err:?}");
+    assert!(!dropin_path(&t).exists());
+    t.users.set(S, 30007, 30007);
+    for port in [0, 80, 5432, 7000, 19999, 30000, 65535] {
+        let mut u = unit_input(&[]);
+        u["port"] = json!(port);
+        let err = t.run(Verb::WriteUnit, S, u).expect_err("bad port");
+        assert!(matches!(err, HelperError::Invalid(_)), "{port}: {err:?}");
+    }
+    let mut u = unit_input(&[]);
+    u.as_object_mut().expect("object").remove("port");
+    assert!(t.run(Verb::WriteUnit, S, u).is_err(), "port is required");
+    for port in [20000, 29999] {
+        let mut u = unit_input(&[]);
+        u["port"] = json!(port);
+        t.run(Verb::WriteUnit, S, u).expect("site port");
+        let text = std::fs::read_to_string(dropin_path(&t)).expect("dropin");
+        let own = format!("site_own {{ 30007 . {port} }}");
+        assert_eq!(text.matches(&own).count(), 2, "{text}");
+    }
+}
+
+/// A drop-in as `write-unit` wrote it before the `site_own` lines.
+const OLD_DROPIN: &str = "[Service]
+ExecStart=
+ExecStart=/srv/setu/sites/abcd1234/bin/current/dist/app serve --bind 127.0.0.1:20001 \"100%%\" \"$$HOME\" \"a b\"
+WorkingDirectory=/srv/setu/sites/abcd1234/bin/current/dist
+MemoryMax=512M
+CPUQuota=50%
+";
+
+#[test]
+fn own_port_brings_an_old_dropin_to_the_template_once() {
+    let t = setup();
+    t.users.set(S, 30007, 30007);
+    let path = dropin_path(&t);
+    std::fs::create_dir_all(path.parent().expect("dir")).expect("mkdir");
+    std::fs::write(&path, OLD_DROPIN).expect("old dropin");
+    let out = t
+        .run(Verb::OwnPort, S, json!({"port": 20001}))
+        .expect("own-port");
+    assert_eq!(out, json!({"changed": true, "added": false}));
+    // Exactly what write-unit renders now for the same site.
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read"),
+        include_str!("golden/dropin-abcd1234.conf")
+    );
+    assert_eq!(mode(&path), 0o644);
+    assert_eq!(t.own.owner_of(&path), Some((0, 0)));
+    assert_eq!(t.units.reloads(), 1);
+    assert!(!t.units.calls().iter().any(|c| c.starts_with("nft")));
+
+    // A second run (the next reconcile pass) changes nothing; a running
+    // unit gets its element now.
+    t.units.set_active(&format!("setu-site@{S}.service"), true);
+    let out = t
+        .run(Verb::OwnPort, S, json!({"port": 20001}))
+        .expect("again");
+    assert_eq!(out, json!({"changed": false, "added": true}));
+    assert_eq!(t.units.reloads(), 1);
+    assert!(t
+        .units
+        .calls()
+        .contains(&"nft add 30007 . 20001".to_string()));
+}
+
+#[test]
+fn own_port_deletes_the_element_when_the_unit_stopped_meanwhile() {
+    let t = setup();
+    t.users.set(S, 30007, 30007);
+    let path = dropin_path(&t);
+    std::fs::create_dir_all(path.parent().expect("dir")).expect("mkdir");
+    std::fs::write(&path, include_str!("golden/dropin-abcd1234.conf")).expect("dropin");
+    t.units.set_active(&format!("setu-site@{S}.service"), true);
+    // The unit stops right after the helper read `is_running`: its
+    // ExecStopPost already ran, so the helper deletes the element itself.
+    t.units.stop_on_add(true);
+    let out = t
+        .run(Verb::OwnPort, S, json!({"port": 20001}))
+        .expect("own-port");
+    assert_eq!(out, json!({"changed": false, "added": false}));
+    let calls = t.units.calls();
+    let add = calls.iter().position(|c| c == "nft add 30007 . 20001");
+    let del = calls.iter().position(|c| c == "nft del 30007");
+    assert!(add.is_some() && del > add, "{calls:?}");
+}
+
+#[test]
+fn own_port_adds_the_dropin_element_and_refuses_another_uid() {
+    let t = setup();
+    t.users.set(S, 30007, 30007);
+    let path = dropin_path(&t);
+    std::fs::create_dir_all(path.parent().expect("dir")).expect("mkdir");
+    std::fs::write(&path, include_str!("golden/dropin-abcd1234.conf")).expect("dropin");
+    t.units.set_active(&format!("setu-site@{S}.service"), true);
+    // The drop-in's element wins over a different input port: that is
+    // the element its ExecStopPost deletes.
+    let out = t
+        .run(Verb::OwnPort, S, json!({"port": 20009}))
+        .expect("own-port");
+    assert_eq!(out, json!({"changed": false, "added": true}));
+    let calls = t.units.calls();
+    assert!(
+        calls.contains(&"nft add 30007 . 20001".to_string()),
+        "{calls:?}"
+    );
+    assert!(!calls.iter().any(|c| c.contains("20009")), "{calls:?}");
+
+    t.users.set(S, 30008, 30008);
+    let err = t
+        .run(Verb::OwnPort, S, json!({"port": 20001}))
+        .expect_err("another uid");
+    assert!(err.to_string().contains("uid 30007"), "{err}");
+}
+
+#[test]
+fn own_port_without_a_dropin_writes_nothing() {
+    let t = setup();
+    t.users.set(S, 30007, 30007);
+    let out = t
+        .run(Verb::OwnPort, S, json!({"port": 20001}))
+        .expect("no units dir");
+    assert_eq!(out, json!({"changed": false}));
+    std::fs::create_dir_all(t.root().join("etc/systemd/system")).expect("units dir");
+    let out = t
+        .run(Verb::OwnPort, S, json!({"port": 20001}))
+        .expect("no dropin dir");
+    assert_eq!(out, json!({"changed": false}));
+    assert!(!dropin_path(&t).exists());
+    assert_eq!(t.units.reloads(), 0);
+}
+
+#[test]
+fn own_port_refuses_a_missing_user_a_bad_port_and_a_dropin_without_exec_start() {
+    let t = setup();
+    let err = t
+        .run(Verb::OwnPort, S, json!({"port": 20001}))
+        .expect_err("no user");
+    assert!(matches!(err, HelperError::Refused(_)), "{err:?}");
+    t.users.set(S, 30007, 30007);
+    for port in [0, 5432, 30000] {
+        let err = t
+            .run(Verb::OwnPort, S, json!({"port": port}))
+            .expect_err("bad port");
+        assert!(matches!(err, HelperError::Invalid(_)), "{port}: {err:?}");
+    }
+    let err = t
+        .run(Verb::OwnPort, S, json!({"port": 20001, "uid": 0}))
+        .expect_err("unknown field");
+    assert!(matches!(err, HelperError::Invalid(_)), "{err:?}");
+    let path = dropin_path(&t);
+    std::fs::create_dir_all(path.parent().expect("dir")).expect("mkdir");
+    std::fs::write(&path, "[Service]\nMemoryMax=1M\n").expect("odd dropin");
+    let err = t
+        .run(Verb::OwnPort, S, json!({"port": 20001}))
+        .expect_err("no ExecStart");
+    assert!(matches!(err, HelperError::Refused(_)), "{err:?}");
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read"),
+        "[Service]\nMemoryMax=1M\n"
+    );
 }
 
 fn dropin_path(t: &T) -> PathBuf {
@@ -242,6 +412,7 @@ fn helper_rejects_bad_site_id() {
         (Verb::Backup, json!({"dirs": []})),
         (Verb::Restore, json!({"dirs": []})),
         (Verb::SiteRemove, json!({})),
+        (Verb::OwnPort, json!({"port": 20001})),
     ];
     for bad in [
         "",
@@ -623,6 +794,7 @@ fn helper_refuses_symlinked_parent() {
 #[test]
 fn write_unit_renders_golden_dropin() {
     let t = setup();
+    t.users.set(S, 30007, 30007);
     let out = t
         .run(
             Verb::WriteUnit,
@@ -657,6 +829,7 @@ fn write_unit_renders_golden_dropin() {
 #[test]
 fn write_unit_rejects_newline_percent_and_dollar() {
     let t = setup();
+    t.users.set(S, 30007, 30007);
     // Args: control characters refused; `%`/`$` are escaped, never raw.
     for bad in ["a\nExecStartPre=/bin/sh", "a\rb", "tab\there", "nul\0"] {
         let err = t
@@ -691,12 +864,13 @@ fn write_unit_rejects_newline_percent_and_dollar() {
         .expect("escaped");
     let text = std::fs::read_to_string(dropin_path(&t)).expect("read");
     assert!(text.contains(" \"50%%\" \"$$PATH\" \"$${X}\"\n"), "{text}");
-    assert_eq!(text.lines().count(), 6, "no injected lines: {text}");
+    assert_eq!(text.lines().count(), 8, "no injected lines: {text}");
 }
 
 #[test]
 fn write_unit_returns_changed_false_when_identical() {
     let t = setup();
+    t.users.set(S, 30007, 30007);
     let first = t
         .run(Verb::WriteUnit, S, unit_input(&["serve"]))
         .expect("first");
@@ -1277,6 +1451,7 @@ fn restore_rejects_hostile_tar() {
 #[test]
 fn site_remove_removes_tree() {
     let t = setup();
+    t.users.set(S, 30007, 30007);
     t.create(&["media"]);
     t.run(Verb::WriteUnit, S, unit_input(&[])).expect("unit");
     t.run(Verb::WriteEnv, S, json!([{"name": "A", "value": "b"}]))
@@ -1303,6 +1478,83 @@ fn site_remove_removes_tree() {
     assert!(outside.join("keep").is_file(), "symlink target untouched");
     // Idempotent.
     t.run(Verb::SiteRemove, S, json!({})).expect("again");
+}
+
+/// `depth` nested `d` directories under `base`, built fd by fd (the
+/// path gets longer than PATH_MAX), with a file at the bottom.
+fn deep_tree(base: &Path, depth: usize) {
+    use nix::fcntl::{openat, OFlag};
+    use nix::sys::stat::{mkdirat, Mode};
+    use std::os::fd::AsFd;
+    let flags = OFlag::O_DIRECTORY | OFlag::O_RDONLY | OFlag::O_CLOEXEC;
+    std::fs::create_dir_all(base).expect("mkdir base");
+    let mut cur = openat(nix::fcntl::AT_FDCWD, base, flags, Mode::empty()).expect("open base");
+    for _ in 0..depth {
+        mkdirat(cur.as_fd(), "d", Mode::from_bits_truncate(0o755)).expect("mkdir");
+        cur = openat(cur.as_fd(), "d", flags, Mode::empty()).expect("open");
+    }
+    let f = openat(
+        cur.as_fd(),
+        "f",
+        OFlag::O_CREAT | OFlag::O_WRONLY | OFlag::O_CLOEXEC,
+        Mode::from_bits_truncate(0o644),
+    )
+    .expect("file");
+    drop(f);
+}
+
+/// S-L15: a tree deeper than the fd limit (1,024 by default) the site
+/// user built under run/ goes with the site.
+#[test]
+fn site_remove_removes_a_2000_level_tree() {
+    let t = setup();
+    t.create(&["media"]);
+    deep_tree(&t.site("run"), 2000);
+    deep_tree(&t.site("data/media"), 2000);
+    t.run(Verb::SiteRemove, S, json!({})).expect("remove");
+    assert!(!t.site("").exists(), "site tree gone");
+    assert!(t.users.get(S).is_none(), "user gone");
+}
+
+/// S-L15: when the tree cannot be removed, the user stays, so the files
+/// never belong to a freed uid and a retry can finish the job.
+#[test]
+fn site_remove_keeps_the_user_when_the_tree_stays() {
+    if nix::unistd::geteuid().is_root() {
+        return; // root ignores the directory mode this test relies on
+    }
+    let t = setup();
+    t.create(&["media"]);
+    let locked = t.site("data/media/locked");
+    std::fs::create_dir_all(&locked).expect("mkdir");
+    std::fs::write(locked.join("f"), b"x").expect("write");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).expect("chmod");
+    let err = t
+        .run(Verb::SiteRemove, S, json!({}))
+        .expect_err("tree stays");
+    assert!(matches!(err, HelperError::Io(..)), "{err:?}");
+    assert!(t.users.get(S).is_some(), "user kept while its files remain");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    t.run(Verb::SiteRemove, S, json!({})).expect("retry");
+    assert!(!t.site("").exists(), "site tree gone");
+    assert!(t.users.get(S).is_none(), "user gone");
+}
+
+/// S-L15: a backup refuses a tree past its depth bound by name instead of
+/// failing on the fd limit.
+#[test]
+fn backup_refuses_a_2000_level_tree_by_name() {
+    let t = setup();
+    t.create(&["media"]);
+    t.files_belong_to_site_user();
+    deep_tree(&t.site("data/media/deep"), 2000);
+    let err = t
+        .run_io(Verb::Backup, json!({"dirs": ["media"]}), b"")
+        .expect_err("too deep");
+    let msg = err.to_string();
+    assert!(matches!(err, HelperError::Refused(_)), "{msg}");
+    assert!(msg.starts_with("refused: data/media/deep/d/d/"), "{msg}");
+    assert!(msg.contains("256 directories deep"), "{msg}");
 }
 
 #[test]
@@ -1394,5 +1646,148 @@ fn unit_show_skips_du_when_data_bytes_is_false() {
     assert!(
         measured["data_bytes"].as_u64().expect("bytes") >= 4096,
         "default still measures"
+    );
+}
+
+/// Fable 8871d8f F3: site-remove deletes the user's `site_own` elements
+/// itself, before `userdel`, also when the stop fails (the drop-in's
+/// `ExecStopPost` never runs then, or runs without the drop-in).
+#[test]
+fn site_remove_deletes_the_firewall_elements_even_when_the_stop_fails() {
+    for fail_stop in [false, true] {
+        let t = setup();
+        t.users.set(S, 30007, 30007);
+        t.create(&["media"]);
+        t.run(Verb::WriteUnit, S, unit_input(&[])).expect("unit");
+        t.run(Verb::Unit, S, json!({"op": "start"})).expect("start");
+        t.units.fail_stop(fail_stop);
+        t.run(Verb::SiteRemove, S, json!({})).expect("remove");
+        let calls = t.units.calls();
+        let stop = calls
+            .iter()
+            .position(|c| c == &format!("stop setu-site@{S}.service"))
+            .expect("stop asked");
+        let del = calls
+            .iter()
+            .position(|c| c == "nft del 30007")
+            .unwrap_or_else(|| panic!("elements deleted (fail_stop {fail_stop}): {calls:?}"));
+        assert!(stop < del, "{calls:?}");
+        assert!(t.users.get(S).is_none(), "user gone");
+    }
+}
+
+#[test]
+fn own_ports_of_reads_the_uid_elements_of_the_listed_set() {
+    use setu_agent::helper::own_ports_of;
+    let listed = r#"{"nftables": [{"metainfo": {"version": "1.0.9"}},
+      {"set": {"family": "inet", "name": "site_own", "table": "setu",
+        "type": ["uid", "inet_service"], "handle": 4,
+        "elem": [{"concat": [30007, 20001]}, {"concat": [30008, 20002]},
+                 {"concat": [30007, 20009]}]}}]}"#;
+    assert_eq!(own_ports_of(listed, 30007).expect("parse"), [20001, 20009]);
+    assert_eq!(
+        own_ports_of(listed, 30001).expect("parse"),
+        Vec::<u16>::new()
+    );
+    let empty = r#"{"nftables": [{"metainfo": {}}, {"set": {"name": "site_own"}}]}"#;
+    assert_eq!(
+        own_ports_of(empty, 30007).expect("empty set"),
+        Vec::<u16>::new()
+    );
+    for bad in [
+        "not json",
+        r#"{"x": 1}"#,
+        r#"{"nftables": [{"set": {"elem": [{"concat": ["setu-x", 20001]}]}}]}"#,
+        r#"{"nftables": [{"set": {"elem": [30007]}}]}"#,
+        r#"{"nftables": [{"set": {"elem": [{"concat": [30007, 70000]}]}}]}"#,
+    ] {
+        assert!(own_ports_of(bad, 30007).is_err(), "{bad}");
+    }
+}
+
+/// Fable 8871d8f nit: an old drop-in whose app argument holds the word
+/// `site_own` is still brought up to the template.
+#[test]
+fn own_port_backfills_a_dropin_whose_argument_says_site_own() {
+    let t = setup();
+    t.users.set(S, 30007, 30007);
+    let path = dropin_path(&t);
+    std::fs::create_dir_all(path.parent().expect("dir")).expect("mkdir");
+    let old = OLD_DROPIN.replacen("serve --bind", "serve --tag site_own --bind", 1);
+    assert_ne!(old, OLD_DROPIN);
+    std::fs::write(&path, &old).expect("old dropin");
+    let out = t
+        .run(Verb::OwnPort, S, json!({"port": 20001}))
+        .expect("own-port");
+    assert_eq!(out["changed"], true);
+    let text = std::fs::read_to_string(&path).expect("read");
+    assert!(
+        text.contains(
+            "ExecStartPre=-+/usr/sbin/nft add element inet setu site_own { 30007 . 20001 }"
+        ),
+        "{text}"
+    );
+}
+
+/// 59a1a68 Opus 1 / Fable 4: a unit left `deactivating` after the add
+/// (its ExecStopPost may have run) is not running: the element goes.
+#[test]
+fn own_port_deletes_the_element_when_the_unit_is_deactivating() {
+    let t = setup();
+    t.users.set(S, 30007, 30007);
+    let path = dropin_path(&t);
+    std::fs::create_dir_all(path.parent().expect("dir")).expect("mkdir");
+    std::fs::write(&path, include_str!("golden/dropin-abcd1234.conf")).expect("dropin");
+    t.units.set_active(&format!("setu-site@{S}.service"), true);
+    t.units.deactivate_on_add(true);
+    let out = t
+        .run(Verb::OwnPort, S, json!({"port": 20001}))
+        .expect("own-port");
+    assert_eq!(out, json!({"changed": false, "added": false}));
+    let calls = t.units.calls();
+    let add = calls.iter().position(|c| c == "nft add 30007 . 20001");
+    let del = calls.iter().position(|c| c == "nft del 30007");
+    assert!(add.is_some() && del > add, "{calls:?}");
+}
+
+/// 7cb1663 Opus nit 1: a unit already `deactivating` gets no add (and so
+/// no add-then-delete round trip).
+#[test]
+fn own_port_skips_the_add_for_a_deactivating_unit() {
+    let t = setup();
+    t.users.set(S, 30007, 30007);
+    let path = dropin_path(&t);
+    std::fs::create_dir_all(path.parent().expect("dir")).expect("mkdir");
+    std::fs::write(&path, include_str!("golden/dropin-abcd1234.conf")).expect("dropin");
+    t.units.set_deactivating(&format!("setu-site@{S}.service"));
+    let out = t
+        .run(Verb::OwnPort, S, json!({"port": 20001}))
+        .expect("own-port");
+    assert_eq!(out, json!({"changed": false, "added": false}));
+    let calls = t.units.calls();
+    assert!(!calls.iter().any(|c| c.starts_with("nft ")), "{calls:?}");
+}
+
+/// 59a1a68 Opus 5: an own `nft` line that is not the template's is
+/// refused, not taken as "already up to date" with the input port added.
+#[test]
+fn own_port_refuses_an_unparsable_own_line() {
+    let t = setup();
+    t.users.set(S, 30007, 30007);
+    let path = dropin_path(&t);
+    std::fs::create_dir_all(path.parent().expect("dir")).expect("mkdir");
+    let golden = include_str!("golden/dropin-abcd1234.conf");
+    let bad = golden.replacen("site_own { 30007 . 20001 }", "site_own { 30007 }", 1);
+    assert_ne!(bad, golden);
+    std::fs::write(&path, &bad).expect("dropin");
+    t.units.set_active(&format!("setu-site@{S}.service"), true);
+    let err = t
+        .run(Verb::OwnPort, S, json!({"port": 20001}))
+        .expect_err("unparsable own line");
+    assert!(err.to_string().contains("not the template's"), "{err}");
+    assert!(
+        !t.units.calls().iter().any(|c| c.starts_with("nft add")),
+        "{:?}",
+        t.units.calls()
     );
 }

@@ -77,12 +77,20 @@ async fn check_inner(
         tracing::error!(error = %e, "manifest re-serialisation failed");
         AppError::internal()
     })?;
-    let row = db.apps().upsert_version(&json).await?;
+    let published = db.apps().publish_version(&json).await?;
+    if !published.created {
+        // Published by someone else between the lookup above and now.
+        return Ok(None);
+    }
+    let row = published.version;
     audit(
         db,
         None,
         "app.publish",
-        Some(&format!("{}/{} (followed)", row.app_id, row.version)),
+        Some(&format!(
+            "{}/{} sha256:{} (followed)",
+            row.app_id, row.version, published.sha256
+        )),
         None,
     )
     .await;

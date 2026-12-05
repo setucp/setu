@@ -34,7 +34,7 @@ export function resolveTheme(theme: Theme): ResolvedTheme {
   return theme;
 }
 
-/** Puts `.dark` on <html> (or takes it off). Same logic as index.html. */
+/** Puts `.dark` on <html> (or takes it off). Same logic as public/theme-init.js. */
 export function applyTheme(theme: Theme): ResolvedTheme {
   const resolved = resolveTheme(theme);
   document.documentElement.classList.toggle("dark", resolved === "dark");

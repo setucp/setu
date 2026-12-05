@@ -149,6 +149,23 @@ fn write_executable(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
+/// `fsync` the directory holding `path`, making a rename into it durable.
+fn sync_parent(path: &Path) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or_else(|| Path::new("/"));
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// Copy `from` to `to` with mode exactly 0755 whatever root's umask is
+/// (the agent unit runs it as `setu`, and the helper refuses any other
+/// mode), synced before the caller renames it into place (S-I5).
+fn stage_binary(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::copy(from, to)?;
+    let f = std::fs::File::open(to)?;
+    f.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+    f.sync_all()
+}
+
 fn systemctl(args: &[&str]) -> bool {
     Command::new("systemctl")
         .args(args)
@@ -161,7 +178,9 @@ fn unit_enabled(unit: &str) -> bool {
 }
 
 /// Takes a control-plane backup into the self-backup directory; the dump
-/// is handed to the owner of that directory (`setu`), since root wrote it.
+/// belongs to the owner of that directory (`setu`): `self_backup` hands it
+/// over with `fchown` on the open file (S-M4: a `chown` by path here
+/// followed a symlink planted at the dump's name).
 async fn backup_control_plane() -> Result<String, String> {
     let config = setu_common::Config::load().map_err(|e| e.to_string())?;
     let db = setu_db::Db::connect(&config.database_url)
@@ -183,10 +202,6 @@ async fn backup_control_plane() -> Result<String, String> {
     }
     let dir = crate::self_backup::backup_dir(&config.data_dir);
     let file = dir.join(rec.file.unwrap_or_default());
-    if let Ok(meta) = std::fs::metadata(&dir) {
-        use std::os::unix::fs::MetadataExt as _;
-        let _ = std::os::unix::fs::chown(&file, Some(meta.uid()), Some(meta.gid()));
-    }
     Ok(file.display().to_string())
 }
 
@@ -274,9 +289,17 @@ pub async fn run(args: UpgradeArgs) -> Result<(), String> {
     }
 
     let staged = Path::new(INSTALL_PATH).with_file_name(".setu.new");
-    std::fs::copy(&new_bin, &staged).map_err(|e| format!("cannot stage the binary: {e}"))?;
+    stage_binary(&new_bin, &staged).map_err(|e| format!("cannot stage the binary: {e}"))?;
     std::fs::rename(&staged, INSTALL_PATH)
         .map_err(|e| format!("cannot install {INSTALL_PATH}: {e}"))?;
+    // Sync the directory too, so the rename itself survives a power loss.
+    // The binary is already in place, so a failure here is only reported:
+    // the next `setu upgrade` repeats the step.
+    if let Err(e) = sync_parent(Path::new(INSTALL_PATH)) {
+        say(&format!(
+            "warning: cannot sync the directory of {INSTALL_PATH}: {e}"
+        ));
+    }
     say(&format!("Installed setu {version}"));
 
     if control_plane {
@@ -314,6 +337,21 @@ pub async fn run(args: UpgradeArgs) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_binary_is_0755_whatever_the_source_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("setu");
+        std::fs::write(&from, b"bin").unwrap();
+        // What a 077 umask leaves of write_executable's 0755.
+        std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let to = dir.path().join(".setu.new");
+        stage_binary(&from, &to).unwrap();
+        let mode = std::fs::metadata(&to).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o755);
+        assert_eq!(std::fs::read(&to).unwrap(), b"bin");
+    }
 
     #[test]
     fn sums_match_text_and_binary_mode() {
@@ -375,5 +413,12 @@ mod tests {
             0o755
         );
         assert!(extract_binary(b"not gzip", dir.path()).is_err());
+    }
+
+    #[test]
+    fn sync_parent_syncs_an_existing_directory_only() {
+        let dir = tempfile::tempdir().expect("tmp");
+        sync_parent(&dir.path().join("setu")).expect("existing directory");
+        assert!(sync_parent(&dir.path().join("gone/setu")).is_err());
     }
 }
