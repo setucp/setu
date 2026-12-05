@@ -300,7 +300,7 @@ fn own_port_deletes_the_element_when_the_unit_stopped_meanwhile() {
     std::fs::create_dir_all(path.parent().expect("dir")).expect("mkdir");
     std::fs::write(&path, include_str!("golden/dropin-abcd1234.conf")).expect("dropin");
     t.units.set_active(&format!("setu-site@{S}.service"), true);
-    // The unit stops right after the helper read `is_active`: its
+    // The unit stops right after the helper read `is_running`: its
     // ExecStopPost already ran, so the helper deletes the element itself.
     t.units.stop_on_add(true);
     let out = t
@@ -1748,6 +1748,24 @@ fn own_port_deletes_the_element_when_the_unit_is_deactivating() {
     let add = calls.iter().position(|c| c == "nft add 30007 . 20001");
     let del = calls.iter().position(|c| c == "nft del 30007");
     assert!(add.is_some() && del > add, "{calls:?}");
+}
+
+/// 7cb1663 Opus nit 1: a unit already `deactivating` gets no add (and so
+/// no add-then-delete round trip).
+#[test]
+fn own_port_skips_the_add_for_a_deactivating_unit() {
+    let t = setup();
+    t.users.set(S, 30007, 30007);
+    let path = dropin_path(&t);
+    std::fs::create_dir_all(path.parent().expect("dir")).expect("mkdir");
+    std::fs::write(&path, include_str!("golden/dropin-abcd1234.conf")).expect("dropin");
+    t.units.set_deactivating(&format!("setu-site@{S}.service"));
+    let out = t
+        .run(Verb::OwnPort, S, json!({"port": 20001}))
+        .expect("own-port");
+    assert_eq!(out, json!({"changed": false, "added": false}));
+    let calls = t.units.calls();
+    assert!(!calls.iter().any(|c| c.starts_with("nft ")), "{calls:?}");
 }
 
 /// 59a1a68 Opus 5: an own `nft` line that is not the template's is

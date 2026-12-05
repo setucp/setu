@@ -352,7 +352,9 @@ pub fn own_port(
         true
     };
     let unit = unit_name(short);
-    let mut added = ctx.units.is_active(&unit)?;
+    // `is_running` for both reads: a unit already `deactivating` gets no
+    // add (and no add-then-delete round trip).
+    let mut added = ctx.units.is_running(&unit)?;
     if added {
         ctx.units.nft_add_own(uid, port)?;
         // The unit may have stopped between the check and the add, after
@@ -645,6 +647,13 @@ impl FakeSystemctl {
         }
     }
 
+    /// Put `unit` in `deactivating` now (stopping, not yet `inactive`).
+    pub fn set_deactivating(&self, unit: &str) {
+        let mut inner = self.lock();
+        inner.active.insert(unit.to_string());
+        inner.deactivating.insert(unit.to_string());
+    }
+
     pub fn calls(&self) -> Vec<String> {
         self.lock().calls.clone()
     }
@@ -655,7 +664,7 @@ impl FakeSystemctl {
     }
 
     /// The next `nft_add_own` stops every unit (a crash right after the
-    /// helper read `is_active`).
+    /// helper read `is_running`).
     pub fn stop_on_add(&self, stop: bool) {
         self.lock().stop_on_add = stop;
     }
