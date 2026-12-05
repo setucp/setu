@@ -59,6 +59,8 @@ pub struct AppState {
     pub resolver: Arc<dyn crate::dns::DomainResolver>,
     /// Open site-log streams per operator and per server (S-M3).
     pub log_streams: crate::streams::LogStreams,
+    /// Open job-log streams per operator and over the control plane (S-L6).
+    pub job_log_streams: crate::streams::LogStreams,
     login_failures: Arc<tokio::sync::Mutex<HashMap<IpAddr, Vec<Instant>>>>,
     account_failures: Arc<tokio::sync::Mutex<AccountLimiter>>,
     agent_polls: Arc<tokio::sync::Mutex<HashMap<String, Vec<Instant>>>>,
@@ -98,7 +100,8 @@ impl AppState {
             notifier,
             fetcher: Arc::new(crate::follow::HttpFetcher),
             resolver: Arc::new(crate::dns::SystemResolver::default()),
-            log_streams: crate::streams::LogStreams::default(),
+            log_streams: crate::streams::LogStreams::sites(),
+            job_log_streams: crate::streams::LogStreams::jobs(),
             login_failures: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             account_failures: Arc::new(tokio::sync::Mutex::new(AccountLimiter::default())),
             agent_polls: Arc::new(tokio::sync::Mutex::new(HashMap::new())),

@@ -7,6 +7,13 @@ matching the tag.
 
 ### Security
 
+- **Job log streams are capped (S-L6, low).** A viewer could keep any
+  number of `GET /api/v1/jobs/{id}/log` tails open, each reading the job
+  row every 500 ms from the control plane's ten database connections.
+  An operator now holds at most four live tails and the control plane
+  sixteen; one more is 429 (the panel retries, then shows the stored
+  log). A finished job's log is sent once and is not counted. Site log
+  streams were capped with S-M3.
 - **Release downloads check every redirect and stop at 2 GiB (S-L1,
   low).** The agent checked only the first URL of a release download;
   redirects were followed to plain http or to any host. Each hop now

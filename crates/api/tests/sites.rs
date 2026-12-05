@@ -1948,6 +1948,70 @@ async fn job_log_sse_tails_until_done_and_escapes_lines() {
     );
 }
 
+/// S-L6: an operator holds at most four live job-log tails; the fifth is
+/// 429, the tails of a job that finished end and free their slots, and a
+/// finished job's log (sent once, no polling) takes no slot.
+#[tokio::test]
+async fn job_log_sse_tails_are_capped_per_operator() {
+    let tdb = TestDb::new().await;
+    let srv = TestServer::spawn(tdb, FakeAgent::new()).await;
+    srv.kill_runner().await;
+    let owner = srv.login_as_owner().await;
+    let jobs = srv.db.jobs();
+    let first = jobs
+        .enqueue("delete_backup", None, None, None)
+        .await
+        .expect("enqueue");
+    let first_url = srv.url(&format!("/api/v1/jobs/{}/log", first.id));
+
+    let mut open = Vec::new();
+    for _ in 0..4 {
+        let resp = owner.get(&first_url).send().await.expect("job log sends");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        open.push(resp);
+    }
+    let refused = owner.get(&first_url).send().await.expect("job log sends");
+    assert_eq!(refused.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+    // The job finishes: its four tails end at their next poll.
+    let claimed = jobs
+        .claim("w-cap", Duration::from_secs(120))
+        .await
+        .expect("claim")
+        .expect("a job");
+    assert_eq!(claimed.id, first.id);
+    jobs.finish(&first.id, "w-cap", true, None)
+        .await
+        .expect("finish");
+    let second = jobs
+        .enqueue("delete_backup", None, None, None)
+        .await
+        .expect("enqueue");
+    let second_url = srv.url(&format!("/api/v1/jobs/{}/log", second.id));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut tails = Vec::new();
+    while tails.len() < 4 {
+        let resp = owner.get(&second_url).send().await.expect("job log sends");
+        if resp.status() == reqwest::StatusCode::OK {
+            tails.push(resp);
+            continue;
+        }
+        assert_eq!(resp.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            tokio::time::Instant::now() <= deadline,
+            "the finished job's tails kept their slots"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    drop(open);
+
+    // At the cap, the finished job's log is still served.
+    let done = owner.get(&first_url).send().await.expect("job log sends");
+    assert_eq!(done.status(), reqwest::StatusCode::OK);
+    let refused = owner.get(&second_url).send().await.expect("job log sends");
+    assert_eq!(refused.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+}
+
 /// A backup of a live site is deleted by a job on that site, so the
 /// one-active-job-per-site index keeps it from racing the site's update
 /// or restore that may read the backup (M6): while the site has an

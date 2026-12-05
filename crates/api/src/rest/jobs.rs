@@ -88,6 +88,7 @@ pub async fn get(
         (status = 200, description = "SSE log tail (`data: <line>` events, then `event: end`)"),
         (status = 401, body = super::ErrorBody),
         (status = 404, body = super::ErrorBody),
+        (status = 429, body = super::ErrorBody),
     )
 )]
 pub async fn log(
@@ -96,13 +97,26 @@ pub async fn log(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
     use super::sse;
-    require_role(&session, Role::Viewer).await?;
+    let operator = require_role(&session, Role::Viewer).await?;
     let job = state.db.jobs().get(&id).await?;
+    // A finished job's log is sent once and the stream ends; only a live
+    // tail polls the database, so only it takes a slot (S-L6).
+    let active = |status: &str| status == "queued" || status == "running";
+    let slot = if active(&job.status) {
+        Some(
+            state
+                .job_log_streams
+                .open(&operator.id, crate::streams::JOB_SCOPE)?,
+        )
+    } else {
+        None
+    };
 
     let (tx, rx) = mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(64);
     let db = state.db.clone();
     tokio::spawn(sse::with_lifetime(tx, move |mut tx| async move {
-        let active = |status: &str| status == "queued" || status == "running";
+        // Held until the stream task ends, however it ends.
+        let _slot = slot;
         // Backlog first (the whole log for a finished job).
         for line in job.log.lines() {
             if !sse::send(&mut tx, sse::data(line)).await {

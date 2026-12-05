@@ -1,9 +1,16 @@
-//! Caps on live site-log streams (security review S-M3, S-L6). Each open
-//! `GET /api/v1/sites/{id}/logs` keeps one `fetch_logs` in its server's
-//! command queue every ~2 s, and a server's agent takes at most
-//! 600 polls a minute, so open streams are bounded per operator and per
-//! server. A stream holds a [`StreamSlot`] for its lifetime; dropping it
-//! (the stream task ending, however it ends) frees the slot.
+//! Caps on live log streams (security review S-M3, S-L6).
+//!
+//! - Site logs: each open `GET /api/v1/sites/{id}/logs` keeps one
+//!   `fetch_logs` in its server's command queue every ~2 s, and a server's
+//!   agent takes at most 600 polls a minute, so open streams are bounded
+//!   per operator and per server ([`LogStreams::sites`]).
+//! - Job logs: each open `GET /api/v1/jobs/{id}/log` reads the job row
+//!   every 500 ms from the control plane's 10-connection pool, so open
+//!   streams are bounded per operator and over the whole control plane
+//!   ([`LogStreams::jobs`], one scope).
+//!
+//! A stream holds a [`StreamSlot`] for its lifetime; dropping it (the
+//! stream task ending, however it ends) frees the slot.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -17,6 +24,13 @@ pub const MAX_STREAMS_PER_OPERATOR: usize = 4;
 /// 600 polls a minute, leaving the rest to job commands (which are also
 /// delivered first, `next_for`).
 pub const MAX_STREAMS_PER_SERVER: usize = 8;
+/// Live job-log streams one operator may hold, over all their sessions.
+pub const MAX_JOB_STREAMS_PER_OPERATOR: usize = 4;
+/// Live job-log streams over the whole control plane: 16 streams read a
+/// job row 32 times a second at most.
+pub const MAX_JOB_STREAMS: usize = 16;
+/// The one scope every job-log stream counts against.
+pub const JOB_SCOPE: &str = "jobs";
 
 #[derive(Default)]
 struct Counts {
@@ -24,11 +38,21 @@ struct Counts {
     per_server: HashMap<String, usize>,
 }
 
-/// The open-stream counters shared by every handler (`Clone` shares
-/// them).
-#[derive(Clone, Default)]
+/// The open-stream counters of one kind of stream, shared by every
+/// handler (`Clone` shares them). A stream counts against its operator
+/// and its scope (a server for site logs, [`JOB_SCOPE`] for job logs).
+#[derive(Clone)]
 pub struct LogStreams {
     counts: Arc<Mutex<Counts>>,
+    per_operator: usize,
+    per_scope: usize,
+    scope_full: &'static str,
+}
+
+impl Default for LogStreams {
+    fn default() -> Self {
+        Self::sites()
+    }
 }
 
 impl std::fmt::Debug for LogStreams {
@@ -38,21 +62,48 @@ impl std::fmt::Debug for LogStreams {
 }
 
 impl LogStreams {
-    /// Take a slot for a stream `operator_id` opens on `server_id`, or
-    /// 429 when either cap is reached (nothing is counted then).
+    /// Site-log streams: [`MAX_STREAMS_PER_OPERATOR`] per operator,
+    /// [`MAX_STREAMS_PER_SERVER`] per server.
+    pub fn sites() -> Self {
+        Self::with_caps(
+            MAX_STREAMS_PER_OPERATOR,
+            MAX_STREAMS_PER_SERVER,
+            "too many open log streams on this server; retry later",
+        )
+    }
+
+    /// Job-log streams: [`MAX_JOB_STREAMS_PER_OPERATOR`] per operator,
+    /// [`MAX_JOB_STREAMS`] in [`JOB_SCOPE`].
+    pub fn jobs() -> Self {
+        Self::with_caps(
+            MAX_JOB_STREAMS_PER_OPERATOR,
+            MAX_JOB_STREAMS,
+            "too many open job log streams; retry later",
+        )
+    }
+
+    fn with_caps(per_operator: usize, per_scope: usize, scope_full: &'static str) -> Self {
+        Self {
+            counts: Arc::default(),
+            per_operator,
+            per_scope,
+            scope_full,
+        }
+    }
+
+    /// Take a slot for a stream `operator_id` opens in `server_id` (the
+    /// scope), or 429 when either cap is reached (nothing is counted then).
     pub fn open(&self, operator_id: &str, server_id: &str) -> Result<StreamSlot, AppError> {
         let mut counts = self.lock();
         let by_operator = counts.per_operator.get(operator_id).copied().unwrap_or(0);
-        if by_operator >= MAX_STREAMS_PER_OPERATOR {
+        if by_operator >= self.per_operator {
             return Err(AppError::rate_limited(
                 "too many open log streams; close one and retry",
             ));
         }
         let by_server = counts.per_server.get(server_id).copied().unwrap_or(0);
-        if by_server >= MAX_STREAMS_PER_SERVER {
-            return Err(AppError::rate_limited(
-                "too many open log streams on this server; retry later",
-            ));
+        if by_server >= self.per_scope {
+            return Err(AppError::rate_limited(self.scope_full));
         }
         *counts
             .per_operator
@@ -109,7 +160,33 @@ fn release(map: &mut HashMap<String, usize>, key: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{LogStreams, MAX_STREAMS_PER_OPERATOR, MAX_STREAMS_PER_SERVER};
+    use super::{
+        LogStreams, JOB_SCOPE, MAX_JOB_STREAMS, MAX_JOB_STREAMS_PER_OPERATOR,
+        MAX_STREAMS_PER_OPERATOR, MAX_STREAMS_PER_SERVER,
+    };
+
+    #[test]
+    fn job_streams_are_capped_per_operator_and_over_the_control_plane() {
+        let jobs = LogStreams::jobs();
+        let mine: Vec<_> = (0..MAX_JOB_STREAMS_PER_OPERATOR)
+            .map(|_| jobs.open("op", JOB_SCOPE))
+            .collect::<Result<_, _>>()
+            .unwrap_or_default();
+        assert_eq!(mine.len(), MAX_JOB_STREAMS_PER_OPERATOR);
+        assert!(jobs.open("op", JOB_SCOPE).is_err());
+        let others: Vec<_> = (0..MAX_JOB_STREAMS - MAX_JOB_STREAMS_PER_OPERATOR)
+            .map(|i| jobs.open(&format!("other{}", i / 4), JOB_SCOPE))
+            .collect::<Result<_, _>>()
+            .unwrap_or_default();
+        assert_eq!(others.len(), MAX_JOB_STREAMS - MAX_JOB_STREAMS_PER_OPERATOR);
+        // The control plane is full: a fresh operator is refused too.
+        assert!(jobs.open("fresh", JOB_SCOPE).is_err());
+        assert_eq!(jobs.counts("fresh", JOB_SCOPE), (0, MAX_JOB_STREAMS));
+        drop(mine);
+        assert!(jobs.open("fresh", JOB_SCOPE).is_ok());
+        // Site-log streams are counted apart.
+        assert!(LogStreams::sites().open("op", "srv").is_ok());
+    }
 
     #[test]
     fn an_operator_holds_at_most_four_streams_and_a_closed_one_frees_its_slot() {
