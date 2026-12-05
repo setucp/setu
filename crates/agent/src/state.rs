@@ -88,7 +88,7 @@ impl std::fmt::Debug for SiteRecord {
 
 /// One persisted command result; `posted` once the control plane
 /// acknowledged it. Results of read-only commands (`status`,
-/// `fetch_logs`, `fetch_system_logs`, `inventory`) are not written here
+/// `fetch_logs`, `fetch_system_logs`, `inventory`, `cert_status`) are not written here
 /// any more (S-L8: re-running one is harmless, and a log page can be
 /// 1 MiB); `read_only` marks the ones an older agent wrote, dropped once
 /// posted.
@@ -420,15 +420,20 @@ impl StateStore {
                 return Ok(());
             }
         }
-        self.update(|st| {
-            if let Some(i) = st.recent.iter().position(|r| r.id == id) {
-                if st.recent[i].read_only {
-                    st.recent.remove(i);
-                } else {
-                    st.recent[i].posted = true;
-                }
-            }
-        })
+        // An id in neither place (a read-only result evicted from `held`,
+        // or one already posted) changes nothing: no rewrite, no fsync.
+        let mut st = self.lock();
+        let Some(i) = st.recent.iter().position(|r| r.id == id) else {
+            return Ok(());
+        };
+        if st.recent[i].read_only {
+            st.recent.remove(i);
+        } else if st.recent[i].posted {
+            return Ok(());
+        } else {
+            st.recent[i].posted = true;
+        }
+        st.save(&self.path)
     }
 
     /// Results never acknowledged, oldest first; the held read-only

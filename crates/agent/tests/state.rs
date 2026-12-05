@@ -104,6 +104,16 @@ fn state_round_trips_and_caps_results() {
     }
     assert!(store.cached("ro0").is_none(), "oldest dropped");
     assert!(store.cached(&format!("ro{HELD_CAP}")).is_some());
+    // Posting the evicted one (its task still posts it) rewrites nothing:
+    // no new file, same bytes (review of 5f05934, finding 1).
+    let ino =
+        |p: &std::path::Path| std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(p).unwrap());
+    let (before, bytes) = (ino(&path), std::fs::read(&path).expect("read"));
+    store.mark_posted("ro0").expect("evicted");
+    store.mark_posted("c10").expect("already posted");
+    store.mark_posted("never-seen").expect("unknown");
+    assert_eq!(ino(&path), before, "state.json not rewritten");
+    assert_eq!(std::fs::read(&path).expect("read"), bytes);
     // A read-only entry an older agent saved still leaves once posted.
     store
         .update(|s| s.push_result(result("old-ro"), true))

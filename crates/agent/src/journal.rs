@@ -1,10 +1,13 @@
 //! Site logs: `journalctl -u setu-site@<short> -o json` run as the agent
 //! user (member of `systemd-journal`), never through the helper.
 //!
-//! A page has a byte budget as well as a line count (S-L8): journald keeps
-//! lines up to `LineMax` (48 KiB by default), so 200 lines of a site that
-//! logs long lines would be ~10 MiB. A line is cut at [`MAX_LINE_BYTES`],
-//! and a page ends early at [`MAX_PAGE_BYTES`] of lines (or
+//! journalctl runs without `--all`, so it writes a field of 4,096 bytes or
+//! more as `null`: that bounds one entry, and such a line shows as
+//! [`LONG_LINE`] in its place (it is not shown, nor silently left out).
+//!
+//! A page has a byte budget as well as a line count (S-L8): up to 5,000
+//! lines of almost 4 KiB would be ~20 MiB. A line is still cut at
+//! [`MAX_LINE_BYTES`] as a guard, and a page ends early at [`MAX_PAGE_BYTES`] of lines (or
 //! [`MAX_RAW_BYTES`] of journalctl output): its cursor is then the last
 //! entry it holds, so the next page starts right after it. journalctl's
 //! output is read as it comes, and journalctl is stopped once a page is full.
@@ -26,6 +29,10 @@ pub const MAX_PAGE_BYTES: usize = 1024 * 1024;
 /// Most bytes of journalctl output read for one page (JSON carries other
 /// fields, and a non-UTF-8 message as an array of numbers).
 pub const MAX_RAW_BYTES: usize = 8 * MAX_PAGE_BYTES;
+
+/// The line shown for a message journalctl wrote as `null` (4,096 bytes
+/// or more, field name included).
+pub const LONG_LINE: &str = "… (a line over 4 KiB is not shown)";
 
 /// Most bytes of journalctl's stderr kept for an error message.
 const MAX_STDERR: u64 = 4 * 1024;
@@ -97,13 +104,19 @@ impl Page {
             return true;
         }
         let full = |used: usize, add: usize, max: usize| used.saturating_add(add) > max;
-        if self.entries > 0 && full(self.raw, line.len(), MAX_RAW_BYTES) {
-            return false;
-        }
+        let over_raw = full(self.raw, line.len(), MAX_RAW_BYTES);
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            // Not an entry: it counts against the raw budget all the same,
+            // so output with no entries is not read to its end.
+            if over_raw {
+                return false;
+            }
             self.raw += line.len();
             return true;
         };
+        if self.entries > 0 && over_raw {
+            return false;
+        }
         let message = message(&v).map(|m| cut(strip_ansi(&m)));
         let len = message.as_ref().map_or(0, String::len);
         if self.entries > 0 && full(self.bytes, len, MAX_PAGE_BYTES) {
@@ -131,6 +144,7 @@ fn message(v: &serde_json::Value) -> Option<String> {
                 .collect();
             Some(String::from_utf8_lossy(&raw).into_owned())
         }
+        serde_json::Value::Null => Some(LONG_LINE.to_string()),
         _ => None,
     }
 }
@@ -232,11 +246,14 @@ async fn run(
         .take()
         .ok_or_else(|| anyhow::anyhow!("journalctl has no stdout"))?;
     let stderr = child.stderr.take();
-    // Read alongside stdout, so a chatty stderr cannot block journalctl.
+    // Read alongside stdout, so a chatty stderr cannot block journalctl:
+    // the first MAX_STDERR bytes are kept, the rest drained (closing the
+    // pipe early would kill journalctl with SIGPIPE mid-page).
     let stderr = tokio::spawn(async move {
         let mut buf = Vec::new();
-        if let Some(e) = stderr {
-            let _ = e.take(MAX_STDERR).read_to_end(&mut buf).await;
+        if let Some(mut e) = stderr {
+            let _ = (&mut e).take(MAX_STDERR).read_to_end(&mut buf).await;
+            let _ = tokio::io::copy(&mut e, &mut tokio::io::sink()).await;
         }
         buf
     });
@@ -375,6 +392,32 @@ mod tests {
         let fit = MAX_RAW_BYTES / len;
         assert!(fit < 200);
         assert_eq!(s.next, Some(format!("c{:03}", fit - 1)));
+    }
+
+    #[test]
+    fn output_that_is_not_json_counts_against_the_raw_budget() {
+        let junk = "j".repeat(64 * 1024);
+        let mut page = Page::default();
+        let mut taken = 0;
+        while page.push(&junk) {
+            taken += 1;
+            assert!(taken <= MAX_RAW_BYTES / junk.len(), "read past the budget");
+        }
+        assert_eq!(taken, MAX_RAW_BYTES / junk.len());
+        assert!(page.stream.lines.is_empty() && page.stream.next.is_none());
+    }
+
+    /// Without `--all` journalctl writes a long field as `null`: the line
+    /// is marked, not dropped (review of 5f05934, Opus finding 1).
+    #[test]
+    fn a_message_journalctl_left_out_is_marked() {
+        let text = "{\"__CURSOR\":\"c1\",\"MESSAGE\":null}\n\
+                    {\"__CURSOR\":\"c2\",\"MESSAGE\":\"short\"}\n";
+        let s = parse_journal_json(text);
+        assert_eq!(s.lines, [LONG_LINE, "short"]);
+        assert_eq!(s.next.as_deref(), Some("c2"));
+        let a = journal_args("abcd1234", None, 10).expect("args");
+        assert!(!a.iter().any(|x| x == "--all"), "{a:?}");
     }
 
     #[test]

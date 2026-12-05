@@ -895,15 +895,20 @@ async fn fetch_logs_returns_cursor() {
     assert!(args.contains(&"50"), "{args:?}");
 }
 
+/// A message length the real journalctl prints without `--all` (field
+/// name and quotes included it stays under 4,096 bytes).
+const LINE: usize = 4000;
+
 #[tokio::test]
 async fn fetch_logs_stops_a_page_at_its_byte_budget() {
-    // 400 lines of 8 KiB, then journalctl keeps running: the page ends at
-    // 1 MiB of 4 KiB lines, journalctl is stopped, and the cursor is the
-    // last entry the page holds (S-L8).
+    // Lines as the real journalctl writes them (under 4 KiB without
+    // `--all`), more than 1 MiB of them, then journalctl keeps running: the
+    // page ends at 1 MiB, journalctl is stopped, and the cursor is the last
+    // entry the page holds (S-L8).
     let dir = tempfile::tempdir().expect("tempdir");
     let bin = tempfile::tempdir().expect("bindir");
     let script = bin.path().join("journalctl");
-    let long = "x".repeat(8 * 1024);
+    let long = "x".repeat(LINE);
     std::fs::write(
         &script,
         format!(
@@ -935,17 +940,79 @@ async fn fetch_logs_stops_a_page_at_its_byte_budget() {
     );
     assert!(r.ok, "{:?}", r.error);
     let out: LogsOutput = serde_json::from_value(r.output).expect("logs output");
-    let per_page = setu_agent::journal::MAX_PAGE_BYTES / setu_agent::journal::MAX_LINE_BYTES;
+    let per_page = setu_agent::journal::MAX_PAGE_BYTES / LINE;
+    assert!(per_page < 400);
     assert_eq!(out.lines.len(), per_page);
-    assert!(out
-        .lines
-        .iter()
-        .all(|l| l.len() <= setu_agent::journal::MAX_LINE_BYTES && l.ends_with('…')));
+    assert!(out.lines.iter().all(|l| l.len() == LINE));
     assert_eq!(out.cursor, Some(format!("c{}", per_page - 1)));
     // Held until posted, never written to state.json.
     let saved = std::fs::read_to_string(agent.runtime().state().path()).unwrap_or_default();
     assert!(!saved.contains("big"), "a log page is not persisted");
     assert!(agent.runtime().state().cached("big").is_some());
+}
+
+fn journal_agent(
+    dir: &std::path::Path,
+    bin: &std::path::Path,
+    body: &str,
+) -> Arc<Agent<FakeHelper, FakePostgres, FakeCaddy>> {
+    let script = bin.join("journalctl");
+    std::fs::write(&script, format!("#!/bin/sh\n{body}")).expect("script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let rt: FakeRt = NativeRuntime::new(
+        FakeHelper::new(),
+        FakePostgres::new(),
+        FakeCaddy::new(),
+        fake_config(dir),
+    )
+    .with_journalctl(script);
+    Agent::new(rt)
+}
+
+fn fetch_logs() -> Command {
+    Command::FetchLogs {
+        site: "abcd1234".into(),
+        cursor: None,
+        lines: 10,
+    }
+}
+
+#[tokio::test]
+async fn fetch_logs_survives_a_chatty_stderr() {
+    // 64 KiB of warnings before the entries: stderr is drained past the
+    // 4 KiB kept, so journalctl is not killed by SIGPIPE (review of
+    // 5f05934, finding 2).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = tempfile::tempdir().expect("bindir");
+    let warn = "w".repeat(1023);
+    let agent = journal_agent(
+        dir.path(),
+        bin.path(),
+        &format!(
+            "set -e\ni=0\nwhile [ $i -lt 64 ]; do echo '{warn}' >&2; i=$((i+1)); done\n\
+             echo '{{\"__CURSOR\":\"c1\",\"MESSAGE\":\"one\"}}'\n"
+        ),
+    );
+    let r = setu_agent::handle(&envelope("chatty", fetch_logs()), &agent).await;
+    assert!(r.ok, "{:?}", r.error);
+    let out: LogsOutput = serde_json::from_value(r.output).expect("logs output");
+    assert_eq!(out.lines, ["one"]);
+}
+
+#[tokio::test]
+async fn fetch_logs_refuses_an_entry_over_the_raw_budget() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = tempfile::tempdir().expect("bindir");
+    let n = setu_agent::journal::MAX_RAW_BYTES + 1;
+    let agent = journal_agent(
+        dir.path(),
+        bin.path(),
+        &format!("head -c {n} /dev/zero | tr '\\0' x\n"),
+    );
+    let r = setu_agent::handle(&envelope("huge", fetch_logs()), &agent).await;
+    assert!(!r.ok);
+    let err = r.error.unwrap_or_default();
+    assert!(err.contains("journal entry over"), "{err}");
 }
 
 #[tokio::test]
