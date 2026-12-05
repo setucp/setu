@@ -145,7 +145,10 @@ sudo -u setu setu backup --out /var/lib/setu/setu-$(date +%F).dump
 
 `setu` reads `setu.toml` from the current directory, else
 `/etc/setu/setu.toml` when the user running it can read it (root or
-`setu`; since 0.1.5, so no `cd /etc/setu` is needed).
+`setu`; since 0.1.5, so no `cd /etc/setu` is needed). Run as root
+(`sudo setu upgrade`, `sudo setu backup`) it reads only
+`/etc/setu/setu.toml`, never a `setu.toml` in the current directory;
+`SETU_*` environment variables still override it.
 
 `setu backup --out <file>` runs `pg_dump -Fc` against the configured
 `database_url`, passing the password in `pg_dump`'s environment, never

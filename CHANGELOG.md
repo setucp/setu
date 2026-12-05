@@ -26,6 +26,13 @@ matching the tag.
   owner a row has no `ip`, and operator, login and setup rows have no
   `target` (an operator's email or id). The owner sees every field, as
   `GET /operators` is owner-only.
+- **Root reads only `/etc/setu/setu.toml` (S-L9, low).** A `setu`
+  command run as root no longer reads `setu.toml` from the current
+  directory. Before, `sudo setu upgrade` or `sudo setu backup` started
+  in a directory another user can write (`/tmp`, a site's data
+  directory) took that user's `database_url` and `data_dir`. Other
+  users still prefer the current directory's file; `SETU_*` environment
+  variables still override.
 - **A published app version can no longer be replaced (S-L3, low).**
   `POST /apps` with a version already in the catalogue and a different
   manifest is refused (409) and changes nothing; with the same manifest

@@ -3,7 +3,8 @@
 //! Sources, in increasing precedence: built-in defaults, `setu.toml` in the
 //! current directory when present (else `/etc/setu/setu.toml` when it is
 //! readable, 0.1.5), then `SETU_*` environment variables. Environment
-//! always wins over the file.
+//! always wins over the file. Run as root, `setu` reads only
+//! `/etc/setu/setu.toml`, never the current directory's (S-L9).
 
 use std::{fmt, net::SocketAddr, path::PathBuf, str::FromStr};
 
@@ -132,13 +133,23 @@ pub enum ConfigError {
 /// The installed config, used when the current directory has none.
 const SYSTEM_CONFIG: &str = "/etc/setu/setu.toml";
 
-/// `setu.toml` in the current directory, else [`SYSTEM_CONFIG`] when this
-/// user can read it (it is 0600: root or `setu`), else the current
-/// directory's (absent, so defaults and env only).
+/// The file [`Config::load`] reads; see [`config_file_for`].
 fn config_file() -> &'static str {
-    if std::path::Path::new("setu.toml").exists() {
-        "setu.toml"
-    } else if std::fs::File::open(SYSTEM_CONFIG).is_ok() {
+    config_file_for(
+        nix::unistd::geteuid().is_root(),
+        std::path::Path::new("setu.toml").exists(),
+        std::fs::File::open(SYSTEM_CONFIG).is_ok(),
+    )
+}
+
+/// Root reads only [`SYSTEM_CONFIG`] (S-L9: a root command started in a
+/// directory someone else can write, `/tmp` or a site's data directory,
+/// must not take that person's `database_url` and `data_dir`). Any other
+/// user: `setu.toml` in the current directory, else [`SYSTEM_CONFIG`]
+/// when it can read it (it is 0600: root or `setu`), else the current
+/// directory's (absent, so defaults and env only).
+fn config_file_for(root: bool, cwd_has_config: bool, system_readable: bool) -> &'static str {
+    if root || (!cwd_has_config && system_readable) {
         SYSTEM_CONFIG
     } else {
         "setu.toml"
@@ -315,6 +326,19 @@ mod tests {
         assert_eq!(cfg.database_url, "postgres://env/db");
         assert_eq!(cfg.public_url.as_str(), "http://file.example/");
         assert_eq!(cfg.listen, Listen::Tcp("127.0.0.1:7100".parse().unwrap()));
+    }
+
+    #[test]
+    fn root_reads_only_the_system_config() {
+        for cwd in [false, true] {
+            for system in [false, true] {
+                assert_eq!(config_file_for(true, cwd, system), SYSTEM_CONFIG);
+            }
+        }
+        assert_eq!(config_file_for(false, true, true), "setu.toml");
+        assert_eq!(config_file_for(false, true, false), "setu.toml");
+        assert_eq!(config_file_for(false, false, true), SYSTEM_CONFIG);
+        assert_eq!(config_file_for(false, false, false), "setu.toml");
     }
 
     #[test]
