@@ -16,8 +16,8 @@ matching the tag.
   last entry it holds (the next page starts right after it), and
   journalctl is stopped once a page is full. Results of read-only commands
   (`status`, `fetch_logs`, `fetch_system_logs`, `inventory`) are held in
-  memory until posted, at most 8, and never written to `state.json`; one
-  lost to a restart is re-run by the panel.
+  memory until posted, at most 8, and never written to `state.json`: one
+  lost to a restart is not re-posted, and asking again is harmless.
 - **Job log streams are capped (S-L6, low).** A viewer could keep any
   number of `GET /api/v1/jobs/{id}/log` tails open, each reading the job
   row every 500 ms from the control plane's ten database connections.
