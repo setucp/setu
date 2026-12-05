@@ -739,23 +739,45 @@ reaches_own() { docker exec -u "setu-site-$1" "$CTN" curl -s --max-time 3 -o /de
 # `code=exited ; status=0` (systemd prints `status=0` or `status=0/SUCCESS` by version).
 line_ok() { cx systemctl show -p "$2" --value "setu-site@$1.service" | grep -Eq 'code=exited ; status=0([^0-9]|$)'; }
 
+# The peer two.test must not reach: vyasa.test, or on aarch64 (no Vyasa
+# release) a second hello site, so the drop is tested on both arches.
+PEER_ID=""
+PEER_NAME=vyasa.test
+PEER_PATH=/readyz
+peer_site() {
+  if vyasa_applies; then
+    PEER_ID=$VYASA_ID
+    return 0
+  fi
+  PEER_NAME=three.test
+  PEER_PATH=/
+  create_site three hello 0.1.0 three.test || return 1
+  PEER_ID=$SITE_ID
+  LAST_JOBS=$JOB_ID
+  local st
+  st=$(wait_job "$JOB_ID" 120)
+  [ "$st" = done ] || { why "three.test provision job $st"; return 1; }
+  wait_site "$PEER_ID" running 10 || { why "three.test not running"; return 1; }
+}
+
 t_sites_cannot_reach_each_other() {
   local two vy tp vp
+  peer_site || return 1
   two=$(short_of "$TWO_ID")
-  vy=$(short_of "$VYASA_ID")
+  vy=$(short_of "$PEER_ID")
   tp=$(site_port "$two")
   vp=$(site_port "$vy")
   [ -n "$tp" ] && [ "$tp" != null ] && [ -n "$vp" ] && [ "$vp" != null ] ||
     { why "no ports in state.json ($tp, $vp)"; return 1; }
   own_has "$tp" || { why "site_own lacks two.test's port $tp"; return 1; }
   reaches_own "$two" "$tp" || { why "two.test cannot reach its own port $tp"; return 1; }
-  if docker exec -u "setu-site-$two" "$CTN" curl -s --max-time 3 -o /dev/null "http://127.0.0.1:$vp/readyz"; then
-    why "two.test reached vyasa.test's port $vp"
+  if docker exec -u "setu-site-$two" "$CTN" curl -s --max-time 3 -o /dev/null "http://127.0.0.1:$vp$PEER_PATH"; then
+    why "two.test reached $PEER_NAME's port $vp"
     return 1
   fi
   # Control: root (as the agent and Caddy are, being outside the site uids) still can.
-  cx curl -sf --max-time 3 -o /dev/null "http://127.0.0.1:$vp/readyz" ||
-    { why "root cannot reach vyasa.test on $vp"; return 1; }
+  cx curl -sf --max-time 3 -o /dev/null "http://127.0.0.1:$vp$PEER_PATH" ||
+    { why "root cannot reach $PEER_NAME on $vp"; return 1; }
 
   # Stop: ExecStopPost deletes the element (a stopped unit is never re-added by the agent).
   cx systemctl stop "setu-site@$two.service" || { why "cannot stop two.test"; return 1; }
