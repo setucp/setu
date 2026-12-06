@@ -124,7 +124,8 @@ matching the tag.
   `ProtectProc=invisible` (a site no longer reads other sites'
   `/proc/<pid>/cmdline`), `RestrictNamespaces`, `RestrictRealtime`,
   `LockPersonality`, `RemoveIPC`, empty capability sets, only
-  `AF_INET`/`AF_INET6`/`AF_UNIX` sockets and a `@system-service` syscall
+  `AF_INET`/`AF_INET6`/`AF_UNIX` sockets, native system calls only
+  (`SystemCallArchitectures=native`) and a `@system-service` syscall
   filter without `@privileged` and `@resources` (a refused call fails
   with `EPERM` instead of killing the process). `MemoryDenyWriteExecute`
   (JIT runtimes) and `ProcSubset=pid` (runtimes size themselves from
