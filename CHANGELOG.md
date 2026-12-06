@@ -3,7 +3,7 @@
 All notable changes to Setu. Release notes are cut from the section
 matching the tag.
 
-## 0.1.10 — 2026-12-04
+## 0.1.10 — 2026-12-06
 
 ### Added
 
@@ -111,6 +111,27 @@ matching the tag.
   check, at most 10 hops, and an archive over 2 GiB is refused by its
   length or while it streams, so a broken server cannot fill
   `/var/lib/setu/downloads`. The sha256 check was already in place.
+- **Site roles can no longer connect to `template1` (S-L2, low).** The
+  install's `REVOKE CONNECT ... FROM PUBLIC` script closed only the
+  `postgres` database; it now closes `template1` too, so a site role
+  reaches its own database and no other. `setu agent install` runs it on
+  a new server; `install-system` does not, so on an existing server run
+  it once: `sudo -u postgres psql -c 'REVOKE CONNECT ON DATABASE
+  template1 FROM PUBLIC'`.
+- **Site units run in a tighter sandbox (S-M1, medium).**
+  `setu-site@.service` adds `PrivateDevices`, `ProtectKernelModules`,
+  `ProtectKernelLogs`, `ProtectClock`, `ProtectHostname`,
+  `ProtectProc=invisible` (a site no longer reads other sites'
+  `/proc/<pid>/cmdline`), `RestrictNamespaces`, `RestrictRealtime`,
+  `LockPersonality`, `RemoveIPC`, empty capability sets, only
+  `AF_INET`/`AF_INET6`/`AF_UNIX` sockets and a `@system-service` syscall
+  filter without `@privileged` and `@resources` (a refused call fails
+  with `EPERM` instead of killing the process). `MemoryDenyWriteExecute`
+  (JIT runtimes) and `ProcSubset=pid` (runtimes size themselves from
+  `/proc/meminfo`) are left out on purpose. `setu-agent.service` adds
+  `ProtectHome`, `PrivateTmp`, `ProtectKernelTunables` and
+  `ProtectControlGroups`. `setu agent install-system` writes the new
+  units; a site takes the sandbox on its next start.
 - **A site can no longer connect to another site's port (S-M2,
   medium).** The firewall only dropped site ports on other interfaces,
   so a site reached its neighbours on 127.0.0.1 past Caddy's basic auth
@@ -198,6 +219,13 @@ matching the tag.
   lock, the prune and the cleanup use that handle, so a symlink at
   `backups` or `backups/setu` is a recorded failure, not a path into
   another directory.
+- **Removing a site no longer fails on a deep directory tree, and never
+  leaves files under a freed uid (S-L15, low).** `site-remove` walked the
+  site tree with one open directory per level, so a tree deeper than the
+  file-descriptor limit failed with `EMFILE`; it now keeps at most 64
+  open and removes the tree before the site user, so a failed removal
+  leaves a site that still owns its files and can be retried. A backup
+  refuses a tree more than 256 levels deep and names the directory.
 
 ### Fixed
 
