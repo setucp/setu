@@ -102,8 +102,9 @@ need Caddy's root certificate,
 
 ## Commands on the host
 
-The control plane reads `setu.toml` from its working directory, so run
-its commands as `setu` from `/etc/setu`:
+The control plane reads `setu.toml` from its working directory when one
+is there, else `/etc/setu/setu.toml`; run as root it reads only
+`/etc/setu/setu.toml`. Run its commands as `setu` from `/etc/setu`:
 
 ```sh
 cd /etc/setu
@@ -123,8 +124,9 @@ the first line of stdin.
 
 1. Fetch the archive and `SHA256SUMS` from the release, `sha256sum -c
    --ignore-missing SHA256SUMS`, unpack `setu` to `/opt/setu/setu`.
-2. Provide a Postgres 16 database and either a `setu.toml` in the
-   service's working directory or `SETU_*` variables (prefix `SETU_`,
+2. Provide a Postgres 16 database and either a `setu.toml` (in the
+   service's working directory or `/etc/setu`; as root only
+   `/etc/setu/setu.toml` is read) or `SETU_*` variables (prefix `SETU_`,
    nested keys `__`): `SETU_DATABASE_URL`, `SETU_SECRET_KEY` (64 hex),
    `SETU_PUBLIC_URL`; optional `SETU_LISTEN` (`<ip>:<port>`, default
    `127.0.0.1:7000`, or `unix:<path>`: created 0660 and handed to group

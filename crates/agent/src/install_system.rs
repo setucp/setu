@@ -324,6 +324,15 @@ pub async fn install_system_with(
         .load(&merge_routes(base, current))
         .await
         .context("apply the Caddy base config")?;
+    if !opts.caddy_only {
+        // The firewall reload above emptied `site_own`; a running agent
+        // re-adds every running site's element as it starts, so no site
+        // waits for the next reconcile pass to reach its own port
+        // (S-M2). `try-restart`: an agent not running (first install,
+        // not joined yet) stays stopped.
+        sys.run("systemctl", &["try-restart", "setu-agent.service"])
+            .await?;
+    }
     Ok(())
 }
 

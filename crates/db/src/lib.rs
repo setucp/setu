@@ -16,7 +16,7 @@ pub use repo::{
     AuditEntry, Backup, Backups, BasicAuths, Commands, CreateError, EffectiveLimits,
     HeartbeatInput, HeartbeatOutcome, Job, Jobs, JoinError, JoinInput, LatestMetric, Limits,
     LimitsChange, Metrics, NewPlan, NewSite, Operator, Operators, Options, Plan, PlanUpdate, Plans,
-    Resets, Server, ServerStatus, Servers, Session, Sessions, Settings, Site, SiteAlias,
+    Published, Resets, Server, ServerStatus, Servers, Session, Sessions, Settings, Site, SiteAlias,
     SiteBasicAuth, SiteLimits, SiteReset, Sites, WaitError, LIMITS_JOB, MAX_ALIASES,
     NOTIFY_CHANNEL, ROUTE_JOB, SELF_BACKUP, SETUP_TOKEN_HASH, TLS_INTERNAL,
 };

@@ -2,7 +2,9 @@
 
 Day-two tasks for a Setu install. Commands run as root unless shown
 otherwise. The control plane reads `setu.toml` from its working
-directory, so its own commands run as `setu` from `/etc/setu`.
+directory when one is there, else `/etc/setu/setu.toml`; as root it
+reads only `/etc/setu/setu.toml`. Its own commands run as `setu` from
+`/etc/setu`.
 
 ## What runs where
 
@@ -11,7 +13,7 @@ directory, so its own commands run as `setu` from `/etc/setu`.
 | `setu.service` | control plane | `setu serve`: API, UI, job runner, scheduler; socket `/run/setu/http.sock` |
 | `setu-agent.service` | every server | `setu agent run` |
 | `caddy-api.service` | every server | Caddy with `/etc/caddy/setu.json`, admin socket `/run/caddy/admin.sock` |
-| `setu-nftables.service` | every server | loads `table inet setu` |
+| `setu-nftables.service` | every server | loads `table inet setu`: inbound site ports only on loopback, and no loopback connection from one site to another's port (`nft list set inet setu site_own` lists each running site's `uid . port`) |
 | `postgresql.service` | every server | site databases; the control plane's `setu` database on its box |
 | `setu-site@<short>.service` | every server | one per site |
 
@@ -93,7 +95,15 @@ systemctl stop setu-site@NEW
 # pg_restore from a 0600 password file.
 umask 077
 pw=$(openssl rand -hex 24)
-sudo -u postgres psql -X -q -v ON_ERROR_STOP=1 <<SQL
+# Every superuser session starts like the agent's: the timeouts are off from
+# the connection's start (startup options outrank what a site set on its
+# database; transaction_timeout exists from Postgres 17), names resolve in
+# the system catalog, and the role a site set is reset.
+opts='-c statement_timeout=0 -c lock_timeout=0 -c idle_session_timeout=0 -c idle_in_transaction_session_timeout=0'
+[ "$(sudo -u postgres psql -X -At -c 'SHOW server_version_num')" -ge 170000 ] &&
+  opts="$opts -c transaction_timeout=0"
+sudo -u postgres psql -X -q -v ON_ERROR_STOP=1 -d "dbname=postgres options='$opts'" <<SQL
+SET search_path = pg_catalog, pg_temp; SET ROLE NONE;
 \set pw '$pw'
 CREATE ROLE setu_restore_NEW LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
   CONNECTION LIMIT 1 PASSWORD :'pw';
@@ -108,7 +118,9 @@ PGPASSFILE=$pf pg_restore -h 127.0.0.1 -U setu_restore_NEW --clean --if-exists \
 # Run the rest whether or not pg_restore succeeded: the role goes.
 rm -f "$pf"; unset pw
 sudo -u postgres psql -X -q -c 'ALTER ROLE setu_restore_NEW NOLOGIN PASSWORD NULL'
-sudo -u postgres psql -X -q -d site_NEW -c 'SET default_transaction_read_only = off' \
+sudo -u postgres psql -X -q -v ON_ERROR_STOP=1 -d "dbname=site_NEW options='$opts'" \
+  -c 'SET search_path = pg_catalog, pg_temp; SET ROLE NONE' \
+  -c 'SET default_transaction_read_only = off' \
   -c 'REASSIGN OWNED BY setu_restore_NEW TO site_NEW' \
   -c 'DROP OWNED BY setu_restore_NEW' -c 'DROP ROLE setu_restore_NEW'
 # dirs: unpack into /srv/setu/sites/NEW/data/ and give them to the site user
@@ -135,7 +147,10 @@ sudo -u setu setu backup --out /var/lib/setu/setu-$(date +%F).dump
 
 `setu` reads `setu.toml` from the current directory, else
 `/etc/setu/setu.toml` when the user running it can read it (root or
-`setu`; since 0.1.5, so no `cd /etc/setu` is needed).
+`setu`; since 0.1.5, so no `cd /etc/setu` is needed). Run as root
+(`sudo setu upgrade`, `sudo setu backup`) it reads only
+`/etc/setu/setu.toml`, never a `setu.toml` in the current directory;
+`SETU_*` environment variables still override it.
 
 `setu backup --out <file>` runs `pg_dump -Fc` against the configured
 `database_url`, passing the password in `pg_dump`'s environment, never
@@ -212,6 +227,23 @@ tab. **Check now** on the Apps page checks at once. Sites are never
 updated on their own, and a version already published is never
 replaced by a check (publish by hand to replace it).
 
+## Locked out of the panel login
+
+Past 50 failed logins for one account in an hour (from two or more
+addresses together) the login answers 429 for that account from every
+address it has not logged in from in the last 30 days; the operator's
+usual address (an IPv6 /64) still logs in. The counter is in memory, so on
+the panel host:
+
+```sh
+sudo systemctl restart setu          # empties the login limiter
+```
+
+If the attack goes on, block its addresses at the proxy or firewall, or log
+in from an address the account used recently. `setu operator create
+--email <new>` (password from `SETU_OPERATOR_PASSWORD` or stdin) makes
+another operator; Setu has no CLI password reset.
+
 ## Aliases and noindex
 
 `PUT /api/v1/sites/{id}/aliases` with `{"aliases":[{"host":"old.example.com","mode":"redirect"}]}`
@@ -269,6 +301,33 @@ invalid.
 
 The procedure replaces the earlier manual SQL update, which could leave
 the agent with a token the control plane no longer accepted.
+
+## An unreadable agent state file
+
+`/var/lib/setu/state.json` is the agent's record of each site's port,
+domain, aliases and basic auth. When it cannot be read or parsed at a
+start (a disk error, a hand edit, a field whose type changed or a value
+an older agent does not know, such as a new alias mode) the agent moves
+it to `state.json.bad-<unix seconds>`, logs it and starts with an empty
+state. Sites keep running and Caddy keeps their routes: reconcile removes
+no route of a site whose tree is under `/srv/setu/sites` until a domain
+change (`SetRoute` or `RemoveRoute`) records that site's routes again; an
+update or rollback in the meantime keeps them too. The agent no longer
+repairs those routes, and `setu agent doctor` shows `state-set-aside` as
+a warning. Put the file back before changing domains: until then a new
+`www.` redirect or alias is checked only against the sites the agent
+knows, so it may claim a name a kept route of another site still serves.
+
+To put it back:
+
+1. `systemctl stop setu-agent`.
+2. Fix the JSON in the set-aside file (`jq . state.json.bad-<n>` shows
+   where it breaks), then `install -o setu -g setu -m 0600
+   state.json.bad-<n> /var/lib/setu/state.json`. Merge by hand anything
+   the agent recorded since that start (sites created or changed since).
+3. `systemctl start setu-agent`, check that `setu agent doctor` passes
+   `state-file`, then remove the `.bad-*` file (the `state-set-aside`
+   warning stays while it exists).
 
 ## Rebuilding a server
 

@@ -19,7 +19,7 @@ pub mod sites;
 
 pub use aliases::{Aliases, SiteAlias, MAX_ALIASES};
 pub use app_sources::{AppSource, AppSources};
-pub use apps::{App, AppVersion, Apps};
+pub use apps::{App, AppVersion, Apps, Published};
 pub use audit::{Audit, AuditEntry};
 pub use backups::{Backup, Backups};
 pub use basic_auth::{BasicAuths, SiteBasicAuth, ROUTE_JOB};

@@ -238,11 +238,44 @@ fn restore_role_sql(tmp: &str, role: &str) -> String {
     )
 }
 
-/// The first line of every superuser script: names resolve in the system
+/// The first lines of every superuser script. Names resolve in the system
 /// catalog only, never in a schema a site can write to (a site can set its
 /// database's `search_path`, and on Postgres 14 and below any role can
-/// create objects in `public` of the `postgres` database).
-const PIN_SEARCH_PATH: &str = "SET search_path = pg_catalog, pg_temp;\n";
+/// create objects in `public` of the `postgres` database). The session is
+/// the superuser again and has no timeouts, whatever a site set on its
+/// database (`ALTER DATABASE ... SET role` or a 1 ms `statement_timeout`
+/// would otherwise make a cleanup fail; review 363518fa6). `SET ROLE NONE`,
+/// not `RESET ROLE`: a reset goes back to the role the database's own
+/// settings name (review 0adf3f9, 2). The timeouts are also off from the
+/// connection's start ([`superuser_conninfo`]): a database's own 1 ms
+/// `transaction_timeout` would otherwise end the session before any `SET`
+/// in this script could clear it (review 75d1ba4, 3).
+pub const SUPERUSER_PREAMBLE: &str = "SET search_path = pg_catalog, pg_temp;\n\
+     SET ROLE NONE;\n\
+     SET statement_timeout = 0;\n\
+     SET lock_timeout = 0;\n";
+
+/// The `psql -d` connection string for a superuser script in `db`, with
+/// every session timeout off in the startup options: `statement_timeout`,
+/// `lock_timeout`, `idle_session_timeout` and
+/// `idle_in_transaction_session_timeout` (a script sends several statements,
+/// and the backend is idle between two of them; review 0642593, 2), and from
+/// Postgres 17 `transaction_timeout`. Startup options (source `client`)
+/// outrank a database's own settings (source `database`), so no timeout a
+/// site set on its database is in force at any point of the session. Only
+/// the timeouts: the `role` and `search_path` a site set are reset by
+/// [`SUPERUSER_PREAMBLE`]. Without `transaction_timeout` when
+/// `with_transaction_timeout` is false (it does not exist before 17).
+pub fn superuser_conninfo(db: &str, with_transaction_timeout: bool) -> String {
+    let mut options = String::from(
+        "-c statement_timeout=0 -c lock_timeout=0 -c idle_session_timeout=0 \
+         -c idle_in_transaction_session_timeout=0",
+    );
+    if with_transaction_timeout {
+        options.push_str(" -c transaction_timeout=0");
+    }
+    format!("dbname={} options='{options}'", conninfo_quote(db))
+}
 
 /// What [`lock_restore_role_sql`] prints when the restore role exists.
 const RESTORE_ROLE_PRESENT: &str = "setu-restore-role-present";
@@ -333,6 +366,10 @@ pub struct PsqlSudo<R: CommandRunner = TokioRunner> {
     runner: R,
     site_host: String,
     site_port: u16,
+    /// `server_version_num`, read once ([`Self::server_version_num`]):
+    /// from 170000 the superuser scripts also turn `transaction_timeout`
+    /// off at startup.
+    server_version: Arc<tokio::sync::OnceCell<u32>>,
 }
 
 impl<R: CommandRunner + Default> Default for PsqlSudo<R> {
@@ -353,6 +390,7 @@ impl<R: CommandRunner> PsqlSudo<R> {
             runner,
             site_host: SITE_PG_HOST.to_string(),
             site_port: SITE_PG_PORT,
+            server_version: Arc::new(tokio::sync::OnceCell::new()),
         }
     }
 
@@ -363,6 +401,54 @@ impl<R: CommandRunner> PsqlSudo<R> {
         self.site_host = host.to_string();
         self.site_port = port;
         self
+    }
+
+    /// The server's `server_version_num` given up front, so no query reads
+    /// it (fake-runner tests whose calls are counted).
+    #[must_use]
+    pub fn with_server_version(mut self, num: u32) -> Self {
+        self.server_version = Arc::new(tokio::sync::OnceCell::new_with(Some(num)));
+        self
+    }
+
+    /// `SHOW server_version_num`, asked once per `PsqlSudo` (clones share
+    /// the answer; the agent builds one at start, so an in-place Postgres
+    /// upgrade is seen after the agent restarts, which the upgrade's own
+    /// restart of the cluster's clients already asks for) in the `postgres`
+    /// database, which a site cannot alter,
+    /// with only the timeouts every version knows off. The version is never
+    /// guessed from an error: the server translates its messages
+    /// (`lc_messages`), so a failed or unreadable answer fails the call
+    /// (review 0642593, 1).
+    async fn server_version_num(&self) -> anyhow::Result<u32> {
+        self.server_version
+            .get_or_try_init(|| async {
+                let conninfo = superuser_conninfo("postgres", false);
+                let out = self
+                    .exec(
+                        "psql",
+                        &[
+                            "-v",
+                            "ON_ERROR_STOP=1",
+                            "-X",
+                            "-q",
+                            "-At",
+                            "-c",
+                            "SHOW server_version_num",
+                            "-d",
+                            &conninfo,
+                        ],
+                        b"",
+                        None,
+                    )
+                    .await?;
+                let text = String::from_utf8_lossy(&out);
+                text.trim().parse::<u32>().map_err(|_| {
+                    anyhow::anyhow!("psql: server_version_num {:?} is not a number", text.trim())
+                })
+            })
+            .await
+            .copied()
     }
 
     fn as_postgres(prog: &str, args: &[&str]) -> Vec<String> {
@@ -424,11 +510,28 @@ impl<R: CommandRunner> PsqlSudo<R> {
         anyhow::bail!("{prog} failed: {line}")
     }
 
-    /// `script` as the superuser, after [`PIN_SEARCH_PATH`]; its stdout.
+    /// `psql <args> -d <superuser_conninfo(db)>` as postgres, with
+    /// `transaction_timeout` in the startup options from Postgres 17 (an
+    /// older server refuses the connection over it).
+    async fn superuser_psql(
+        &self,
+        db: &str,
+        args: &[&str],
+        stdin: &[u8],
+        secret: Option<&str>,
+    ) -> anyhow::Result<Vec<u8>> {
+        let with_tt = self.server_version_num().await? >= 170_000;
+        let conninfo = superuser_conninfo(db, with_tt);
+        let mut all: Vec<&str> = args.to_vec();
+        all.extend(["-d", conninfo.as_str()]);
+        self.exec("psql", &all, stdin, secret).await
+    }
+
+    /// `script` as the superuser, after [`SUPERUSER_PREAMBLE`]; its stdout.
     async fn psql_out(&self, script: &str, secret: Option<&str>) -> anyhow::Result<Vec<u8>> {
-        let script = format!("{PIN_SEARCH_PATH}{script}");
-        self.exec(
-            "psql",
+        let script = format!("{SUPERUSER_PREAMBLE}{script}");
+        self.superuser_psql(
+            "postgres",
             &["-v", "ON_ERROR_STOP=1", "-X", "-q"],
             script.as_bytes(),
             secret,
@@ -442,10 +545,10 @@ impl<R: CommandRunner> PsqlSudo<R> {
 
     /// [`Self::psql`] connected to the database `db`.
     async fn psql_in(&self, db: &str, script: &str) -> anyhow::Result<()> {
-        let script = format!("{PIN_SEARCH_PATH}{script}");
-        self.exec(
-            "psql",
-            &["-v", "ON_ERROR_STOP=1", "-X", "-q", "-d", db],
+        let script = format!("{SUPERUSER_PREAMBLE}{script}");
+        self.superuser_psql(
+            db,
+            &["-v", "ON_ERROR_STOP=1", "-X", "-q"],
             script.as_bytes(),
             None,
         )
@@ -598,15 +701,17 @@ impl<R: CommandRunner> PostgresAdmin for PsqlSudo<R> {
 
     async fn list_databases(&self) -> anyhow::Result<Vec<String>> {
         let out = self
-            .exec(
-                "psql",
+            .superuser_psql(
+                "postgres",
                 &[
                     "-X",
                     "-q",
                     "-At",
                     "-c",
-                    "SET search_path = pg_catalog, pg_temp; \
-                     SELECT datname FROM pg_database WHERE datname LIKE 'site\\_%' ORDER BY 1",
+                    &format!(
+                        "{SUPERUSER_PREAMBLE}SELECT datname FROM pg_database \
+                         WHERE datname LIKE 'site\\_%' ORDER BY 1"
+                    ),
                 ],
                 &[],
                 None,

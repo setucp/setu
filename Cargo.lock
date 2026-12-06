@@ -2676,6 +2676,7 @@ dependencies = [
  "hex",
  "idna",
  "ipnet",
+ "nix",
  "rand 0.9.5",
  "regex",
  "serde",
