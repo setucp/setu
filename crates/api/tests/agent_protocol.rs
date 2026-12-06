@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use setu_api::testing::TestServer;
 use setu_jobs::testing::FakeAgent;
 use setu_jobs::AgentClient;
+use setu_proto::Command;
 use setu_testkit::TestDb;
 use sqlx::Row;
 
@@ -381,7 +382,7 @@ async fn heartbeat_updates_last_seen_and_metrics() {
     // Metrics reference sites (FK), so create the app + site rows first.
     srv.db
         .apps()
-        .upsert_version(&json!({"app": {"id": "hello", "name": "Hello", "version": "0.1.0"}}))
+        .publish_version(&json!({"app": {"id": "hello", "name": "Hello", "version": "0.1.0"}}))
         .await
         .expect("upsert app");
     let plan = srv.db.plans().seed_default().await.expect("seed plan");
@@ -669,7 +670,7 @@ async fn heartbeat_ignores_foreign_site_metrics() {
 
     srv.db
         .apps()
-        .upsert_version(&json!({"app": {"id": "hello", "name": "Hello", "version": "0.1.0"}}))
+        .publish_version(&json!({"app": {"id": "hello", "name": "Hello", "version": "0.1.0"}}))
         .await
         .expect("upsert app");
     let plan = srv.db.plans().seed_default().await.expect("seed plan");
@@ -820,6 +821,69 @@ async fn agent_poll_rate_limit_429() {
     assert_eq!(err["error"]["code"], json!("rate_limited"));
 }
 
+/// Review 75d1ba4, 1: polls that deliver commands are not counted, so a
+/// backlog of read-only commands larger than the limit does not shut the
+/// server's queue; the job step queued after it is delivered at once.
+#[tokio::test]
+async fn polls_that_deliver_do_not_use_up_the_poll_limit() {
+    let tdb = TestDb::new().await;
+    let srv = TestServer::spawn_with_agent_poll_limit(tdb, FakeAgent::new(), 3).await;
+    let (server_id, server_token) = joined(&srv, "rate-deliver").await;
+    let agent = agent_client();
+    let poll = || async {
+        agent
+            .get(srv.url("/agent/v1/commands?wait=0"))
+            .bearer_auth(&server_token)
+            .send()
+            .await
+            .expect("poll sends")
+    };
+    for i in 0..5 {
+        srv.state
+            .db
+            .commands()
+            .enqueue(
+                &server_id,
+                None,
+                &Command::CertStatus {
+                    site: "abcd1234".to_string(),
+                    domain: format!("c{i}.example.com"),
+                },
+                Duration::from_secs(15),
+            )
+            .await
+            .expect("enqueue");
+    }
+    for _ in 0..5 {
+        assert_eq!(poll().await.status(), reqwest::StatusCode::OK);
+    }
+    srv.state
+        .db
+        .commands()
+        .enqueue(
+            &server_id,
+            Some("abcd1234"),
+            &Command::Stop {
+                site: "abcd1234".to_string(),
+            },
+            Duration::from_mins(2),
+        )
+        .await
+        .expect("enqueue");
+    let resp = poll().await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let env: Value = resp.json().await.expect("envelope");
+    assert_eq!(env["command"]["kind"], json!("stop"));
+    // Empty polls still count: three, then 429.
+    for _ in 0..3 {
+        assert_eq!(poll().await.status(), reqwest::StatusCode::NO_CONTENT);
+    }
+    assert_eq!(
+        poll().await.status(),
+        reqwest::StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
 async fn heartbeat_status(srv: &TestServer, token: &str) -> reqwest::StatusCode {
     agent_client()
         .post(srv.url("/agent/v1/heartbeat"))
@@ -915,5 +979,216 @@ async fn rotate_join_command_trusts_caddy_ca_under_tls_internal() {
         json!(
             "setu agent join --ca /var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt"
         )
+    );
+}
+
+/// S-L13: heartbeats are limited per server like the polls.
+#[tokio::test]
+async fn heartbeat_rate_limit_429() {
+    let tdb = TestDb::new().await;
+    let opts = setu_api::testing::TestOptions {
+        agent_heartbeat_limit: Some(2),
+        ..Default::default()
+    };
+    let srv = TestServer::spawn_with(tdb, FakeAgent::new(), opts).await;
+    let (_server_id, token) = joined(&srv, "hb-rate").await;
+    assert_eq!(
+        heartbeat_status(&srv, &token).await,
+        reqwest::StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        heartbeat_status(&srv, &token).await,
+        reqwest::StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        heartbeat_status(&srv, &token).await,
+        reqwest::StatusCode::TOO_MANY_REQUESTS
+    );
+    // Polls keep their own budget.
+    let poll = agent_client()
+        .get(srv.url("/agent/v1/commands?wait=0"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("poll sends");
+    assert_eq!(poll.status(), reqwest::StatusCode::NO_CONTENT);
+}
+
+/// S-L13: command results are limited per server, apart from the
+/// heartbeats (an unknown id still counts: the limit runs before the
+/// lookup).
+#[tokio::test]
+async fn result_rate_limit_429() {
+    let tdb = TestDb::new().await;
+    let opts = setu_api::testing::TestOptions {
+        agent_result_limit: Some(2),
+        ..Default::default()
+    };
+    let srv = TestServer::spawn_with(tdb, FakeAgent::new(), opts).await;
+    let (_server_id, token) = joined(&srv, "result-rate").await;
+    let post = async || {
+        agent_client()
+            .post(srv.url("/agent/v1/commands/does-not-exist/result"))
+            .bearer_auth(&token)
+            .json(&json!({"id": "does-not-exist", "ok": true, "output": {}, "log": "ok", "error": null}))
+            .send()
+            .await
+            .expect("result sends")
+            .status()
+    };
+    assert_eq!(post().await, reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(post().await, reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(post().await, reqwest::StatusCode::TOO_MANY_REQUESTS);
+    // Heartbeats keep their own budget.
+    assert_eq!(
+        heartbeat_status(&srv, &token).await,
+        reqwest::StatusCode::NO_CONTENT
+    );
+}
+
+/// S-L13: the token is checked before the body is parsed (axum still
+/// reads it, up to the 2 MiB limit), so an anonymous
+/// caller gets 401 whatever it sends; with a token, a body that is not
+/// JSON is still the `validation` envelope.
+#[tokio::test]
+async fn agent_posts_check_the_token_before_the_body() {
+    let tdb = TestDb::new().await;
+    let srv = TestServer::spawn(tdb, FakeAgent::new()).await;
+    let (_server_id, token) = joined(&srv, "hb-auth-first").await;
+    let agent = agent_client();
+    for path in ["/agent/v1/heartbeat", "/agent/v1/commands/c1/result"] {
+        let anon = agent
+            .post(srv.url(path))
+            .header("content-type", "application/json")
+            .body("{not json")
+            .send()
+            .await
+            .expect("anonymous post sends");
+        assert_eq!(anon.status(), reqwest::StatusCode::UNAUTHORIZED, "{path}");
+
+        let bad = agent
+            .post(srv.url(path))
+            .bearer_auth(&token)
+            .header("content-type", "application/json")
+            .body("{not json")
+            .send()
+            .await
+            .expect("bad body sends");
+        assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST, "{path}");
+        let err: Value = bad.json().await.expect("error body is json");
+        assert_eq!(err["error"]["code"], json!("validation"), "{path}");
+
+        let no_type = agent
+            .post(srv.url(path))
+            .bearer_auth(&token)
+            .body("{}")
+            .send()
+            .await
+            .expect("untyped body sends");
+        assert_eq!(no_type.status(), reqwest::StatusCode::BAD_REQUEST, "{path}");
+    }
+}
+
+/// S-L13: rows past what the server's sites allow are skipped but the
+/// heartbeat itself still lands (last seen, boot id), and rows dated too
+/// far ahead or behind the control plane's clock are skipped (a future row
+/// would never be pruned).
+#[tokio::test]
+async fn heartbeat_metrics_are_bounded() {
+    let tdb = TestDb::new().await;
+    let srv = TestServer::spawn(tdb, FakeAgent::new()).await;
+    let (server_id, token) = joined(&srv, "hb-bounds").await;
+    srv.db
+        .apps()
+        .publish_version(&json!({"app": {"id": "hello", "name": "Hello", "version": "0.1.0"}}))
+        .await
+        .expect("upsert app");
+    let plan = srv.db.plans().seed_default().await.expect("seed plan");
+    let unique = setu_common::new_id()[18..].to_lowercase();
+    let site = srv
+        .db
+        .sites()
+        .create(&setu_db::NewSite {
+            name: format!("bounds-{unique}"),
+            app_id: "hello".to_string(),
+            app_version: "0.1.0".to_string(),
+            server_id: Some(server_id.clone()),
+            plan_id: plan.id.clone(),
+            domain: format!("bounds-{unique}.example.com"),
+            owner_email: "owner@example.com".to_string(),
+            env_sealed: json!([]),
+        })
+        .await
+        .expect("create site");
+    let row = |at: chrono::DateTime<chrono::Utc>| {
+        json!({"short_id": site.short_id, "at": at.to_rfc3339(), "cpu_seconds": 1.0,
+               "memory_bytes": 1, "disk_bytes": 1})
+    };
+    let beat = async |boot_id: &str, metrics: Vec<Value>| {
+        agent_client()
+            .post(srv.url("/agent/v1/heartbeat"))
+            .bearer_auth(&token)
+            .json(
+                &json!({"agent_version": "0.1.0", "boot_id": boot_id, "load1": 0.0,
+                          "mem_free_mb": 1, "disk_free_mb": 1, "units": [], "metrics": metrics}),
+            )
+            .send()
+            .await
+            .expect("heartbeat sends")
+            .status()
+    };
+    let count = async || -> i64 {
+        sqlx::query("SELECT COUNT(*) AS c FROM site_metrics WHERE site_id = $1")
+            .bind(&site.id)
+            .fetch_one(srv.db.pool())
+            .await
+            .expect("count metrics")
+            .try_get("c")
+            .expect("count column")
+    };
+    let now = chrono::Utc::now();
+
+    let in_window = now - chrono::TimeDelta::minutes(30);
+    let rows = vec![
+        row(now + chrono::TimeDelta::days(365)),
+        row(now + chrono::TimeDelta::minutes(10)),
+        row(now - chrono::TimeDelta::hours(2)),
+        row(in_window),
+        row(now),
+    ];
+    assert_eq!(beat("b1", rows).await, reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(
+        count().await,
+        2,
+        "only the two rows inside the window are stored"
+    );
+    let future: i64 =
+        sqlx::query("SELECT COUNT(*) AS c FROM site_metrics WHERE site_id = $1 AND at > now()")
+            .bind(&site.id)
+            .fetch_one(srv.db.pool())
+            .await
+            .expect("count future")
+            .try_get("c")
+            .expect("count column");
+    assert_eq!(future, 0, "no row is dated in the future");
+
+    // One site: at most 1 × 2 + 8 = 10 rows are stored; the beat is not
+    // refused, so the server's new boot id still lands.
+    let too_many: Vec<Value> = (0..11)
+        .map(|i| row(now - chrono::TimeDelta::seconds(100 + i)))
+        .collect();
+    assert_eq!(beat("b2", too_many).await, reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(count().await, 2 + 10, "ten of the eleven rows are stored");
+    let boot: Option<String> = sqlx::query("SELECT boot_id FROM servers WHERE id = $1")
+        .bind(&server_id)
+        .fetch_one(srv.db.pool())
+        .await
+        .expect("server row")
+        .try_get("boot_id")
+        .expect("boot_id column");
+    assert_eq!(
+        boot.as_deref(),
+        Some("b2"),
+        "the over-cap heartbeat committed"
     );
 }

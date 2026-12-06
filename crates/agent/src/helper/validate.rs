@@ -13,6 +13,20 @@ pub fn site(short: &str) -> Result<(), HelperError> {
     }
 }
 
+/// Lowest and highest site port (the db allocates from this range and
+/// `nftables.conf` guards it).
+pub const SITE_PORT_MIN: u16 = 20000;
+pub const SITE_PORT_MAX: u16 = 29999;
+
+/// A site's loopback port: 20000–29999.
+pub fn site_port(port: u16) -> Result<(), HelperError> {
+    if (SITE_PORT_MIN..=SITE_PORT_MAX).contains(&port) {
+        Ok(())
+    } else {
+        Err(HelperError::Invalid("port".to_string()))
+    }
+}
+
 /// App version: `^[0-9A-Za-z.+-]{1,64}$`, never `.` or `..`.
 pub fn version(v: &str) -> Result<(), HelperError> {
     if setu_common::validate::version(v) && v != "." && v != ".." {

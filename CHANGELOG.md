@@ -19,6 +19,199 @@ matching the tag.
   and the plan form says how many sites that is. Server capacity counts
   each site's effective memory.
 
+### Security
+
+- **Viewers no longer see operator emails or client IPs in the audit
+  log (S-L5, low).** `GET /audit` is still open to viewers, but below
+  owner a row has no `ip`, and operator, login and setup rows have no
+  `target` (an operator's email or id). The owner sees every field, as
+  `GET /operators` is owner-only.
+- **Root reads only `/etc/setu/setu.toml` (S-L9, low).** A `setu`
+  command run as root no longer reads `setu.toml` from the current
+  directory. Before, `sudo setu upgrade` or `sudo setu backup` started
+  in a directory another user can write (`/tmp`, a site's data
+  directory) took that user's `database_url` and `data_dir`. Other
+  users still prefer the current directory's file; `SETU_*` environment
+  variables still override.
+- **An extra env name may no longer start with `_` (S-I3).** The
+  control plane now uses the agent's rule (`^[A-Z][A-Z0-9_]*$`, at most
+  128 characters). Before, `_FOO` was accepted and stored, then refused
+  by the agent when it wrote the env file, and the site went `failed`.
+- **`setu upgrade` installs the binary with mode 0755 whatever root's
+  umask is (S-I5).** Under `umask 077` the installed binary was 0700:
+  `setu-agent.service` could not start it and the helper refused every
+  verb.
+- **A published app version can no longer be replaced (S-L3, low).**
+  `POST /apps` with a version already in the catalogue and a different
+  manifest is refused (409) and changes nothing; with the same manifest
+  it is a no-op that answers 200 instead of 201 and leaves the app's
+  name and homepage as they are (posted by `url`, that URL still
+  becomes the app's followed URL). Before, it silently
+  replaced the manifest that sites on that version retry, restore and
+  reset from. The `app.publish` audit row now carries the manifest's
+  SHA-256 (`hello/0.1.0 sha256:…`), marked `(unchanged)` for a no-op.
+- **A site's `www.` name is checked like an alias (S-L4, low).**
+  Turning the `www.` redirect on is refused when `www.<domain>` is
+  another site's domain (409) or a reserved name: the panel's host,
+  localhost or a server's hostname (400). Before, the toggle checked
+  only other sites' aliases, so a second Caddy route could shadow a
+  site called `www.<domain>`. Creating a site runs the same checks on
+  its `www.` name, and a `www.<x>` domain is refused while site `<x>`
+  redirects it. A site whose domain already starts with `www.` also
+  reserves the `www.` name in front of it (`www.www.<x>`), which is
+  harmless.
+- **The manifest fetch refuses five more address ranges (S-L12, low).**
+  Azure's host agent `168.63.129.16`, `192.0.0.0/24`, Teredo
+  `2001::/32`, site-local `fec0::/10` and v4-translated
+  `::ffff:0:0:0/96` are now refused like the private ranges.
+- **The panel sends browser security headers (S-L14, low).** Every
+  control-plane response now carries a `Content-Security-Policy`
+  (scripts from the panel only, `frame-ancestors 'none'`),
+  `X-Frame-Options: DENY` and `X-Content-Type-Options: nosniff`, and
+  `Strict-Transport-Security` when `public_url` is `https`. Before, a
+  hosted site on the same domain could frame the panel with the
+  operator's session. The theme bootstrap moved from an inline script
+  to `/theme-init.js`.
+- **Agent heartbeats are bounded (S-L13, low).** A server token could
+  post heartbeats without a rate limit, each with tens of thousands of
+  metric rows at any timestamp; a row dated in the future was never
+  pruned and stayed the "latest" sample. Heartbeats are now limited to
+  30 a minute per server and command results to 600 (429 past either),
+  at most two metric rows per site on the server plus eight are stored
+  from one heartbeat (the rest are skipped with a warning; the heartbeat
+  itself still counts), and a row dated more than 5 minutes ahead of or
+  1 hour behind the control plane's clock is skipped with a warning.
+  Both endpoints check the bearer token before they parse the body.
+- **A log page has a byte budget (S-L8, low).** A page of site or host
+  logs had a line count but no byte cap (5,000 lines of almost 4 KiB
+  could be ~20 MiB), journalctl's whole output was read into memory, and
+  every page was written into `state.json` before it was posted. A line
+  of 4 KiB or more, which journalctl leaves out of its JSON, now shows
+  as `… (a line of about 4 KiB or more is not shown)` instead of
+  vanishing; a page ends at 1 MiB of lines or 8 MiB of journalctl
+  output with the cursor of the last entry it holds (the next page
+  starts right after it), and journalctl is stopped once a page is
+  full. Results of read-only commands (`status`, `fetch_logs`,
+  `fetch_system_logs`, `inventory`, `cert_status`) are held in memory
+  until posted, at most 8, and never written to `state.json`: one lost
+  to a restart is not re-posted, and asking again is harmless;
+  acknowledging one already dropped from memory does not rewrite the
+  file either.
+- **Job log streams are capped (S-L6, low).** A viewer could keep any
+  number of `GET /api/v1/jobs/{id}/log` tails open, each reading the job
+  row every 500 ms from the control plane's ten database connections.
+  An operator now holds at most four live tails and the control plane
+  sixteen; one more is 429 (the panel retries, then shows the stored
+  log). A finished job's log is sent once and is not counted. Site log
+  streams were capped with S-M3.
+- **Release downloads check every redirect and stop at 2 GiB (S-L1,
+  low).** The agent checked only the first URL of a release download;
+  redirects were followed to plain http or to any host. Each hop now
+  passes the same https-only (loopback http excepted, or `--insecure`)
+  check, at most 10 hops, and an archive over 2 GiB is refused by its
+  length or while it streams, so a broken server cannot fill
+  `/var/lib/setu/downloads`. The sha256 check was already in place.
+- **A site can no longer connect to another site's port (S-M2,
+  medium).** The firewall only dropped site ports on other interfaces,
+  so a site reached its neighbours on 127.0.0.1 past Caddy's basic auth
+  and could forge `X-Forwarded-For` to an app that trusts 127.0.0.1
+  (Vyasa does). `table inet setu` now has an `output` chain that drops
+  loopback TCP from site users (uid 30000–39999) to 20000–29999, except
+  each site's own port: the unit adds `uid . port` to the set `site_own`
+  when it starts and deletes it when it stops. The table is now loaded
+  with `add` and `flush chain` instead of `delete table`, so re-running
+  `install-system` keeps the set. Run `setu agent install-system` after
+  upgrading (`setu agent doctor` fails `nftables-site-own` until then):
+  the agent brings each drop-in up to date and re-adds every running
+  site's element on each reconcile pass, so within `reconcile_secs`
+  (300 s) of the new table loading every site reaches its own port
+  again without a restart. `site-remove` deletes the user's elements
+  itself, so a failed stop cannot leave one for the next site given that
+  uid. A unit that is stopping when its element is re-added has the
+  element deleted again, and a drop-in whose `nft` line is not the
+  template's is refused rather than left as it is. The drop is TCP
+  only and matches only new connections, so a site's replies to a
+  client port in 20000–29999 pass. The health probe
+  no longer follows redirects (S-L7): a site could point the agent,
+  which may reach every site port, at a neighbour. A 3xx answer now
+  counts as healthy without being followed (before, the probe followed
+  it and judged the target's answer).
+- **Every superuser script resets what a site set on its database**
+  (review of S-H1): after the `search_path` pin it runs `SET ROLE NONE`
+  (`RESET ROLE` would go back to a role the database's settings name) and
+  turns off `statement_timeout`, `lock_timeout` and, on Postgres 17 and
+  later, `transaction_timeout`, so an `ALTER DATABASE ... SET role` or a
+  1 ms timeout cannot make the restore cleanup fail.
+  The install's `REVOKE CONNECT` script and the manual restore steps in
+  OPERATIONS.md start the same way.
+- **`setu agent doctor` warns when the server's Postgres is below 17.6,
+  16.10, 15.14, 14.19 or 13.22** (CVE-2025-8714, CVE-2025-8715: object
+  names `pg_dump` carries into a restore). The new `postgres-version` row
+  prints `WARN` and does not fail `doctor`.
+- **The login limiter holds against IPv6 clients and rotating addresses
+  (S-M5, medium).** An IPv6 client is counted by its /64 (each address
+  got its own 10 tries before); each account takes at most 50 failed
+  logins an hour from all addresses together; at most 4 argon2 runs go
+  at once and more than 32 waiting answer 429 (before, concurrent logins
+  could hold the blocking pool's 512 threads, ~9.7 GiB).
+  An address (an IPv6 /64) the account logged in from in the last 30
+  days is exempt from the account limit, so others cannot lock the
+  operator out there; the account table is keyed by a SHA-256 digest of
+  the email (a 2 MB email no longer takes 2 MB). An email that finds an
+  operator is counted in a table that never evicts (one entry per
+  operator at most); any other email goes in a table capped at 10,000
+  keys that evicts the one with the fewest failures first, so no flood of
+  junk emails resets an operator's count. The 30-day address list counts
+  each address once.
+- **Job steps are no longer starved by a viewer's read-only requests
+  (S-M3, medium).** Live site-log streams and certificate checks shared
+  the server's command queue and 600-polls-a-minute budget with job
+  steps; enough of them made every `stop`, `switch_version` or `restore`
+  on that server time out. Job commands are now delivered before
+  read-only ones (migration 0010 adds `agent_commands.read_only`); an
+  agent poll that delivers a command no longer counts against the limit
+  (only polls of an empty queue do); log fetches and certificate checks
+  expire after 15 s instead of 2 minutes; and `GET
+  /api/v1/sites/{id}/logs` allows 4 open streams per operator and 8 per
+  server (429 past either). The Logs tab says when its stream was refused
+  and retries after 10 s.
+- **Superuser scripts turn every timeout off when they connect.** A site
+  that set a 1 ms `transaction_timeout` on its database (Postgres 17+)
+  could end a cleanup's session before its first `SET` ran; the
+  timeouts now go in the connection's startup options, which outrank a
+  database's settings. The agent reads `server_version_num` once to know
+  whether `transaction_timeout` exists (Postgres 17+); it never guesses
+  the version from an error message, which a non-English server
+  translates.
+- **`setu upgrade` and `sudo setu backup` no longer follow a symlink in
+  the backup directory (S-M4, medium).** Root dumped the control plane
+  into `<data_dir>/backups/setu`, which `setu` owns, then `chown`ed the
+  dump by path: `setu` could swap the finished dump for a symlink to
+  `/opt/setu/setu` and own the program its sudoers rule runs as root, or
+  swap the `.partial` so `pg_dump` overwrote any file. The dump is now
+  created in an open directory handle with `O_EXCL | O_NOFOLLOW`,
+  written by `pg_dump` to stdout (no `-f`), handed to the directory's
+  owner with `fchown` and renamed with `renameat`; a dump whose name was
+  swapped while it ran fails and is removed. The directory itself is
+  reached from `data_dir` one level at a time (`openat` with
+  `O_NOFOLLOW`, `mkdirat` and `fchown` for a level it makes), and the
+  lock, the prune and the cleanup use that handle, so a symlink at
+  `backups` or `backups/setu` is a recorded failure, not a path into
+  another directory.
+
+### Fixed
+
+- **An unreadable `state.json` no longer takes every site offline
+  (S-L11).** The agent started with an empty state and its first
+  reconcile removed every site route, then the next save wrote the empty
+  state over the old file. The file is now moved aside to
+  `state.json.bad-<unix seconds>` and kept, reconcile keeps the routes of
+  any site whose tree is still under `/srv/setu/sites` (also after an
+  update or rollback of that site, until a domain change records its
+  routes again), and
+  `setu agent doctor` warns (`state-set-aside`) while such a file exists.
+  Repair it as in OPERATIONS.md ("An unreadable agent state file").
+
 ## 0.1.9 — 2026-12-01
 
 0.1.8 was never tagged or released; this release follows 0.1.7.

@@ -60,7 +60,10 @@ impl OperatorOut {
 /// Log in: verify the argon2id hash, start a fresh session (a new random
 /// cookie, never the one the request carried: fixation guard) and return
 /// the operator. Failures count per client IP (spec §7, behind Caddy or a
-/// trusted proxy the forwarded address): 10 within 15 minutes → 429.
+/// trusted proxy the forwarded address; an IPv6 client by its /64): 10
+/// within 15 minutes → 429; and per account from any address: 50 within
+/// an hour → 429 (S-M5), except from an address (an IPv6 /64) the account
+/// logged in from in the last 30 days.
 #[utoipa::path(
     post,
     path = "/api/v1/auth/login",
@@ -81,11 +84,28 @@ pub async fn login(
     let key = ip.limiter_key();
     // Counted before the verify, under the limiter's lock (I4).
     state.begin_login_attempt(key).await?;
+    // And per account, from any address (S-M5). A refusal here takes the
+    // address's count back: the password was not tried. An address the
+    // account logged in from in the last 30 days is not counted per
+    // account (it keeps its own 10 per 15 minutes), so others guessing at
+    // the account cannot lock its operator out (review 0adf3f9, 5). The
+    // lookup comes first so a real account is counted where a junk-email
+    // flood cannot evict it (review e8ded1a, 1); it runs for every login.
+    let found = state.db.operators().by_email(&body.email).await?;
+    if !known_address(&state, &body.email, key).await? {
+        if let Err(e) = state
+            .begin_account_attempt(&body.email, found.is_some())
+            .await
+        {
+            state.forgive_login_attempt(key).await;
+            return Err(e);
+        }
+    }
     tracing::debug!("login attempt for {:?}", body.email);
 
     let fail = || AppError::unauthorized("invalid email or password");
 
-    let Some(op) = state.db.operators().by_email(&body.email).await? else {
+    let Some(op) = found else {
         // Same-cost dummy verify so unknown-email timing matches the
         // known-user wrong-password path; the message stays identical.
         let _ = verify_password_blocking(DUMMY_HASH, &body.password).await;
@@ -98,7 +118,7 @@ pub async fn login(
         return Err(fail());
     }
 
-    state.clear_login_failures(key).await;
+    state.clear_login_failures(key, &body.email).await;
     // A session the browser already held ends here.
     if let Some(old) = session.cookie() {
         state.db.sessions().destroy(old).await?;
@@ -167,4 +187,31 @@ pub async fn logout(
 pub async fn me(session: Session) -> Result<impl IntoResponse, AppError> {
     let op = current_operator(&session).await?;
     Ok(Json(OperatorOut::from_row(&op)))
+}
+
+/// How far back a login makes its address known to the account limiter.
+const KNOWN_ADDRESS_DAYS: i64 = 30;
+/// An email longer than this is no operator's (RFC 5321's 320 bytes): it
+/// is never looked up as a known address.
+const MAX_EMAIL_BYTES: usize = 320;
+
+/// The account logged in from `key` (an IPv4 address or an IPv6 /64) in
+/// the last [`KNOWN_ADDRESS_DAYS`] days, as `audit_log` records it. Asked
+/// for every login, known email or not, so its cost does not tell which
+/// emails are operators.
+async fn known_address(
+    state: &AppState,
+    email: &str,
+    key: std::net::IpAddr,
+) -> Result<bool, AppError> {
+    let email = email.trim();
+    if email.len() > MAX_EMAIL_BYTES {
+        return Ok(false);
+    }
+    let since = chrono::Utc::now() - chrono::Duration::days(KNOWN_ADDRESS_DAYS);
+    let ips = state.db.audit().login_ips_since(email, since, 100).await?;
+    Ok(ips.iter().any(|ip| {
+        ip.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| crate::auth::client_ip::limiter_key_of(Some(ip)) == key)
+    }))
 }

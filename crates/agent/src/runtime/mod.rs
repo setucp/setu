@@ -66,7 +66,7 @@ impl RuntimeStatus {
 pub type Cursor = String;
 
 /// One page of logs plus the cursor for the next page.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LogStream {
     pub lines: Vec<String>,
     pub next: Option<Cursor>,

@@ -1,8 +1,9 @@
 import { screen, waitFor, within } from "@testing-library/react";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { JobLogView } from "@/components/JobLogView";
 import { JobsTable } from "@/components/JobsTable";
 import type { Job } from "@/lib/client";
+import { JOB_LOG_MAX_REFUSALS, REFUSED_RETRY_MS } from "@/lib/sse";
 import {
   MockEventSource,
   installEventSource,
@@ -68,6 +69,28 @@ describe("jobs", () => {
     source.emitEvent("end", "done");
     expect(source.closed).toBe(true);
   }, 20000);
+
+  it("a refused job log is retried a few times, not forever", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      stubFetch((url) =>
+        url.endsWith("/api/v1/jobs/j1")
+          ? json(jobFixture({ id: "j1", status: "running", log: "" }))
+          : notFound(),
+      );
+      renderWithClient(<JobLogView jobId="j1" />);
+      await waitFor(() => expect(MockEventSource.instances).toHaveLength(1));
+      for (let n = 1; n <= JOB_LOG_MAX_REFUSALS; n++) {
+        await waitFor(() => expect(MockEventSource.instances).toHaveLength(n));
+        MockEventSource.latest().refuse();
+        await vi.advanceTimersByTimeAsync(REFUSED_RETRY_MS);
+      }
+      await vi.advanceTimersByTimeAsync(REFUSED_RETRY_MS * 3);
+      expect(MockEventSource.instances).toHaveLength(JOB_LOG_MAX_REFUSALS);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("finished jobs do not subscribe to the live log", async () => {
     stubFetch((url) =>

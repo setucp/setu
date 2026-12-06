@@ -39,6 +39,12 @@ fn open_site(ctx: &Ctx, short: &str) -> Result<std::os::fd::OwnedFd, HelperError
     walk_nofollow(root.as_fd(), &comps)
 }
 
+/// Deepest directory level below a declared data dir that a backup
+/// archives. Each level holds one fd open while its children are walked,
+/// so a deeper tree is refused by name rather than failing on the fd
+/// limit with a bare `EMFILE` (S-L15).
+pub const BACKUP_MAX_DEPTH: usize = 256;
+
 /// Append `dir` (fd) and everything below it as `rel/…`. Regular files
 /// not owned by `site_uid`, or with `st_nlink > 1`, are skipped and
 /// reported on stderr: the site user could have hard-linked a file it
@@ -49,7 +55,15 @@ fn append_tree<W: Write>(
     dir: BorrowedFd<'_>,
     rel: &Path,
     site_uid: u32,
+    depth: usize,
 ) -> Result<(), HelperError> {
+    if depth > BACKUP_MAX_DEPTH {
+        return Err(HelperError::Refused(format!(
+            "data/{} is more than {BACKUP_MAX_DEPTH} directories deep: a backup does not go that deep; \
+             flatten or remove that tree",
+            rel.display()
+        )));
+    }
     let mut header = tar::Header::new_gnu();
     header.set_entry_type(tar::EntryType::Directory);
     header.set_mode(0o750);
@@ -62,7 +76,7 @@ fn append_tree<W: Write>(
         match kind_at(dir, &name)? {
             Some(Kind::Dir) => {
                 let fd = open_dir_nofollow(dir, &name)?;
-                append_tree(builder, fd.as_fd(), &child_rel, site_uid)?;
+                append_tree(builder, fd.as_fd(), &child_rel, site_uid, depth + 1)?;
             }
             Some(Kind::File) => {
                 let fd = match openat(
@@ -132,7 +146,7 @@ pub fn backup(
             }
         }
         let fd = open_dir_nofollow(data.as_fd(), OsStr::new(dir))?;
-        append_tree(&mut builder, fd.as_fd(), Path::new(dir), site_uid)?;
+        append_tree(&mut builder, fd.as_fd(), Path::new(dir), site_uid, 0)?;
     }
     let enc = builder
         .into_inner()

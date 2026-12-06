@@ -16,6 +16,7 @@ fn record(domain: Option<&str>, port: u16) -> SiteRecord {
         www_redirect: true,
         aliases: vec![],
         noindex: false,
+        route_unknown: false,
     }
 }
 
@@ -335,4 +336,118 @@ async fn reconcile_builds_no_www_route_for_a_record_without_the_setting() {
         route(&routes, "setu-site-aaaaaaaa-www").is_none(),
         "{routes:?}"
     );
+}
+
+/// S-L11: the agent started from a corrupt `state.json` (empty state).
+/// The routes of the three sites whose trees are on disk stay; a route
+/// of a site with no tree is still removed.
+#[tokio::test]
+async fn reconcile_from_a_lost_state_keeps_the_routes_of_sites_on_disk() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let p = Paths::new(Some(dir.path().to_path_buf()));
+    let config = AgentConfig {
+        sites_root: p.sites(),
+        state_path: p.state(),
+        ..AgentConfig::default()
+    };
+    std::fs::create_dir_all(config.state_path.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&config.state_path, b"{\"sites\": [").expect("corrupt");
+    let store = setu_agent::state::StateStore::open(&config.state_path);
+    let state = store.snapshot();
+    assert!(state.sites.is_empty());
+
+    let caddy = FakeCaddy::new();
+    let kept = [
+        "setu-site-aaaaaaaa",
+        "setu-site-aaaaaaaa-www",
+        "setu-site-bbbbbbbb",
+        "setu-site-cccccccc-alias-0",
+    ];
+    for (n, id) in kept.iter().chain(["setu-site-zzzzzzzz"].iter()).enumerate() {
+        caddy
+            .upsert_route(id, &format!("h{n}.example.test"), "127.0.0.1:20001")
+            .await
+            .expect("seed");
+    }
+    for short in ["aaaaaaaa", "bbbbbbbb", "cccccccc"] {
+        std::fs::create_dir_all(p.sites().join(short)).expect("tree");
+    }
+    for _ in 0..2 {
+        setu_agent::reconcile::run(
+            &state,
+            &config,
+            &FakeHelper::new(),
+            &caddy,
+            &FakePostgres::new(),
+        )
+        .await
+        .expect("reconcile");
+        let routes = caddy.admin().routes();
+        for id in kept {
+            assert!(route(&routes, id).is_some(), "{id} kept");
+        }
+        assert!(
+            route(&routes, "setu-site-zzzzzzzz").is_none(),
+            "no tree: removed"
+        );
+    }
+
+    // An update job (WriteUnit, SwitchVersion) records `aaaaaaaa`'s port
+    // and version but not its routes: they still stay (cb52937 F1).
+    store
+        .update_site("aaaaaaaa", |r| r.port = 20001)
+        .expect("port");
+    store
+        .update_site("aaaaaaaa", |r| r.version = "0.2.0".into())
+        .expect("version");
+    let state = store.snapshot();
+    assert!(state.sites["aaaaaaaa"].route_unknown);
+    setu_agent::reconcile::run(
+        &state,
+        &config,
+        &FakeHelper::new(),
+        &caddy,
+        &FakePostgres::new(),
+    )
+    .await
+    .expect("reconcile");
+    let routes = caddy.admin().routes();
+    for id in ["setu-site-aaaaaaaa", "setu-site-aaaaaaaa-www"] {
+        assert!(route(&routes, id).is_some(), "{id} kept after an update");
+    }
+    // RemoveRoute's record change: the routes are known (none) now, so a
+    // route left behind goes.
+    store
+        .update_site("aaaaaaaa", |r| {
+            r.domain = None;
+            r.route_unknown = false;
+        })
+        .expect("known");
+    for _ in 0..2 {
+        setu_agent::reconcile::run(
+            &store.snapshot(),
+            &config,
+            &FakeHelper::new(),
+            &caddy,
+            &FakePostgres::new(),
+        )
+        .await
+        .expect("reconcile");
+        let routes = caddy.admin().routes();
+        for id in ["setu-site-aaaaaaaa", "setu-site-aaaaaaaa-www"] {
+            assert!(route(&routes, id).is_none(), "{id} removed once known");
+        }
+    }
+}
+
+#[test]
+fn route_site_reads_the_short_id_of_site_routes_only() {
+    use setu_agent::reconcile::route_site;
+    assert_eq!(route_site("setu-site-abcd1234"), Some("abcd1234"));
+    assert_eq!(route_site("setu-site-abcd1234-www"), Some("abcd1234"));
+    assert_eq!(route_site("setu-site-abcd1234-alias-3"), Some("abcd1234"));
+    assert_eq!(route_site("setu-site-abcd12345"), None);
+    assert_eq!(route_site("setu-site-ABCD1234"), None);
+    assert_eq!(route_site("setu-site-abc"), None);
+    assert_eq!(route_site("setu-panel"), None);
 }

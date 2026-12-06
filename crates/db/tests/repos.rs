@@ -64,7 +64,7 @@ async fn online_server(db: &Db, memory_mb: i64, is_control_plane: bool) -> setu_
 /// App "hello" 0.1.0 plus a plan of `memory_mb`; returns the plan id.
 async fn catalogue(db: &Db, memory_mb: i32) -> String {
     db.apps()
-        .upsert_version(&serde_json::json!({
+        .publish_version(&serde_json::json!({
             "app": {"id": "hello", "name": "hello", "version": "0.1.0"}
         }))
         .await
@@ -911,6 +911,59 @@ async fn next_for_marks_expired() {
         db.commands().wait(&old.id, Duration::from_secs(1)).await,
         Err(WaitError::Expired)
     ));
+}
+
+/// S-M3: a backlog of read-only commands (a viewer's log streams) does
+/// not hold up a job step queued after it; each group is oldest first.
+#[tokio::test]
+async fn next_for_delivers_job_commands_before_read_only_ones() {
+    let (_test, db) = test_db().await;
+    let server = online_server(&db, 4096, false).await;
+    let fetch = || Command::FetchLogs {
+        site: "abcd1234".to_string(),
+        cursor: None,
+        lines: 200,
+    };
+    let mut reads = Vec::new();
+    for _ in 0..3 {
+        let env = db
+            .commands()
+            .enqueue(&server.id, Some("abcd1234"), &fetch(), TTL)
+            .await
+            .unwrap();
+        reads.push(env.id);
+    }
+    let stop = db
+        .commands()
+        .enqueue(
+            &server.id,
+            Some("abcd1234"),
+            &Command::Stop {
+                site: "abcd1234".to_string(),
+            },
+            TTL,
+        )
+        .await
+        .unwrap();
+    let start = db
+        .commands()
+        .enqueue(
+            &server.id,
+            Some("abcd1234"),
+            &Command::Start {
+                site: "abcd1234".to_string(),
+            },
+            TTL,
+        )
+        .await
+        .unwrap();
+    let mut order = Vec::new();
+    while let Some(env) = db.commands().next_for(&server.id).await.unwrap() {
+        order.push(env.id);
+    }
+    let mut want = vec![stop.id, start.id];
+    want.extend(reads);
+    assert_eq!(order, want);
 }
 
 #[tokio::test]
