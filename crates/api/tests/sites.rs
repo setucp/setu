@@ -98,10 +98,11 @@ strategy = "replace"
 }
 
 fn unique(prefix: &str) -> String {
-    format!("{prefix}-{}", setu_common::new_id()[..8].to_lowercase())
+    format!("{prefix}-{}", setu_common::new_id()[18..].to_lowercase())
 }
 
 /// Publish a manifest through the API (also covers `app.publish` audit).
+/// Publishing the same manifest again is a no-op (200, S-L3).
 async fn publish(srv: &TestServer, owner: &reqwest::Client, toml: &str) {
     let resp = owner
         .post(srv.url("/api/v1/apps"))
@@ -109,10 +110,13 @@ async fn publish(srv: &TestServer, owner: &reqwest::Client, toml: &str) {
         .send()
         .await
         .expect("publish sends");
-    assert_eq!(
-        resp.status(),
-        reqwest::StatusCode::CREATED,
-        "publish {toml}"
+    assert!(
+        matches!(
+            resp.status(),
+            reqwest::StatusCode::CREATED | reqwest::StatusCode::OK
+        ),
+        "publish {toml}: {}",
+        resp.status()
     );
 }
 
@@ -468,7 +472,6 @@ async fn update_site_409_while_job_running() {
             domain: format!("{}.example.com", unique("busy")),
             owner_email: "owner@example.com".to_string(),
             env_sealed: json!([]),
-            plan_memory_mb: 512,
         })
         .await
         .expect("create site");
@@ -637,6 +640,35 @@ async fn env_get_masks_secrets() {
             "PUT {key}: unexpected message {err}"
         );
     }
+
+    // S-I3: an extra name the agent would refuse is refused here, before
+    // anything is stored or `sites.env` is written.
+    let writes = srv.agent.transcript().len();
+    let bad = owner
+        .put(srv.url(&format!("/api/v1/sites/{site_id}/env")))
+        .json(&json!({"extra": {"_FOO": {"value": "x"}}}))
+        .send()
+        .await
+        .expect("bad extra put sends");
+    assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST);
+    let err: Value = bad.json().await.expect("error body is json");
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("starting with a letter"),
+        "{err}"
+    );
+    let env3: Value = owner
+        .get(srv.url(&format!("/api/v1/sites/{site_id}/env")))
+        .send()
+        .await
+        .expect("get env sends")
+        .json()
+        .await
+        .expect("env body is json");
+    assert_eq!(env3, env2, "a refused extra changed the stored env");
+    assert_eq!(srv.agent.transcript().len(), writes, "the agent was called");
 }
 
 #[tokio::test]
@@ -802,6 +834,51 @@ async fn logs_sse_streams_lines() {
         }
     }
     assert!(acc.contains("data: sse-alpha-1"), "framing: {acc:?}");
+}
+
+/// S-M3: an operator holds at most four live log streams; the fifth is
+/// 429 and closing one frees its slot.
+#[tokio::test]
+async fn logs_sse_streams_are_capped_per_operator() {
+    let tdb = TestDb::new().await;
+    let srv = TestServer::spawn(tdb, FakeAgent::new()).await;
+    let owner = srv.login_as_owner().await;
+    publish(&srv, &owner, &hello_toml("0.1.0")).await;
+    let server_id = online_server(&srv, "logs-cap", 8192).await;
+    let (site_id, job_id) = post_site(
+        &srv,
+        &owner,
+        Some(&server_id),
+        &format!("{}.example.com", unique("logscap")),
+    )
+    .await;
+    poll_job(&srv, &owner, &job_id).await.expect("provisioned");
+    let url = srv.url(&format!("/api/v1/sites/{site_id}/logs"));
+
+    let mut open = Vec::new();
+    for _ in 0..4 {
+        let resp = owner.get(&url).send().await.expect("logs sends");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        open.push(resp);
+    }
+    let refused = owner.get(&url).send().await.expect("logs sends");
+    assert_eq!(refused.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+    // A closed stream frees its slot once its task notices (next poll).
+    drop(open.pop());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let resp = owner.get(&url).send().await.expect("logs sends");
+        if resp.status() == reqwest::StatusCode::OK {
+            break;
+        }
+        assert_eq!(resp.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            tokio::time::Instant::now() <= deadline,
+            "slot not freed after 15 s"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
 }
 
 #[tokio::test]
@@ -1074,14 +1151,19 @@ async fn env_put_persists_var_missing_from_stored_env() {
     .await;
     poll_job(&srv, &owner, &job_id).await.expect("provisioned");
 
-    // The manifest gains a var after provisioning (republish same
-    // version with an extra `value` entry).
-    let mut grown = hello_toml("0.1.0");
-    grown = grown.replace(
-        "HELLO_LABEL = { value = \"hello-world\" }",
-        "HELLO_LABEL = { value = \"hello-world\" }\nHELLO_EXTRA = { value = \"dflt\" }",
-    );
-    publish(&srv, &owner, &grown).await;
+    // The stored manifest gains a var after provisioning. A re-publish
+    // can no longer do this (S-L3), but a version replaced before that
+    // fix can be in the catalogue, so write it in the database: a copy
+    // of HELLO_LABEL's `value` entry named HELLO_EXTRA.
+    sqlx::query(
+        "UPDATE app_versions
+         SET manifest = jsonb_set(manifest, '{env,HELLO_EXTRA}',
+             replace((manifest #> '{env,HELLO_LABEL}')::text, 'hello-world', 'dflt')::jsonb)
+         WHERE app_id = 'hello' AND version = '0.1.0'",
+    )
+    .execute(srv.db.pool())
+    .await
+    .expect("grow the stored manifest");
 
     let put = owner
         .put(srv.url(&format!("/api/v1/sites/{site_id}/env")))
@@ -1901,6 +1983,70 @@ async fn job_log_sse_tails_until_done_and_escapes_lines() {
         acc.trim_end().ends_with("event: end\ndata: done"),
         "{acc:?}"
     );
+}
+
+/// S-L6: an operator holds at most four live job-log tails; the fifth is
+/// 429, the tails of a job that finished end and free their slots, and a
+/// finished job's log (sent once, no polling) takes no slot.
+#[tokio::test]
+async fn job_log_sse_tails_are_capped_per_operator() {
+    let tdb = TestDb::new().await;
+    let srv = TestServer::spawn(tdb, FakeAgent::new()).await;
+    srv.kill_runner().await;
+    let owner = srv.login_as_owner().await;
+    let jobs = srv.db.jobs();
+    let first = jobs
+        .enqueue("delete_backup", None, None, None)
+        .await
+        .expect("enqueue");
+    let first_url = srv.url(&format!("/api/v1/jobs/{}/log", first.id));
+
+    let mut open = Vec::new();
+    for _ in 0..4 {
+        let resp = owner.get(&first_url).send().await.expect("job log sends");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        open.push(resp);
+    }
+    let refused = owner.get(&first_url).send().await.expect("job log sends");
+    assert_eq!(refused.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+
+    // The job finishes: its four tails end at their next poll.
+    let claimed = jobs
+        .claim("w-cap", Duration::from_secs(120))
+        .await
+        .expect("claim")
+        .expect("a job");
+    assert_eq!(claimed.id, first.id);
+    jobs.finish(&first.id, "w-cap", true, None)
+        .await
+        .expect("finish");
+    let second = jobs
+        .enqueue("delete_backup", None, None, None)
+        .await
+        .expect("enqueue");
+    let second_url = srv.url(&format!("/api/v1/jobs/{}/log", second.id));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut tails = Vec::new();
+    while tails.len() < 4 {
+        let resp = owner.get(&second_url).send().await.expect("job log sends");
+        if resp.status() == reqwest::StatusCode::OK {
+            tails.push(resp);
+            continue;
+        }
+        assert_eq!(resp.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            tokio::time::Instant::now() <= deadline,
+            "the finished job's tails kept their slots"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    drop(open);
+
+    // At the cap, the finished job's log is still served.
+    let done = owner.get(&first_url).send().await.expect("job log sends");
+    assert_eq!(done.status(), reqwest::StatusCode::OK);
+    let refused = owner.get(&second_url).send().await.expect("job log sends");
+    assert_eq!(refused.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
 }
 
 /// A backup of a live site is deleted by a job on that site, so the
@@ -2884,4 +3030,121 @@ async fn an_agent_older_than_0_1_7_is_refused_and_a_silent_one_fails_the_job() {
         .to_owned();
     let done = poll_job(&srv, &owner, &job).await.expect("job");
     assert_eq!(done["status"], json!("failed"), "{done}");
+}
+
+/// `POST /sites` raw: the status only (no 202 assert).
+async fn create_status(
+    srv: &TestServer,
+    owner: &reqwest::Client,
+    server_id: &str,
+    domain: &str,
+) -> reqwest::StatusCode {
+    let plan_id = default_plan_id(srv).await;
+    owner
+        .post(srv.url("/api/v1/sites"))
+        .json(&json!({
+            "name": unique("site"), "app_id": "hello", "version": "0.1.0",
+            "plan_id": plan_id, "domain": domain, "server_id": server_id,
+            "owner_email": "owner@example.com", "prompts": {"HELLO_NAME": "x"},
+        }))
+        .send()
+        .await
+        .expect("post sends")
+        .status()
+}
+
+/// `PUT /sites/{id}/www-redirect`; returns the status, and waits for the
+/// route job when it was accepted.
+async fn set_www(
+    srv: &TestServer,
+    owner: &reqwest::Client,
+    site_id: &str,
+    enabled: bool,
+) -> reqwest::StatusCode {
+    let r = owner
+        .put(srv.url(&format!("/api/v1/sites/{site_id}/www-redirect")))
+        .json(&json!({"enabled": enabled}))
+        .send()
+        .await
+        .expect("put sends");
+    let status = r.status();
+    if status == reqwest::StatusCode::ACCEPTED {
+        let body: Value = r.json().await.expect("json");
+        let job = body["job"]["id"].as_str().expect("job id");
+        poll_job(srv, owner, job).await.expect("www job");
+    }
+    status
+}
+
+/// S-L4: the `www.` name of a site is claimed like an alias. Turning the
+/// redirect on is refused when `www.<domain>` is another site's domain
+/// (409) or a reserved name such as a server's hostname (400); a site
+/// cannot be created whose `www.` name is taken that way, nor as the
+/// `www.` name of a site that redirects it.
+#[tokio::test]
+async fn the_www_name_is_checked_against_site_domains_and_reserved_names() {
+    let tdb = TestDb::new().await;
+    let srv = TestServer::spawn(tdb, FakeAgent::new()).await;
+    let owner = srv.login_as_owner().await;
+    publish(&srv, &owner, &hello_toml("0.1.0")).await;
+    let server_id = online_server(&srv, &unique("wwwsrv"), 8192).await;
+
+    // A redirects its www name (on by default): no site may take it.
+    let base = format!("{}.example.com", unique("apex"));
+    let (site_a, job) = post_site(&srv, &owner, Some(&server_id), &base).await;
+    poll_job(&srv, &owner, &job).await.expect("provision a");
+    assert_eq!(
+        create_status(&srv, &owner, &server_id, &format!("www.{base}")).await,
+        reqwest::StatusCode::CONFLICT,
+        "create over a redirected www name"
+    );
+
+    // With A's redirect off, B takes www.<base>; A cannot turn it back on.
+    assert_eq!(
+        set_www(&srv, &owner, &site_a, false).await,
+        reqwest::StatusCode::ACCEPTED
+    );
+    let (_b, job) = post_site(&srv, &owner, Some(&server_id), &format!("www.{base}")).await;
+    poll_job(&srv, &owner, &job).await.expect("provision b");
+    assert_eq!(
+        set_www(&srv, &owner, &site_a, true).await,
+        reqwest::StatusCode::CONFLICT,
+        "www on over another site's domain"
+    );
+    assert_eq!(
+        get_site(&srv, &owner, &site_a).await["www_redirect"],
+        json!(false)
+    );
+
+    // A site whose www name is already a site's domain cannot be created.
+    let base2 = format!("{}.example.com", unique("apex"));
+    let (_d, job) = post_site(&srv, &owner, Some(&server_id), &format!("www.{base2}")).await;
+    poll_job(&srv, &owner, &job).await.expect("provision d");
+    assert_eq!(
+        create_status(&srv, &owner, &server_id, &base2).await,
+        reqwest::StatusCode::CONFLICT,
+        "create under another site's www domain"
+    );
+
+    // Reserved: www.<domain> is a server's hostname.
+    let base3 = format!("{}.example.com", unique("apex"));
+    let (site_e, job) = post_site(&srv, &owner, Some(&server_id), &base3).await;
+    poll_job(&srv, &owner, &job).await.expect("provision e");
+    assert_eq!(
+        set_www(&srv, &owner, &site_e, false).await,
+        reqwest::StatusCode::ACCEPTED
+    );
+    online_server(&srv, &format!("www.{base3}"), 8192).await;
+    assert_eq!(
+        set_www(&srv, &owner, &site_e, true).await,
+        reqwest::StatusCode::BAD_REQUEST,
+        "www on over a server's hostname"
+    );
+    let base4 = format!("{}.example.com", unique("apex"));
+    online_server(&srv, &format!("www.{base4}"), 8192).await;
+    assert_eq!(
+        create_status(&srv, &owner, &server_id, &base4).await,
+        reqwest::StatusCode::BAD_REQUEST,
+        "create whose www name is a server's hostname"
+    );
 }

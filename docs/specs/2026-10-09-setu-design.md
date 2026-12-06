@@ -338,6 +338,7 @@ and recording ownership (R67). Verbs:
 | `backup` | `{ dirs: [name] }` | streams a `tar.zst` (tar + zstd crates, R31) of `data/<dir>`… to **stdout** as root, walking `data/` through file descriptors without following links (symlinks and special files are skipped; a missing dir is skipped); the agent writes the stream into `/var/lib/setu/backups/<short>/<backup_id>/dirs.tar.zst` |
 | `restore` | `{ dirs: [name] }` + `tar.zst` on **stdin** | requires the unit inactive; extracts into a root-owned staging dir with the same entry rules as `install`, accepting only the requested dirs, `chown -R` to the site user (dirs 0750, files 0640 or 0750), then per dir renames the old `data/<dir>` into staging and the new one into `data/` (two `renameat`s, not an exchange: `renameat2` is glibc-only in nix and the release is musl, R60), then removes staging |
 | `site-remove` | `{}` | `disable --now` the unit, remove the drop-in directory, `daemon-reload`, `userdel`, `rm -rf` the site tree; idempotent |
+| `own-port` | `{port}` | add the `site_own` firewall lines to a drop-in written before them, `daemon-reload`; add the element when the unit is active (S-M2) |
 
 Not a helper verb: `install-system` (writes the template unit, the
 agent unit, sudoers, Caddy config and firewall unit) runs only as real
@@ -1020,7 +1021,8 @@ separator `_`, nested `__`, R5): `listen` (`unix:<abs path>` or
 `bind_addr`, R48), `database_url`, `secret_key` (64 hex), `public_url`,
 `trusted_proxies` (CIDRs or bare IPs; env form comma-separated; default
 `["127.0.0.1/32"]`, R50), `data_dir` (default `/var/lib/setu`, R47).
-`setu backup --out <file>` runs `pg_dump -Fc -w -f <file>` with
+`setu backup --out <file>` runs `pg_dump -Fc -w` into `<file>.partial`
+(created `O_EXCL`, given as stdout, renamed on success; S-M4) with
 `PGHOST/PGPORT/PGUSER/PGDATABASE/PGPASSWORD` (and `PGSSLMODE`) from the
 configured URL in the child's environment, never argv (R113). `setu
 setting set` accepts only `tls_internal` with `true`/`false`; the setup

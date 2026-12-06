@@ -303,6 +303,10 @@ impl SystemUnit {
 pub const INSTALL_TIMEOUT: Duration = Duration::from_mins(15);
 /// `backup`/`restore` dump or replace a whole database.
 pub const BACKUP_TIMEOUT: Duration = Duration::from_hours(1);
+/// The read-only commands a panel request waits on (`fetch_logs`,
+/// `fetch_system_logs`, `cert_status`): each is cheap, and a backlog of
+/// them should expire rather than queue (S-M3).
+pub const READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// Everything else.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_mins(2);
 /// Added to `startup_grace_s` for `health`.
@@ -382,7 +386,8 @@ impl Command {
 
     /// TTL of the command (its `expires_at`) and the control plane's
     /// wait: `install` 15 min, `health` grace + 30 s, `backup`/`restore`
-    /// 60 min, everything else 2 min (spec §5).
+    /// 60 min, `fetch_logs`/`fetch_system_logs`/`cert_status` 15 s,
+    /// everything else 2 min (spec §5).
     pub fn default_timeout(&self) -> Duration {
         match self {
             Self::Install { .. } => INSTALL_TIMEOUT,
@@ -390,6 +395,9 @@ impl Command {
                 Duration::from_secs(u64::from(site.startup_grace_s)) + HEALTH_SLACK
             }
             Self::Backup { .. } | Self::Restore { .. } => BACKUP_TIMEOUT,
+            Self::FetchLogs { .. } | Self::FetchSystemLogs { .. } | Self::CertStatus { .. } => {
+                READ_TIMEOUT
+            }
             _ => DEFAULT_TIMEOUT,
         }
     }
@@ -516,7 +524,7 @@ pub struct Heartbeat {
     pub units: Vec<UnitState>,
     pub metrics: Vec<SiteMetric>,
     /// OOM kills seen in the journal since shortly before the last
-    /// delivered heartbeat (absent from agents before 0.1.10).
+    /// delivered heartbeat (absent from agents before 0.1.11).
     #[serde(default)]
     pub oom_kills: Vec<OomKill>,
 }
@@ -905,7 +913,7 @@ mod tests {
         };
         let v = serde_json::to_value(&hb).unwrap();
         assert_eq!(serde_json::from_value::<Heartbeat>(v.clone()).unwrap(), hb);
-        // An agent before 0.1.10 sends no `oom_kills`.
+        // An agent before 0.1.11 sends no `oom_kills`.
         let mut old = v.clone();
         old.as_object_mut().unwrap().remove("oom_kills");
         assert_eq!(
@@ -1012,6 +1020,7 @@ mod tests {
                 "install" => min(15),
                 "health" => Duration::from_secs(60 + 30),
                 "backup" | "restore" => min(60),
+                "fetch_logs" | "fetch_system_logs" | "cert_status" => Duration::from_secs(15),
                 _ => min(2),
             };
             assert_eq!(cmd.default_timeout(), want, "{kind}");

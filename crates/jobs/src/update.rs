@@ -91,9 +91,9 @@ pub async fn run(ctx: &JobCtx, site_id: &str, to_version: &str) -> Result<(), Ap
         Ok(None) => load_target(ctx, &site, to_version).await?,
         Err(e) => return Err(e),
     };
-    let plan = ctx.db.plans().get(&site.plan_id).await?;
     let target = server_target(&ctx.db, &site.server_id).await?;
-    let new_spec = build_spec(&plan, &site, &new_manifest, target)?;
+    let limits = crate::site_limits(&ctx.db, &site.id).await?;
+    let new_spec = build_spec(limits, &site, &new_manifest, target)?;
     let binary = binary_ref(&new_manifest, target)?;
 
     // `env`: merge and park the old state sealed in the payload. On
@@ -214,9 +214,9 @@ async fn env_step(
     new_manifest: &setu_manifest::Manifest,
 ) -> Result<Old, AppError> {
     let old_manifest = load_manifest(&ctx.db, &site.app_id, &site.app_version).await?;
-    let plan = ctx.db.plans().get(&site.plan_id).await?;
     let target = server_target(&ctx.db, &site.server_id).await?;
-    let old_spec = build_spec(&plan, site, &old_manifest, target)?;
+    let limits = crate::site_limits(&ctx.db, &site.id).await?;
+    let old_spec = build_spec(limits, site, &old_manifest, target)?;
     let existing = site_env(ctx, site)?;
     // The role password lives in Postgres since provision: a
     // `postgres_url` is re-resolved from the stored URL, never a fresh

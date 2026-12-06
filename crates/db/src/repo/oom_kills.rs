@@ -1,4 +1,4 @@
-//! `site_oom_kills` repo (0.1.10): a site's unit killed by the kernel OOM
+//! `site_oom_kills` repo (0.1.11): a site's unit killed by the kernel OOM
 //! killer, as the agent reads it from the journal. Runtime-checked
 //! queries, so the offline `.sqlx` data does not change.
 

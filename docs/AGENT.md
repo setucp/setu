@@ -53,8 +53,9 @@ What `agent install` does, idempotently and in this order:
 3. **Directories**: `/var/lib/setu`, `/var/lib/setu/downloads`,
    `/var/lib/setu/backups` (`setu` 0750); `/etc/setu`, `/srv/setu`,
    `/srv/setu/sites` (`root` 0755).
-4. **Postgres**: `REVOKE CONNECT ON DATABASE postgres FROM PUBLIC`, and
-   on the control plane's `setu` database when it exists.
+4. **Postgres**: `REVOKE CONNECT ON DATABASE postgres, template1 FROM
+   PUBLIC` (a site role cannot list the other sites' databases and roles),
+   and on the control plane's `setu` database when it exists.
 5. **`install-system`**: the site template unit, `setu-agent.service`,
    `/etc/sudoers.d/setu` (0440, `visudo -cf` before it is installed);
    the firewall (`/etc/setu/nftables.conf` and `setu-nftables.service`,
@@ -125,7 +126,7 @@ and per-site CPU and memory from the helper's `unit show` every beat.
 Per-site data size (`du -sb data/`) is measured at most every ten
 minutes and reused in between (`DATA_BYTES_TTL`, #5).
 
-OOM kills (`oom.rs`, 0.1.10): every beat the agent runs one
+OOM kills (`oom.rs`, 0.1.11): every beat the agent runs one
 `journalctl` (as itself) for systemd's `Failed with result 'oom-kill'`
 entries of `setu-site@*` units and the resource entry logged with each
 (`MEMORY_PEAK`). The unit restarts 2 s later, which resets its `Result`,
@@ -154,7 +155,13 @@ and port gets its route `setu-site-<short>` → `127.0.0.1:<port>`
 (upsert: `PATCH /id/<id>` when present, else `POST
 …/servers/setu/routes`), plus `setu-panel` from `agent.toml`;
 `setu-site-*` routes whose site is unknown or has no domain are
-removed; routes Setu did not write are never touched. Site trees under
+removed, except those of a site whose routes the state does not know
+(no record, or a record marked `route_unknown`: made by an update or
+rollback, not by `SetRoute`/`RemoveRoute`) whose tree is still under
+`/srv/setu/sites` (the state is what was lost: an unreadable
+`state.json` is moved to `state.json.bad-<unix seconds>` at start and the
+agent runs empty, see OPERATIONS.md); routes Setu did not write are never
+touched. Site trees under
 `/srv/setu/sites` and `site_*` databases the state does not know are
 logged as warnings, never deleted. This is how a Caddy that lost its
 autosave gets its routes back (e2e assertion 14).
@@ -162,7 +169,7 @@ autosave gets its routes back (e2e assertion 14).
 ## `doctor`
 
 `setu agent doctor` prints one row per check and exits 1 on any
-failure:
+failure. A `WARN` row is printed but does not fail it:
 
 | Row | Check |
 |---|---|
@@ -174,8 +181,11 @@ failure:
 | `caddy-socket` | the admin socket answers |
 | `caddy-tcp-2019` | nothing listens on `127.0.0.1:2019` |
 | `nftables` | `nft list table inet setu` |
+| `nftables-site-own` | `nft list set inet setu site_own` (missing after an upgrade until `setu agent install-system` runs) |
 | `postgres` | `sudo -n -u postgres psql -X -c 'select 1'` (peer auth) |
+| `postgres-version` | WARN below 17.6, 16.10, 15.14, 14.19 or 13.22 (CVE-2025-8714 and CVE-2025-8715: object names carried by `pg_dump` into a restore), on a major older than 13, or when `SHOW server_version_num` cannot be read |
 | `state-file` | `state.json` loads |
+| `state-set-aside` | no `state.json.bad-*` beside it (warning only: an unreadable `state.json` found at a start was moved there, S-L11) |
 | `server-token` | `agent.toml` holds a token |
 | `control-plane` | `GET <control_plane>/healthz` answers 2xx |
 
@@ -184,19 +194,31 @@ failure:
 Bearer server tokens, never sessions. `POST /join` (single-use join
 token, 1-hour expiry, plus the nonce → server id and long-lived token),
 `GET /commands?wait=N` (N ≤ 30; `wait=0` checks once and returns 204 at
-once; 600 polls per minute per server), `POST /commands/{id}/result`,
-`POST /heartbeat`. Server status stays `pending` until the join, then
-is computed at read time (`online` within 60 s of the last heartbeat,
-else `offline`).
+once; 600 polls per minute per server), `POST /commands/{id}/result`
+(600 per minute per server), `POST /heartbeat` (30 per minute per
+server; at most two metric rows per site on the server plus eight are
+stored and the rest skipped, and rows dated more than 5 minutes ahead or
+1 hour behind the control plane's clock are skipped). Both POSTs check
+the token before they parse the body. Server status stays `pending`
+until the join, then is computed at read time (`online` within 60 s
+of the last heartbeat, else `offline`).
 
 ## Privilege model
 
 Each site runs as its own `setu-site-<short>` user (uid 30000–39999)
-under `ProtectSystem=strict`, `NoNewPrivileges=yes` and the plan's
-memory and CPU limits. The agent's only root path is `sudo -n
+under `ProtectSystem=strict`, `NoNewPrivileges=yes`, `ProtectProc=invisible`
+(it sees no other user's processes), no capabilities, a `@system-service`
+syscall filter without `@privileged` and `@resources` (a refused call
+returns `EPERM`), `RemoveIPC=yes` (nothing in `/dev/shm` outlives the
+site's user) and the plan's memory and CPU limits; the template unit has
+the full list. `MemoryDenyWriteExecute` is not set: it breaks JIT
+runtimes. `ProcSubset=pid` is not set either: it hides `/proc/meminfo`,
+`/proc/cpuinfo` and `/proc/stat`, which runtimes read to size heaps and
+thread pools. The agent's only root path is `sudo -n
 /opt/setu/setu helper <verb> --site <short>` with typed JSON on stdin;
 the verbs are `site-create`, `write-unit`, `write-env`, `install`,
-`switch-version`, `unit`, `backup`, `restore` and `site-remove`.
+`switch-version`, `unit`, `backup`, `restore`, `site-remove` and
+`own-port`.
 Postgres admin is `psql` and `pg_dump` as `postgres`; `pg_restore` runs as
 `setu`, logged in as a throwaway member of the site role (never a
 superuser session: a site's dump is site code).
@@ -204,9 +226,10 @@ Logs are read with `journalctl` as `setu` (group `systemd-journal`),
 not through the helper. The full model, verb table and sudoers file
 are in [SECURITY.md](SECURITY.md#the-helper).
 
-`setu-agent.service` runs as `setu` with `Restart=always` and without
-`NoNewPrivileges` (it needs sudo) or `ProtectSystem=` (sudo children
-share its mount namespace, and the helper writes under `/etc`).
+`setu-agent.service` runs as `setu` with `Restart=always`, `ProtectHome`,
+`PrivateTmp`, `ProtectKernelTunables` and `ProtectControlGroups`, and
+without `NoNewPrivileges` (it needs sudo) or `ProtectSystem=` (sudo
+children share its mount namespace, and the helper writes under `/etc`).
 
 ## What a site looks like
 

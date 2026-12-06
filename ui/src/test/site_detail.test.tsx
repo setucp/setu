@@ -6,6 +6,7 @@ import { SiteLimits } from "@/components/SiteLimits";
 import { SiteLogs } from "@/components/SiteLogs";
 import { SiteOverview } from "@/components/SiteOverview";
 import type { SiteDetail } from "@/lib/client";
+import { REFUSED_RETRY_MS } from "@/lib/sse";
 import {
   MockEventSource,
   installEventSource,
@@ -19,6 +20,14 @@ import {
 
 const detail = {
   ...siteFixture(),
+  limits: {
+    plan_id: "plan1",
+    memory_mb: 512,
+    cpu_percent: 100,
+    disk_mb: 5120,
+    memory_override: null,
+    cpu_override: null,
+  },
   metrics: {
     at: "2026-10-09T00:00:00Z",
     cpu_seconds: 12.5,
@@ -46,7 +55,9 @@ describe("site detail", () => {
   });
 
   it("overview links the app's admin next to the domain", () => {
-    renderWithClient(<SiteOverview site={{ ...detail, admin_url: "https://blog.example.com/admin" }} />);
+    renderWithClient(
+      <SiteOverview site={{ ...detail, admin_url: "https://blog.example.com/admin" }} />,
+    );
     const admin = screen.getByRole("link", { name: /admin/i });
     expect(admin).toHaveAttribute("href", "https://blog.example.com/admin");
     expect(admin).toHaveAttribute("target", "_blank");
@@ -89,6 +100,31 @@ describe("site detail", () => {
     expect(screen.getByText(/no sample yet/i)).toBeInTheDocument();
   });
 
+  it("logs: a refused stream says so and is retried", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      renderWithClient(<SiteLogs siteId="s1" />);
+      await waitFor(() => expect(MockEventSource.instances).toHaveLength(1));
+      // A dropped connection is the browser's to reconnect: no notice.
+      MockEventSource.latest().drop();
+      expect(screen.queryByTestId("site-logs-refused")).not.toBeInTheDocument();
+      MockEventSource.latest().refuse();
+      expect(await screen.findByTestId("site-logs-refused")).toHaveTextContent(
+        /refused \(too many may be open/i,
+      );
+      expect(MockEventSource.instances).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(REFUSED_RETRY_MS);
+      await waitFor(() => expect(MockEventSource.instances).toHaveLength(2));
+      expect(MockEventSource.instances[0]?.closed).toBe(true);
+      MockEventSource.latest().reopen();
+      await waitFor(() =>
+        expect(screen.queryByTestId("site-logs-refused")).not.toBeInTheDocument(),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("logs: SSE append without duplicates", async () => {
     const user = userEvent.setup();
     renderWithClient(<SiteLogs siteId="s1" />);
@@ -125,7 +161,9 @@ describe("site detail", () => {
   }, 20000);
 
   it("limits: shows plan and current numbers", async () => {
-    stubFetch((url) => (url.endsWith("/api/v1/plans") ? json({ plans: [planFixture] }) : notFound()));
+    stubFetch((url) =>
+      url.endsWith("/api/v1/plans") ? json({ plans: [planFixture] }) : notFound(),
+    );
     renderWithClient(<SiteLimits site={detail} />);
     expect(await screen.findByText("standard")).toBeInTheDocument();
     const memory = screen.getByRole("row", { name: /memory/i });

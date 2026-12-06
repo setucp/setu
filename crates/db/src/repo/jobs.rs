@@ -25,6 +25,7 @@ pub const JOB_KINDS: &[&str] = &[
     "stop_site",
     "start_site",
     "route_update",
+    "limits_update",
 ];
 
 /// One unit of background work. `payload` may carry sealed values and

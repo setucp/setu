@@ -266,6 +266,175 @@ async fn login_rate_limited_after_10_per_ip() {
     );
 }
 
+/// S-M5: an IPv6 client counts by its /64, so ten tries from ten addresses
+/// of one /64 use up its budget; another /64 is not limited.
+#[tokio::test]
+async fn ipv6_clients_are_limited_per_64() {
+    let tdb = TestDb::new().await;
+    let srv = TestServer::spawn(tdb, FakeAgent::new()).await;
+    let op = srv
+        .create_operator("owner", "correct-horse-1", "owner")
+        .await;
+    let login = |ip: String, password: &'static str| {
+        new_client()
+            .post(srv.url("/api/v1/auth/login"))
+            .header("x-forwarded-for", ip)
+            .json(&json!({"email": op.email, "password": password}))
+            .send()
+    };
+    for i in 1..=10 {
+        let resp = login(format!("2001:db8:5:6::{i:x}"), "wrong-password")
+            .await
+            .expect("login");
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED, "try {i}");
+    }
+    let limited = login("2001:db8:5:6:ffff::b".into(), "correct-horse-1")
+        .await
+        .expect("login");
+    assert_eq!(
+        limited.status(),
+        reqwest::StatusCode::TOO_MANY_REQUESTS,
+        "the 11th address of the /64 is 429"
+    );
+    let other = login("2001:db8:5:7::1".into(), "correct-horse-1")
+        .await
+        .expect("login");
+    assert_eq!(
+        other.status(),
+        reqwest::StatusCode::OK,
+        "another /64 is not"
+    );
+}
+
+/// Review 75d1ba4: a failed login for a real account is counted in the
+/// never-evicted operators table, one for an unknown email in the capped
+/// one (the handler passes `is_operator` from its lookup).
+#[tokio::test]
+async fn a_real_account_and_an_unknown_email_are_counted_in_their_own_tables() {
+    let tdb = TestDb::new().await;
+    let srv = TestServer::spawn(tdb, FakeAgent::new()).await;
+    let op = srv
+        .create_operator("owner", "correct-horse-1", "owner")
+        .await;
+    for email in [op.email.clone(), "nobody@example.com".to_string()] {
+        let resp = new_client()
+            .post(srv.url("/api/v1/auth/login"))
+            .header("x-forwarded-for", "198.51.100.7")
+            .json(&json!({"email": email, "password": "wrong-password"}))
+            .send()
+            .await
+            .expect("login");
+        assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(srv.state.account_table_sizes().await, (1, 1));
+}
+
+/// S-M5: an account takes 50 failures an hour from any address, then 429,
+/// whichever address asks; a refused try costs the address nothing, and a
+/// different account is not affected.
+#[tokio::test]
+async fn an_account_is_limited_across_addresses() {
+    let tdb = TestDb::new().await;
+    let srv = TestServer::spawn(tdb, FakeAgent::new()).await;
+    let op = srv
+        .create_operator("owner", "correct-horse-1", "owner")
+        .await;
+    let login = |ip: String, email: String, password: &'static str| {
+        new_client()
+            .post(srv.url("/api/v1/auth/login"))
+            .header("x-forwarded-for", ip)
+            .json(&json!({"email": email, "password": password}))
+            .send()
+    };
+    // Five addresses, ten failures each: none of them hits its own limit.
+    for a in 1..=5u8 {
+        for i in 1..=10 {
+            let resp = login(
+                format!("198.51.100.{a}"),
+                op.email.clone(),
+                "wrong-password",
+            )
+            .await
+            .expect("login");
+            assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED, "{a}/{i}");
+        }
+    }
+    assert_eq!(srv.state.account_attempts(&op.email).await, 50);
+    let limited = login(
+        "198.51.100.9".into(),
+        op.email.to_uppercase(),
+        "correct-horse-1",
+    )
+    .await
+    .expect("login");
+    assert_eq!(
+        limited.status(),
+        reqwest::StatusCode::TOO_MANY_REQUESTS,
+        "the account is limited from a fresh address, in any letter case"
+    );
+    let ip: std::net::IpAddr = "198.51.100.9".parse().expect("ip");
+    assert_eq!(
+        srv.state.login_attempts(ip).await,
+        0,
+        "not charged to the address"
+    );
+    let unknown = login("198.51.100.9".into(), "nobody@example.com".into(), "x")
+        .await
+        .expect("login");
+    assert_eq!(
+        unknown.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "other accounts are not"
+    );
+}
+
+/// Review 0adf3f9, 5: others failing at the account from two addresses
+/// lock it for new addresses, not for the /64 its operator logged in from.
+#[tokio::test]
+async fn others_cannot_lock_an_operator_out_of_a_known_address() {
+    let tdb = TestDb::new().await;
+    let srv = TestServer::spawn(tdb, FakeAgent::new()).await;
+    let op = srv
+        .create_operator("owner", "correct-horse-1", "owner")
+        .await;
+    let login = |ip: &str, password: &'static str| {
+        new_client()
+            .post(srv.url("/api/v1/auth/login"))
+            .header("x-forwarded-for", ip.to_string())
+            .json(&json!({"email": op.email.clone(), "password": password}))
+            .send()
+    };
+    let home = login("2001:db8:1:2::5", "correct-horse-1")
+        .await
+        .expect("login");
+    assert_eq!(home.status(), reqwest::StatusCode::OK);
+    // 40 from one address (four windows' worth, here at once: the second
+    // address is a second /64) and 10 from another.
+    for (ip, n) in [
+        ("198.51.100.1", 10),
+        ("198.51.100.2", 10),
+        ("198.51.100.3", 10),
+        ("198.51.100.4", 10),
+        ("203.0.113.7", 10),
+    ] {
+        for i in 0..n {
+            let r = login(ip, "wrong-password").await.expect("login");
+            assert_eq!(r.status(), reqwest::StatusCode::UNAUTHORIZED, "{ip}/{i}");
+        }
+    }
+    assert_eq!(srv.state.account_attempts(&op.email).await, 50);
+    let fresh = login("192.0.2.44", "correct-horse-1").await.expect("login");
+    assert_eq!(fresh.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+    let again = login("2001:db8:1:2::99", "correct-horse-1")
+        .await
+        .expect("login");
+    assert_eq!(
+        again.status(),
+        reqwest::StatusCode::OK,
+        "the operator's /64 still logs in"
+    );
+}
+
 async fn audit_ip_of_login(srv: &TestServer, email: &str) -> Option<String> {
     srv.db
         .audit()
@@ -551,4 +720,103 @@ async fn delete_operator_refusals_audit_and_session_teardown() {
         .find(|a| a.action == "operator.delete")
         .expect("audited");
     assert_eq!(row.target_id.as_deref(), Some(target.email.as_str()));
+}
+
+/// S-L14: every response of the real router (API, unknown-path fallback,
+/// health) carries the browser security headers; HSTS only for an `https`
+/// `public_url`.
+#[tokio::test]
+async fn every_response_carries_browser_security_headers() {
+    let srv = TestServer::spawn(TestDb::new().await, FakeAgent::new()).await;
+    for path in ["/healthz", "/api/v1/setup", "/api/v1/nope", "/sites/x"] {
+        let resp = srv.client.get(srv.url(path)).send().await.expect(path);
+        let h = resp.headers();
+        assert_eq!(
+            h["content-security-policy"],
+            setu_api::security_headers::CONTENT_SECURITY_POLICY,
+            "{path}"
+        );
+        assert_eq!(h["x-frame-options"], "DENY", "{path}");
+        assert_eq!(h["x-content-type-options"], "nosniff", "{path}");
+        assert!(h.get("strict-transport-security").is_none(), "{path}");
+    }
+
+    let https_url: url::Url = "https://control.example".parse().expect("https url parses");
+    let srv =
+        TestServer::spawn_with_public_url(TestDb::new().await, FakeAgent::new(), https_url).await;
+    let resp = srv
+        .client
+        .get(srv.url("/healthz"))
+        .send()
+        .await
+        .expect("healthz");
+    assert_eq!(
+        resp.headers()["strict-transport-security"],
+        setu_api::security_headers::STRICT_TRANSPORT_SECURITY
+    );
+}
+
+/// S-L5: below owner the audit log carries no client IP and no target on
+/// operator, login and setup rows (operator emails and ids); the owner
+/// sees every field, and other rows keep their target for everyone.
+#[tokio::test]
+async fn audit_rows_are_masked_below_owner() {
+    let tdb = TestDb::new().await;
+    let srv = TestServer::spawn(tdb, FakeAgent::new()).await;
+    let owner = srv.login_as_owner().await;
+    let audit = srv.db.audit();
+    let rows = [
+        ("operator.create", "someone@example.com"),
+        ("auth.login", "owner-login@example.com"),
+        ("setup.create-owner", "first@example.com"),
+        ("site.create", "site-kept-1"),
+    ];
+    for (action, target) in rows {
+        audit
+            .record(None, action, None, Some(target), Some("203.0.113.7"))
+            .await
+            .expect("record");
+    }
+    let fetch = |client: reqwest::Client| {
+        let url = srv.url("/api/v1/audit?limit=500");
+        async move {
+            let body: Value = client
+                .get(url)
+                .send()
+                .await
+                .expect("audit sends")
+                .json()
+                .await
+                .expect("json");
+            body["audit"].as_array().expect("audit array").clone()
+        }
+    };
+    let seen = fetch(owner).await;
+    for (action, target) in rows {
+        let r = seen
+            .iter()
+            .find(|r| r["action"] == json!(action) && r["target"] == json!(target))
+            .unwrap_or_else(|| panic!("owner sees {action}"));
+        assert_eq!(r["ip"], json!("203.0.113.7"), "owner sees the ip");
+    }
+    for role in ["operator", "viewer"] {
+        let list = fetch(srv.login_as(role).await).await;
+        assert!(
+            list.iter().all(|r| r["ip"].is_null()),
+            "{role} sees no ip: {list:?}"
+        );
+        for action in ["operator.create", "auth.login", "setup.create-owner"] {
+            assert!(
+                list.iter()
+                    .filter(|r| r["action"] == json!(action))
+                    .all(|r| r["target"].is_null()),
+                "{role} sees no {action} target"
+            );
+        }
+        assert!(
+            list.iter()
+                .any(|r| r["action"] == json!("site.create") && r["target"] == json!("site-kept-1")),
+            "{role} sees the site.create target"
+        );
+    }
 }

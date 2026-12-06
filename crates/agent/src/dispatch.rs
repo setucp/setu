@@ -274,6 +274,7 @@ where
                 r.www_redirect = *www_redirect;
                 r.aliases.clone_from(aliases);
                 r.noindex = *noindex;
+                r.route_unknown = false;
             }) {
                 return err(cmd_id, "set_route failed", e);
             }
@@ -351,6 +352,7 @@ where
                 if let Err(e) = rt.update_state(site_short_id, |r| {
                     r.domain = None;
                     r.aliases.clear();
+                    r.route_unknown = false;
                 }) {
                     return err(cmd_id, "remove_route failed", e);
                 }

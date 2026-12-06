@@ -1,4 +1,4 @@
--- OOM kills of a site's unit (0.1.10), reported by the agent from the
+-- OOM kills of a site's unit (0.1.11), reported by the agent from the
 -- journal. Keyed on the journal time, so a kill the agent reports again
 -- (it re-reads an overlapping window) stays one row. `notified_at` is set
 -- once the alert webhook accepted it (or no webhook is configured).

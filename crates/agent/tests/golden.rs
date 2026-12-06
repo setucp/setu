@@ -51,6 +51,23 @@ NoNewPrivileges=yes
 ProtectKernelTunables=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes
+PrivateDevices=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+SystemCallArchitectures=native
+RemoveIPC=yes
 ReadWritePaths=/srv/setu/sites/%i/data /srv/setu/sites/%i/run
 UMask=0027
 
@@ -67,6 +84,8 @@ fn dropin_template_is_golden() {
         "[Service]
 ExecStart=
 ExecStart=/srv/setu/sites/{short}/bin/current/{exec} {args}
+ExecStartPre=-+/usr/sbin/nft add element inet setu site_own {own}
+ExecStopPost=-+/usr/sbin/nft delete element inet setu site_own {own}
 WorkingDirectory={workdir}
 MemoryMax={memory_mb}M
 CPUQuota={cpu_percent}%
@@ -79,7 +98,8 @@ fn agent_unit_is_golden() {
     // No `ProtectSystem=`/`ReadWritePaths=` (ledger R69): sudo children
     // share this unit's mount namespace and the helper writes under /etc;
     // file modes already stop the `setu` user. No `NoNewPrivileges`: it
-    // would make sudo refuse.
+    // would make sudo refuse. Only the directives that leave sudo and the
+    // helper working (S-M1): sudo children share this mount namespace.
     assert_eq!(
         AGENT_UNIT,
         "[Unit]
@@ -94,6 +114,10 @@ Group=setu
 ExecStart=/opt/setu/setu agent run
 Restart=always
 RestartSec=2
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
 
 [Install]
 WantedBy=multi-user.target
@@ -116,9 +140,10 @@ fn rendered_dropin_matches_golden_file() {
         workdir: setu_agent::helper::Workdir::ExecDir,
         memory_mb: 512,
         cpu_percent: 50,
+        port: 20001,
     };
     assert_eq!(
-        setu_agent::helper::unit::render_dropin(&input).expect("render"),
+        setu_agent::helper::unit::render_dropin(&input, 30007).expect("render"),
         include_str!("golden/dropin-abcd1234.conf")
     );
 }
@@ -162,24 +187,47 @@ fn nftables_conf_is_golden_and_never_flushes_the_ruleset() {
     assert_eq!(
         NFT_CONF,
         "# Setu: only `table inet setu` is touched (never `flush ruleset`), so
-# Docker's and the operator's rules stay intact. `add` then `delete`
-# makes the load idempotent on a first boot and on every re-run.
+# Docker's and the operator's rules stay intact. Every line is an `add`
+# or a `flush chain`, so the load is idempotent on a first boot and on
+# every re-run, and a reload keeps the elements of `site_own`: each
+# running site's `uid . port`, added by its unit's ExecStartPre and
+# deleted by its ExecStopPost. The output drop matches only a new
+# connection (SYN without ACK): a site's replies to a client whose
+# ephemeral port is in 20000-29999 must pass.
 add table inet setu
-delete table inet setu
-
-table inet setu {
-\tchain input {
-\t\ttype filter hook input priority 0; policy accept;
-\t\tiifname != \"lo\" tcp dport 20000-29999 drop
-\t}
-}
+add chain inet setu input { type filter hook input priority 0; policy accept; }
+flush chain inet setu input
+add rule inet setu input iifname != \"lo\" tcp dport 20000-29999 drop
+add set inet setu site_own { typeof meta skuid . tcp dport; }
+add chain inet setu output { type filter hook output priority 0; policy accept; }
+flush chain inet setu output
+add rule inet setu output meta skuid . tcp dport @site_own accept
+add rule inet setu output oifname \"lo\" meta skuid 30000-39999 tcp dport 20000-29999 tcp flags & (syn | ack) == syn drop
 "
     );
     let rules: Vec<&str> = NFT_CONF
         .lines()
         .filter(|l| !l.trim_start().starts_with('#'))
         .collect();
-    assert!(!rules.iter().any(|l| l.contains("flush")), "{rules:?}");
+    // Only the two own chains are flushed; a `delete table` would also
+    // empty `site_own` on every reload (running sites lose their port).
+    for l in &rules {
+        assert!(
+            l.starts_with("add ") || l.starts_with("flush chain inet setu "),
+            "{l}"
+        );
+    }
+    // The drop is limited to loopback, the site uid / port ranges and
+    // new connections (a reply to a client port in the range passes),
+    // and comes after the per-site allow.
+    let allow = rules.iter().position(|l| l.contains("@site_own accept"));
+    let drop = rules.iter().position(|l| {
+        l.contains("oifname \"lo\" meta skuid 30000-39999 tcp dport 20000-29999 tcp flags & (syn | ack) == syn drop")
+    });
+    assert!(
+        matches!((allow, drop), (Some(a), Some(d)) if a < d),
+        "{rules:?}"
+    );
 }
 
 #[test]

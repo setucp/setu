@@ -210,7 +210,14 @@ async fn every_command_kind_is_handled() {
             site: s(),
             version: "0.1.0".to_string(),
         },
-        Command::WriteUnit { site: site.clone() },
+        // The helper takes only a site port (20000-29999) for the
+        // drop-in's firewall element; the health server's is ephemeral.
+        Command::WriteUnit {
+            site: SiteSpec {
+                port: 20001,
+                ..site.clone()
+            },
+        },
         Command::WriteEnv {
             site: s(),
             env: vec![EnvVar {
@@ -465,6 +472,9 @@ async fn redelivered_write_unit_is_a_noop_when_unchanged() {
     let (rt, units) = test_runtime(dir.path());
     let id = "01jredeliver0000000000001";
     let site = test_site(id, 20012);
+    let created =
+        setu_agent::execute("cmd-0", &Command::SiteCreate { site: site.clone() }, &rt).await;
+    assert!(created.ok, "site_create: {:?}", created.error);
 
     let first = setu_agent::execute("cmd-1", &Command::WriteUnit { site: site.clone() }, &rt).await;
     assert!(first.ok, "first write_unit: {:?}", first.error);
@@ -541,6 +551,42 @@ async fn route_commands_key_off_the_site_short_id() {
         "idempotent"
     );
     assert_eq!(rt.caddy().admin().routes(), [] as [serde_json::Value; 0]);
+}
+
+/// A record made before its routes are known (`route_unknown`, S-L11) is
+/// cleared by `SetRoute` and by `RemoveRoute`: both know the routes.
+#[tokio::test]
+async fn route_commands_clear_route_unknown() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (rt, _units) = test_runtime(dir.path());
+    let unknown = |rt: &Rt| rt.state().read(|st| st.sites["abcd1234"].route_unknown);
+    // A record created by any other command starts unknown.
+    rt.update_state("abcd1234", |r| r.port = 20001)
+        .expect("seed");
+    assert!(unknown(&rt));
+    let set = Command::SetRoute {
+        site_short_id: "abcd1234".to_string(),
+        domain: "a.example.test".to_string(),
+        port: 20001,
+        basic_auth: None,
+        www_redirect: false,
+        force_reload: false,
+        aliases: vec![],
+        noindex: false,
+    };
+    let r = setu_agent::execute("c1", &set, &rt).await;
+    assert!(r.ok, "{:?}", r.error);
+    assert!(!unknown(&rt), "SetRoute clears route_unknown");
+
+    rt.update_state("abcd1234", |r| r.route_unknown = true)
+        .expect("mark");
+    let remove = Command::RemoveRoute {
+        site_short_id: "abcd1234".to_string(),
+        domain: "a.example.test".to_string(),
+    };
+    let r = setu_agent::execute("c2", &remove, &rt).await;
+    assert!(r.ok, "{:?}", r.error);
+    assert!(!unknown(&rt), "RemoveRoute clears route_unknown");
 }
 
 /// `DeleteBackup` refuses a hostile id and is idempotent.
@@ -847,6 +893,128 @@ async fn fetch_logs_returns_cursor() {
     assert!(args.contains(&"setu-site@abcd1234.service"), "{args:?}");
     assert!(args.contains(&"--after-cursor=c0"), "{args:?}");
     assert!(args.contains(&"50"), "{args:?}");
+}
+
+/// A message length the real journalctl prints without `--all` (field
+/// name and quotes included it stays under 4,096 bytes).
+const LINE: usize = 4000;
+
+#[tokio::test]
+async fn fetch_logs_stops_a_page_at_its_byte_budget() {
+    // Lines as the real journalctl writes them (under 4 KiB without
+    // `--all`), more than 1 MiB of them, then journalctl keeps running: the
+    // page ends at 1 MiB, journalctl is stopped, and the cursor is the last
+    // entry the page holds (S-L8).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = tempfile::tempdir().expect("bindir");
+    let script = bin.path().join("journalctl");
+    let long = "x".repeat(LINE);
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ni=0\nwhile [ $i -lt 400 ]; do\n\
+             printf '{{\"__CURSOR\":\"c%d\",\"MESSAGE\":\"%s\"}}\\n' $i '{long}'\n\
+             i=$((i+1))\ndone\nexec sleep 30\n"
+        ),
+    )
+    .expect("script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let rt: FakeRt = NativeRuntime::new(
+        FakeHelper::new(),
+        FakePostgres::new(),
+        FakeCaddy::new(),
+        fake_config(dir.path()),
+    )
+    .with_journalctl(script);
+    let agent = Agent::new(rt);
+    let cmd = Command::FetchLogs {
+        site: "abcd1234".into(),
+        cursor: None,
+        lines: 5000,
+    };
+    let started = Instant::now();
+    let r = setu_agent::handle(&envelope("big", cmd), &agent).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "journalctl was waited for"
+    );
+    assert!(r.ok, "{:?}", r.error);
+    let out: LogsOutput = serde_json::from_value(r.output).expect("logs output");
+    let per_page = setu_agent::journal::MAX_PAGE_BYTES / LINE;
+    assert!(per_page < 400);
+    assert_eq!(out.lines.len(), per_page);
+    assert!(out.lines.iter().all(|l| l.len() == LINE));
+    assert_eq!(out.cursor, Some(format!("c{}", per_page - 1)));
+    // Held until posted, never written to state.json.
+    let saved = std::fs::read_to_string(agent.runtime().state().path()).unwrap_or_default();
+    assert!(!saved.contains("big"), "a log page is not persisted");
+    assert!(agent.runtime().state().cached("big").is_some());
+}
+
+fn journal_agent(
+    dir: &std::path::Path,
+    bin: &std::path::Path,
+    body: &str,
+) -> Arc<Agent<FakeHelper, FakePostgres, FakeCaddy>> {
+    let script = bin.join("journalctl");
+    std::fs::write(&script, format!("#!/bin/sh\n{body}")).expect("script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let rt: FakeRt = NativeRuntime::new(
+        FakeHelper::new(),
+        FakePostgres::new(),
+        FakeCaddy::new(),
+        fake_config(dir),
+    )
+    .with_journalctl(script);
+    Agent::new(rt)
+}
+
+fn fetch_logs() -> Command {
+    Command::FetchLogs {
+        site: "abcd1234".into(),
+        cursor: None,
+        lines: 10,
+    }
+}
+
+#[tokio::test]
+async fn fetch_logs_survives_a_chatty_stderr() {
+    // 1 MiB of warnings before the entries: stderr is drained past the
+    // 4 KiB kept, so journalctl is not killed by SIGPIPE (review of
+    // 5f05934, finding 2). Far past a pipe's 64 KiB, so the script must
+    // block and write again after the 4 KiB are read; with 64 KiB every
+    // write fit the pipe and the test passed without the drain.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = tempfile::tempdir().expect("bindir");
+    let warn = "w".repeat(1023);
+    let agent = journal_agent(
+        dir.path(),
+        bin.path(),
+        &format!(
+            "set -e\ni=0\nwhile [ $i -lt 1024 ]; do echo '{warn}' >&2; i=$((i+1)); done\n\
+             echo '{{\"__CURSOR\":\"c1\",\"MESSAGE\":\"one\"}}'\n"
+        ),
+    );
+    let r = setu_agent::handle(&envelope("chatty", fetch_logs()), &agent).await;
+    assert!(r.ok, "{:?}", r.error);
+    let out: LogsOutput = serde_json::from_value(r.output).expect("logs output");
+    assert_eq!(out.lines, ["one"]);
+}
+
+#[tokio::test]
+async fn fetch_logs_refuses_an_entry_over_the_raw_budget() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = tempfile::tempdir().expect("bindir");
+    let n = setu_agent::journal::MAX_RAW_BYTES + 1;
+    let agent = journal_agent(
+        dir.path(),
+        bin.path(),
+        &format!("head -c {n} /dev/zero | tr '\\0' x\n"),
+    );
+    let r = setu_agent::handle(&envelope("huge", fetch_logs()), &agent).await;
+    assert!(!r.ok);
+    let err = r.error.unwrap_or_default();
+    assert!(err.contains("journal entry over"), "{err}");
 }
 
 #[tokio::test]
@@ -1333,4 +1501,54 @@ async fn a_moved_alias_goes_live_for_the_new_site_when_the_old_one_lets_go() {
         "B routes the host once A lets go"
     );
     assert_eq!(owner_routes("aaaaaaaa"), 0, "A keeps no alias route");
+}
+
+#[tokio::test]
+async fn health_does_not_follow_a_redirect() {
+    // A site that redirects the probe at another port (a neighbour) is
+    // answered by its own 3xx, which counts as up; the target never gets
+    // a request (S-L7).
+    let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = hits.clone();
+    let target = axum::Router::new().fallback(move || {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async { "neighbour" }
+    });
+    let tl = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind target");
+    let tport = tl.local_addr().expect("addr").port();
+    tokio::spawn(async move { axum::serve(tl, target).await.expect("serve") });
+    let location = format!("http://127.0.0.1:{tport}/readyz");
+    let app = axum::Router::new().route(
+        "/healthz",
+        axum::routing::get(move || {
+            let l = location.clone();
+            async move {
+                (
+                    axum::http::StatusCode::FOUND,
+                    [(axum::http::header::LOCATION, l)],
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (rt, _units) = test_runtime(dir.path());
+    let mut site = test_site("01jredirect00000000000001", port);
+    site.startup_grace_s = 1;
+    let out = setu_agent::execute("cmd-1", &Command::Health { site }, &rt).await;
+    assert!(out.ok, "a 3xx is an answer: {:?}", out.error);
+    assert_eq!(out.output, serde_json::json!({"http": 302}));
+    assert_eq!(
+        hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the redirect target got a request"
+    );
 }

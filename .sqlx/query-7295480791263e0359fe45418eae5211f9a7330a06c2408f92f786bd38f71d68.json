@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO app_versions (id, app_id, version, manifest)\n             VALUES ($1, $2, $3, $4)\n             ON CONFLICT (app_id, version) DO UPDATE\n               SET manifest = excluded.manifest\n             RETURNING id, app_id, version, manifest, channel, published_at",
+  "query": "INSERT INTO app_versions (id, app_id, version, manifest)\n             VALUES ($1, $2, $3, $4)\n             ON CONFLICT (app_id, version) DO NOTHING\n             RETURNING id, app_id, version, manifest, channel, published_at",
   "describe": {
     "columns": [
       {
@@ -87,5 +87,5 @@
       false
     ]
   },
-  "hash": "e5a9d9540c1dbe7b030e1028f889daa921126b086739569f97a5f36e8280f4c8"
+  "hash": "7295480791263e0359fe45418eae5211f9a7330a06c2408f92f786bd38f71d68"
 }

@@ -18,8 +18,10 @@ pub mod follow;
 pub mod listen;
 pub mod notifier;
 pub mod rest;
+pub mod security_headers;
 pub mod self_backup;
 pub mod state;
+pub mod streams;
 pub mod testing;
 pub mod upgrade;
 
