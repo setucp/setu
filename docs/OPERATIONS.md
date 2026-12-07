@@ -256,10 +256,11 @@ rebuilt from the agent's state on reconcile.
 
 ## OOM kills and the alert webhook
 
-A site that reaches its memory limit (its override, else its plan's) is killed by the kernel OOM
-killer and restarted by systemd 2 s later. The agent reports each kill
-with its memory peak; the site's Overview shows **Killed: out of memory**
-with the count of the last 24 hours, the time of the newest and its peak.
+A site that reaches its memory limit (its override, else its plan's) is killed
+by the kernel OOM killer and restarted by systemd 2 s later. The agent reports
+each kill with its memory peak; the site's Overview shows **Killed: out of
+memory** with the count of the last 24 hours, the time of the newest and its
+peak.
 
 To be told, set a webhook in `/etc/setu/setu.toml` and restart `setu serve`:
 
@@ -276,11 +277,11 @@ killed: out of memory (peak 512 MiB of 512 MB).*), `site` (`id`, `name`,
 `X-Setu-Timestamp` carries the send time in Unix seconds. With a secret, the
 timestamp and the body are signed: `X-Setu-Signature: sha256=<hex HMAC-SHA256
 of "<X-Setu-Timestamp>.<body>">`; reject a timestamp more than a few minutes
-old to refuse replays. A site gets at most
-one alert an hour (kills in between are counted in the next), a kill is sent
-30 s after it arrives, one older than 24 hours is never sent (so a webhook configured later
-sends the kills of the last 24 hours), and a failed
-`POST` (no redirects followed, 10 s limit) is retried every 30 s.
+old to refuse replays. A site gets at most one alert an hour (kills in between
+are counted in the next), a kill is sent 30 s after it arrives, one older than
+24 hours is never sent (so a webhook configured later sends the kills of the
+last 24 hours), and a failed `POST` (no redirects followed, 10 s limit) is
+retried every 30 s.
 
 ## Changing the TLS mode or the panel host
 

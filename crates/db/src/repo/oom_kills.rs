@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SubsecRound, Utc};
 use sqlx::PgPool;
 
 use crate::{map_db_error, AppError};
@@ -53,17 +53,23 @@ type Row<'k> = (&'k str, DateTime<Utc>, Option<i64>);
 
 /// `kills` deduplicated on `(short_id, at)`, inside the record window
 /// around `now`, newest [`setu_proto::MAX_OOM_KILLS_PER_HEARTBEAT`] kept,
-/// oldest first.
+/// oldest first. `at` is truncated to whole microseconds first, as sqlx
+/// does when it binds a `timestamptz`, so two times that Postgres stores
+/// as one are one key here (otherwise the upsert would hit one row twice).
 fn bounded(kills: &[setu_proto::OomKill], now: DateTime<Utc>) -> Result<Vec<Row<'_>>, AppError> {
     let oldest = now - interval(RECORD_PAST)?;
     let newest = now + interval(RECORD_AHEAD)?;
     let mut rows: std::collections::BTreeMap<(DateTime<Utc>, &str), Option<i64>> =
         std::collections::BTreeMap::new();
-    for k in kills.iter().filter(|k| k.at >= oldest && k.at <= newest) {
+    for k in kills {
+        let at = k.at.trunc_subsecs(6);
+        if at < oldest || at > newest {
+            continue;
+        }
         let peak = k
             .memory_peak_bytes
             .map(|p| i64::try_from(p).unwrap_or(i64::MAX));
-        let slot = rows.entry((k.at, k.short_id.as_str())).or_default();
+        let slot = rows.entry((at, k.short_id.as_str())).or_default();
         *slot = slot.or(peak);
     }
     let skip = rows

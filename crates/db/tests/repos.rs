@@ -2337,6 +2337,40 @@ async fn oom_record_bounds_the_list() {
         .expect("summary")
         .expect("some");
     assert_eq!((sum.count_24h, sum.memory_peak_bytes), (1, Some(9)));
+    // Two times 100 ns apart in the same microsecond: Postgres stores
+    // microseconds, so they are one row, not a failed upsert.
+    let micro = chrono::DateTime::from_timestamp_micros(
+        (now - chrono::Duration::minutes(20)).timestamp_micros(),
+    )
+    .expect("micros");
+    let n = repo
+        .record(
+            &s.server_id,
+            &[
+                kill(
+                    &s.short_id,
+                    micro + chrono::Duration::nanoseconds(100),
+                    None,
+                ),
+                kill(
+                    &s.short_id,
+                    micro + chrono::Duration::nanoseconds(200),
+                    Some(7),
+                ),
+            ],
+            now,
+        )
+        .await
+        .expect("sub-microsecond pair");
+    assert_eq!(n, 1);
+    let stored: Vec<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT at FROM site_oom_kills WHERE site_id = $1 AND at < $2")
+            .bind(&s.id)
+            .bind(t1)
+            .fetch_all(&test.pool)
+            .await
+            .expect("stored");
+    assert_eq!(stored, vec![micro]);
     // Ahead of the clock or older than the agent's lookback: dropped.
     let n = repo
         .record(
