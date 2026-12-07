@@ -13,8 +13,9 @@ matching the tag.
   a site killed at its memory limit restarted silently. The site's
   Overview shows *Killed: out of memory* with the 24-hour count, the time
   and the peak. With `alert_webhook_url` set (`SETU_ALERT_WEBHOOK_URL`,
-  optional `alert_webhook_secret` for an HMAC-SHA256 signature), each kill
-  is also a JSON `POST`, at most one per site an hour (ntfy, Slack-style
+  optional `alert_webhook_secret` for an HMAC-SHA256 signature of
+  `X-Setu-Timestamp` and the body), each kill is also a JSON `POST`, at
+  most one per site an hour (ntfy, Slack-style
   relays and any HTTP endpoint). See OPERATIONS.md, *OOM kills and the
   alert webhook*. Needs the new agent on each server.
 

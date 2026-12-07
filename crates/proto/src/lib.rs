@@ -499,6 +499,10 @@ pub struct SiteMetric {
     pub disk_bytes: u64,
 }
 
+/// The most OOM kills one heartbeat carries (the agent keeps the newest;
+/// the control plane drops the oldest of a longer list).
+pub const MAX_OOM_KILLS_PER_HEARTBEAT: usize = 100;
+
 /// One kill of a site's unit by the kernel OOM killer: systemd's
 /// `Failed with result 'oom-kill'` journal entry for `setu-site@<short>`.
 /// `at` is the entry's journal time, so the same kill reported twice

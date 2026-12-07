@@ -29,12 +29,51 @@ pub struct PendingOomAlert {
     pub site_name: String,
     pub domain: String,
     pub server_name: String,
+    /// The site's memory limit: its override, else its plan's.
     pub memory_limit_mb: i32,
     /// The newest unsent kill.
     pub at: DateTime<Utc>,
     pub memory_peak_bytes: Option<i64>,
     /// Unsent kills of the site (this one included).
     pub kills: i64,
+    /// The query's cutoff: the kills counted are those stored up to this
+    /// time ([`OomKills::mark_notified`] marks by it).
+    pub stored_through: DateTime<Utc>,
+}
+
+/// The oldest kill [`OomKills::record`] takes: the agent's 24 h lookback
+/// plus slack for a late heartbeat.
+pub const RECORD_PAST: Duration = Duration::from_mins(24 * 60 + 10);
+/// The furthest ahead of the control plane's clock a kill may be (clock
+/// skew between agent and control plane).
+pub const RECORD_AHEAD: Duration = Duration::from_mins(5);
+
+/// One kill as stored: short id, journal time, memory peak.
+type Row<'k> = (&'k str, DateTime<Utc>, Option<i64>);
+
+/// `kills` deduplicated on `(short_id, at)`, inside the record window
+/// around `now`, newest [`setu_proto::MAX_OOM_KILLS_PER_HEARTBEAT`] kept,
+/// oldest first.
+fn bounded(kills: &[setu_proto::OomKill], now: DateTime<Utc>) -> Result<Vec<Row<'_>>, AppError> {
+    let oldest = now - interval(RECORD_PAST)?;
+    let newest = now + interval(RECORD_AHEAD)?;
+    let mut rows: std::collections::BTreeMap<(DateTime<Utc>, &str), Option<i64>> =
+        std::collections::BTreeMap::new();
+    for k in kills.iter().filter(|k| k.at >= oldest && k.at <= newest) {
+        let peak = k
+            .memory_peak_bytes
+            .map(|p| i64::try_from(p).unwrap_or(i64::MAX));
+        let slot = rows.entry((k.at, k.short_id.as_str())).or_default();
+        *slot = slot.or(peak);
+    }
+    let skip = rows
+        .len()
+        .saturating_sub(setu_proto::MAX_OOM_KILLS_PER_HEARTBEAT);
+    Ok(rows
+        .into_iter()
+        .skip(skip)
+        .map(|((at, short), peak)| (short, at, peak))
+        .collect())
 }
 
 fn interval(d: Duration) -> Result<chrono::Duration, AppError> {
@@ -46,30 +85,32 @@ impl<'a> OomKills<'a> {
         Self { pool }
     }
 
-    /// Store one heartbeat's kills. Short ids resolve against `server_id`'s
+    /// Store one heartbeat's kills, received at `now` (the app clock, also
+    /// the rows' `created_at`). Short ids resolve against `server_id`'s
     /// sites only (an agent cannot report another server's site); unknown
-    /// ones are dropped. A kill already stored keeps its row and gains a
-    /// memory peak it lacked. Returns the number of new rows.
+    /// ones are dropped. The list is bounded first: a `(short_id, at)`
+    /// pair counts once (with its peak, if any copy has one), a kill
+    /// outside [`RECORD_PAST`] before `now` to [`RECORD_AHEAD`] after it
+    /// is dropped, and of more than
+    /// [`setu_proto::MAX_OOM_KILLS_PER_HEARTBEAT`] the newest are kept. A
+    /// kill already stored keeps its row and gains a memory peak it
+    /// lacked. Returns the number of new rows.
     pub async fn record(
         &self,
         server_id: &str,
         kills: &[setu_proto::OomKill],
+        now: DateTime<Utc>,
     ) -> Result<u64, AppError> {
+        let kills = bounded(kills, now)?;
         if kills.is_empty() {
             return Ok(0);
         }
-        let shorts: Vec<String> = kills.iter().map(|k| k.short_id.clone()).collect();
-        let ats: Vec<DateTime<Utc>> = kills.iter().map(|k| k.at).collect();
-        let peaks: Vec<Option<i64>> = kills
-            .iter()
-            .map(|k| {
-                k.memory_peak_bytes
-                    .map(|p| i64::try_from(p).unwrap_or(i64::MAX))
-            })
-            .collect();
+        let shorts: Vec<&str> = kills.iter().map(|k| k.0).collect();
+        let ats: Vec<DateTime<Utc>> = kills.iter().map(|k| k.1).collect();
+        let peaks: Vec<Option<i64>> = kills.iter().map(|k| k.2).collect();
         let inserted: Vec<bool> = sqlx::query_scalar(
-            "INSERT INTO site_oom_kills (site_id, at, memory_peak_bytes)
-             SELECT s.id, k.at, k.peak
+            "INSERT INTO site_oom_kills (site_id, at, memory_peak_bytes, created_at)
+             SELECT s.id, k.at, k.peak, $5
              FROM UNNEST($2::text[], $3::timestamptz[], $4::bigint[]) AS k(short_id, at, peak)
              JOIN sites s ON s.short_id = k.short_id AND s.server_id = $1
              ON CONFLICT (site_id, at) DO UPDATE
@@ -81,6 +122,7 @@ impl<'a> OomKills<'a> {
         .bind(&shorts)
         .bind(&ats)
         .bind(&peaks)
+        .bind(now)
         .fetch_all(self.pool)
         .await
         .map_err(map_db_error)?;
@@ -122,12 +164,15 @@ impl<'a> OomKills<'a> {
         sqlx::query_as::<_, PendingOomAlert>(
             "SELECT DISTINCT ON (k.site_id)
                     k.site_id, s.name AS site_name, s.domain, v.name AS server_name,
-                    p.memory_mb AS memory_limit_mb, k.at, k.memory_peak_bytes,
-                    count(*) OVER (PARTITION BY k.site_id) AS kills
+                    COALESCE(l.memory_mb, p.memory_mb) AS memory_limit_mb,
+                    k.at, k.memory_peak_bytes,
+                    count(*) OVER (PARTITION BY k.site_id) AS kills,
+                    $1::timestamptz AS stored_through
              FROM site_oom_kills k
              JOIN sites s ON s.id = k.site_id
              JOIN servers v ON v.id = s.server_id
              JOIN plans p ON p.id = s.plan_id
+             LEFT JOIN site_limits l ON l.site_id = s.id
              WHERE k.notified_at IS NULL
                AND k.created_at <= $1 AND k.created_at > $2
                AND NOT EXISTS (SELECT 1 FROM site_oom_kills n
@@ -142,19 +187,21 @@ impl<'a> OomKills<'a> {
         .map_err(map_db_error)
     }
 
-    /// Mark the site's unsent kills up to `through` as sent at `now`.
+    /// Mark the site's unsent kills stored up to `stored_through` (a
+    /// [`PendingOomAlert`]'s cutoff, so a kill stored after that query is
+    /// left for the next alert whatever its journal time) as sent at `now`.
     pub async fn mark_notified(
         &self,
         site_id: &str,
-        through: DateTime<Utc>,
+        stored_through: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<u64, AppError> {
         Ok(sqlx::query(
             "UPDATE site_oom_kills SET notified_at = $3
-             WHERE site_id = $1 AND at <= $2 AND notified_at IS NULL",
+             WHERE site_id = $1 AND created_at <= $2 AND notified_at IS NULL",
         )
         .bind(site_id)
-        .bind(through)
+        .bind(stored_through)
         .bind(now)
         .execute(self.pool)
         .await

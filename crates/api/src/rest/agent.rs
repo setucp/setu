@@ -257,7 +257,7 @@ pub async fn heartbeat(
     let new_kills = state
         .db
         .oom_kills()
-        .record(&server.id, &body.oom_kills)
+        .record(&server.id, &body.oom_kills, state.clock.now())
         .await?;
     if new_kills > 0 {
         tracing::warn!(server = %server.id, kills = new_kills, "site OOM-killed");

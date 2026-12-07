@@ -133,7 +133,13 @@ entries of `setu-site@*` units and the resource entry logged with each
 so the journal is the only record. The read starts 120 s before the last
 delivered heartbeat (24 h back after an agent start); the control plane
 keys a kill on site and journal time, so a re-reported kill is one row.
-A failed read is logged and the next beat reads the same window.
+A failed read is logged and the next beat reads the same window. A read
+takes the newest 800 journal entries of its window (`--lines`) and
+reports at most 100 kills (`MAX_OOM_KILLS_PER_HEARTBEAT`, newest kept);
+the control plane applies the same cap, drops duplicates and kills
+outside 24 h 10 min back to 5 min ahead of its clock. When one window
+holds more kills than that, the oldest are dropped and the window still
+moves on, so the site's `count_24h` undercounts a crash loop.
 
 ### `state.json`
 

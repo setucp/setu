@@ -107,8 +107,8 @@ export function SiteOverview({ site, aside }: { site: SiteDetail; aside?: React.
                 {oom.memory_peak_bytes !== null && oom.memory_peak_bytes !== undefined
                   ? ` (peak ${formatBytes(oom.memory_peak_bytes)})`
                   : ""}
-                . The site restarts by itself; a larger plan or a lower memory use in the app
-                stops it.
+                . The site restarts by itself; a larger plan or memory limit, or a lower memory use
+                in the app, stops it.
               </Alert>
             ) : null}
             {m === null ? (

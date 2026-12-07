@@ -35,7 +35,13 @@ pub const LOOKBACK_MAX: Duration = Duration::from_hours(24);
 /// within this distance (systemd writes both in one state change).
 const PAIR_WINDOW_US: i64 = 5_000_000;
 /// At most this many kills per heartbeat (newest kept).
-pub const MAX_PER_HEARTBEAT: usize = 100;
+pub const MAX_PER_HEARTBEAT: usize = setu_proto::MAX_OOM_KILLS_PER_HEARTBEAT;
+/// journalctl prints at most the newest this many entries of a window
+/// (`--lines`): a kill is a failure and a resource entry, and other
+/// failures of site units share the filter, so this leaves room for
+/// [`MAX_PER_HEARTBEAT`] kills and keeps a crash-looping site's 24 h
+/// read small.
+pub const MAX_JOURNAL_LINES: usize = 8 * MAX_PER_HEARTBEAT;
 
 /// journalctl argv (after the program name) for entries since `since`.
 pub fn journal_args(since: DateTime<Utc>) -> Vec<String> {
@@ -45,6 +51,7 @@ pub fn journal_args(since: DateTime<Utc>) -> Vec<String> {
         "--no-pager".to_string(),
         "--output-fields=UNIT,UNIT_RESULT,MEMORY_PEAK,MESSAGE_ID".to_string(),
         format!("--since=@{}", since.timestamp()),
+        format!("--lines={MAX_JOURNAL_LINES}"),
         // Two values of one field are ORed by journalctl.
         format!("MESSAGE_ID={FAILURE_MESSAGE_ID}"),
         format!("MESSAGE_ID={RESOURCES_MESSAGE_ID}"),
@@ -102,30 +109,53 @@ pub fn parse(text: &str, known: &BTreeSet<String>) -> Vec<OomKill> {
             })
         })
         .collect();
-    let mut kills: Vec<OomKill> = entries
-        .iter()
-        .filter(|e| e.failure_oom)
-        .filter_map(|e| {
-            let at = DateTime::<Utc>::from_timestamp_micros(e.at_us)?;
-            let memory_peak_bytes = entries
-                .iter()
-                .filter(|r| r.resources && r.short == e.short && r.peak.is_some())
-                .map(|r| ((r.at_us - e.at_us).abs(), r.peak))
-                .filter(|(d, _)| *d <= PAIR_WINDOW_US)
-                .min_by_key(|(d, _)| *d)
-                .and_then(|(_, p)| p);
+    // Per unit, the resource entries with a peak by time, so each failure
+    // finds its closest one by binary search: O((n + m) log m).
+    let mut peaks: std::collections::BTreeMap<&str, Vec<(i64, u64)>> =
+        std::collections::BTreeMap::new();
+    for e in entries.iter().filter(|e| e.resources) {
+        if let Some(p) = e.peak {
+            peaks
+                .entry(e.short.as_str())
+                .or_default()
+                .push((e.at_us, p));
+        }
+    }
+    for list in peaks.values_mut() {
+        list.sort_unstable();
+    }
+    let nearest = |short: &str, at_us: i64| -> Option<u64> {
+        let list = peaks.get(short)?;
+        let i = list.partition_point(|(t, _)| *t < at_us);
+        [i.checked_sub(1), Some(i)]
+            .into_iter()
+            .flatten()
+            .filter_map(|j| list.get(j))
+            .map(|(t, p)| ((t - at_us).abs(), *p))
+            .filter(|(d, _)| *d <= PAIR_WINDOW_US)
+            .min_by_key(|(d, _)| *d)
+            .map(|(_, p)| p)
+    };
+    // Keyed on (time, short): one kill per pair, oldest first.
+    let mut kills: std::collections::BTreeMap<(i64, &str), Option<u64>> =
+        std::collections::BTreeMap::new();
+    for e in entries.iter().filter(|e| e.failure_oom) {
+        let peak = nearest(&e.short, e.at_us);
+        let slot = kills.entry((e.at_us, e.short.as_str())).or_default();
+        *slot = slot.or(peak);
+    }
+    let skip = kills.len().saturating_sub(MAX_PER_HEARTBEAT);
+    kills
+        .into_iter()
+        .skip(skip)
+        .filter_map(|((at_us, short), memory_peak_bytes)| {
             Some(OomKill {
-                short_id: e.short.clone(),
-                at,
+                short_id: short.to_string(),
+                at: DateTime::<Utc>::from_timestamp_micros(at_us)?,
                 memory_peak_bytes,
             })
         })
-        .collect();
-    kills.sort_by_key(|k| k.at);
-    if kills.len() > MAX_PER_HEARTBEAT {
-        kills.drain(..kills.len() - MAX_PER_HEARTBEAT);
-    }
-    kills
+        .collect()
 }
 
 /// Read the kills since `since` for the sites in `known`. `program` is
@@ -232,6 +262,20 @@ mod tests {
     }
 
     #[test]
+    fn the_same_entry_twice_is_one_kill() {
+        let line = failure("setu-site@abcd1234.service", T, "oom-kill");
+        let text = [
+            line.clone(),
+            line,
+            resources("setu-site@abcd1234.service", T + 300, 42),
+        ]
+        .join("\n");
+        let kills = parse(&text, &known(&["abcd1234"]));
+        assert_eq!(kills.len(), 1);
+        assert_eq!(kills[0].memory_peak_bytes, Some(42));
+    }
+
+    #[test]
     fn keeps_the_newest_kills_when_there_are_too_many() {
         let max = i64::try_from(MAX_PER_HEARTBEAT).unwrap();
         let text: Vec<String> = (0..(max + 5))
@@ -266,6 +310,7 @@ mod tests {
         let since = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
         let args = journal_args(since);
         assert!(args.contains(&"--since=@1700000000".to_string()));
+        assert!(args.contains(&format!("--lines={MAX_JOURNAL_LINES}")));
         assert!(args.contains(&format!("MESSAGE_ID={FAILURE_MESSAGE_ID}")));
         assert!(args.contains(&format!("MESSAGE_ID={RESOURCES_MESSAGE_ID}")));
     }

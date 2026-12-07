@@ -1,8 +1,10 @@
 //! OOM-kill alerts (owner 2026-12-01): when a site's unit is killed by
 //! the kernel OOM killer, the agent reports it with its heartbeat
 //! ([`setu_db::OomKills::record`]) and this task sends one webhook per
-//! site: a JSON `POST` to `alert_webhook_url`, signed with HMAC-SHA256 in
-//! `X-Setu-Signature: sha256=<hex>` when `alert_webhook_secret` is set
+//! site: a JSON `POST` to `alert_webhook_url` carrying its send time in
+//! `X-Setu-Timestamp` (Unix seconds) and, when `alert_webhook_secret` is
+//! set, signed with HMAC-SHA256 of `<timestamp>.<body>` in
+//! `X-Setu-Signature: sha256=<hex>`, so a receiver can reject a replay
 //! (the 0.2 design's webhook channel, §5).
 //!
 //! A kill waits [`SETTLE`] after it is stored (the memory peak can arrive
@@ -90,21 +92,34 @@ pub fn alert_body(a: &PendingOomAlert, public_url: &url::Url) -> serde_json::Val
     })
 }
 
-/// `POST` `body` to the webhook; `Err` with a reason that never names the
-/// URL (it can carry a token).
+/// The `X-Setu-Signature` value for `body` sent at `timestamp` (Unix
+/// seconds): HMAC-SHA256 of `<timestamp>.<body>`.
+pub fn signature(secret: &[u8], timestamp: i64, body: &[u8]) -> String {
+    let mut msg = format!("{timestamp}.").into_bytes();
+    msg.extend_from_slice(body);
+    format!("sha256={}", hex::encode(hmac_sha256(secret, &msg)))
+}
+
+/// `POST` `body` to the webhook at `now`; `Err` with a reason that never
+/// names the URL (it can carry a token).
 async fn post(
     client: &reqwest::Client,
     hook: &AlertWebhook,
     body: &serde_json::Value,
+    now: DateTime<Utc>,
 ) -> Result<(), String> {
     let bytes = serde_json::to_vec(body).map_err(|e| format!("body: {e}"))?;
+    let timestamp = now.timestamp();
     let mut req = client
         .post(hook.url.clone())
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .header("X-Setu-Event", EVENT_OOM_KILL);
+        .header("X-Setu-Event", EVENT_OOM_KILL)
+        .header("X-Setu-Timestamp", timestamp.to_string());
     if let Some(secret) = &hook.secret {
-        let sig = hex::encode(hmac_sha256(secret.as_bytes(), &bytes));
-        req = req.header("X-Setu-Signature", format!("sha256={sig}"));
+        req = req.header(
+            "X-Setu-Signature",
+            signature(secret.as_bytes(), timestamp, &bytes),
+        );
     }
     let resp = req
         .body(bytes)
@@ -142,10 +157,10 @@ pub async fn send_pending(
         .pending_alerts(now, SETTLE, MAX_AGE, COOL_DOWN)
         .await?
     {
-        match post(client, hook, &alert_body(&alert, public_url)).await {
+        match post(client, hook, &alert_body(&alert, public_url), now).await {
             Ok(()) => {
                 db.oom_kills()
-                    .mark_notified(&alert.site_id, alert.at, now)
+                    .mark_notified(&alert.site_id, alert.stored_through, now)
                     .await?;
                 sent += 1;
             }
@@ -208,6 +223,7 @@ mod tests {
             at: DateTime::<Utc>::from_timestamp(1_796_221_404, 0).unwrap_or_default(),
             memory_peak_bytes: peak,
             kills,
+            stored_through: DateTime::<Utc>::from_timestamp(1_796_221_434, 0).unwrap_or_default(),
         }
     }
 
@@ -221,6 +237,19 @@ mod tests {
             alert_text(&alert(3, None)),
             "Setu: site docs (docs.example.com) on server web1 was killed 3 times: out of memory (limit 512 MB)."
         );
+    }
+
+    #[test]
+    fn signature_covers_the_timestamp_and_the_body() {
+        let sig = signature(b"k", 1_700_000_000, b"{}");
+        assert_eq!(
+            sig,
+            format!(
+                "sha256={}",
+                hex::encode(hmac_sha256(b"k", b"1700000000.{}"))
+            )
+        );
+        assert_ne!(sig, signature(b"k", 1_700_000_001, b"{}"));
     }
 
     #[test]

@@ -1271,7 +1271,16 @@ async fn heartbeat_oom_kills_show_on_the_site_and_alert_the_webhook_once() {
         {"short_id": own.short_id, "at": at, "memory_peak_bytes": 67_108_864u64},
         {"short_id": foreign.short_id, "at": at, "memory_peak_bytes": 1},
     ]);
-    // Reported twice (the agent's overlapping window): one kill.
+    // The same kill twice in one beat is one row (not a failed upsert), and
+    // a kill an hour ahead of the control plane's clock is dropped.
+    let future = chrono::Utc::now() + chrono::Duration::hours(1);
+    beat(json!([
+        {"short_id": own.short_id, "at": at, "memory_peak_bytes": null},
+        {"short_id": own.short_id, "at": at, "memory_peak_bytes": 67_108_864u64},
+        {"short_id": own.short_id, "at": future, "memory_peak_bytes": 1},
+    ]))
+    .await;
+    // Reported again (the agent's overlapping window): one kill.
     beat(kills.clone()).await;
     beat(kills).await;
 
@@ -1337,11 +1346,15 @@ async fn alerts_are_delivered_once(srv: &TestServer, site_id: &str, memory_mb: i
     assert_eq!(seen.len(), 1);
     let (headers, raw) = &seen[0];
     let sig = headers["x-setu-signature"].to_str().expect("ascii");
+    let ts = headers["x-setu-timestamp"].to_str().expect("ascii");
+    assert_eq!(ts, later.timestamp().to_string());
+    let mut signed = format!("{ts}.").into_bytes();
+    signed.extend_from_slice(raw);
     assert_eq!(
         sig,
         format!(
             "sha256={}",
-            hex::encode(setu_api::alerts::hmac_sha256(b"s3cret", raw))
+            hex::encode(setu_api::alerts::hmac_sha256(b"s3cret", &signed))
         )
     );
     assert_eq!(headers["x-setu-event"], "site.oom_kill");
