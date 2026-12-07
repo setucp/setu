@@ -21,6 +21,9 @@ matching the tag.
 
 ### Security
 
+- **serde_json 1.0.157 (RUSTSEC-2026-0649).** The control plane and
+  agent were built with serde_json 1.0.151, which the advisory covers
+  (deserializing `RawValue`); the lock file now pins 1.0.157.
 - **Viewers no longer see operator emails or client IPs in the audit
   log (S-L5, low).** `GET /audit` is still open to viewers, but below
   owner a row has no `ip`, and operator, login and setup rows have no
