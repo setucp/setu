@@ -1228,11 +1228,11 @@ async fn heartbeat_oom_kills_show_on_the_site_and_alert_the_webhook_once() {
     let (server_b, _) = joined(&srv, "oom-foreign").await;
     srv.db
         .apps()
-        .upsert_version(&json!({"app": {"id": "hello", "name": "Hello", "version": "0.1.0"}}))
+        .publish_version(&json!({"app": {"id": "hello", "name": "Hello", "version": "0.1.0"}}))
         .await
         .expect("upsert app");
     let plan = srv.db.plans().seed_default().await.expect("seed plan");
-    let unique = setu_common::new_id()[..8].to_lowercase();
+    let unique = setu_common::new_id()[18..].to_lowercase();
     let mk_site = async |server_id: &str, name: String| {
         srv.db
             .sites()
@@ -1245,7 +1245,6 @@ async fn heartbeat_oom_kills_show_on_the_site_and_alert_the_webhook_once() {
                 domain: format!("{name}.example.com"),
                 owner_email: "owner@example.com".to_string(),
                 env_sealed: json!([]),
-                plan_memory_mb: 64,
             })
             .await
             .expect("create site")
