@@ -2,7 +2,7 @@
 //! `backup_site` (kind `scheduled`) per running site at `backup_hour`
 //! local time ± a per-site jitter, `delete_backup` jobs for scheduled
 //! copies beyond the newest 7 and for `pre_*` copies older than 30 days,
-//! and prunes metrics (30 d), finished agent commands (24 h) and expired
+//! and prunes metrics and OOM kills (30 d), finished agent commands (24 h) and expired
 //! sessions.
 //!
 //! Idempotent across restarts: a site is due once per local day, and is
@@ -178,6 +178,7 @@ impl Scheduler {
         }
 
         db.metrics().prune(config.metrics_keep).await?;
+        db.oom_kills().prune(config.metrics_keep).await?;
         db.commands().prune(config.commands_keep).await?;
         db.sessions().purge_expired().await?;
         Ok(report)

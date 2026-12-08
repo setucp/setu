@@ -1192,3 +1192,184 @@ async fn heartbeat_metrics_are_bounded() {
         "the over-cap heartbeat committed"
     );
 }
+
+/// A local webhook receiver: records each request; answers `status`.
+async fn receiver(
+    status: u16,
+) -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<Vec<(axum::http::HeaderMap, Vec<u8>)>>>,
+) {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let store = seen.clone();
+    let app = axum::Router::new().route(
+        "/hook",
+        axum::routing::post(
+            move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                let store = store.clone();
+                async move {
+                    store.lock().unwrap().push((headers, body.to_vec()));
+                    axum::http::StatusCode::from_u16(status).unwrap()
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (format!("http://{addr}/hook"), seen)
+}
+
+#[tokio::test]
+async fn heartbeat_oom_kills_show_on_the_site_and_alert_the_webhook_once() {
+    let tdb = TestDb::new().await;
+    let srv = TestServer::spawn(tdb, FakeAgent::new()).await;
+    let (server_a, token_a) = joined(&srv, "oom-own").await;
+    let (server_b, _) = joined(&srv, "oom-foreign").await;
+    srv.db
+        .apps()
+        .publish_version(&json!({"app": {"id": "hello", "name": "Hello", "version": "0.1.0"}}))
+        .await
+        .expect("upsert app");
+    let plan = srv.db.plans().seed_default().await.expect("seed plan");
+    let unique = setu_common::new_id()[18..].to_lowercase();
+    let mk_site = async |server_id: &str, name: String| {
+        srv.db
+            .sites()
+            .create(&setu_db::NewSite {
+                name: name.clone(),
+                app_id: "hello".to_string(),
+                app_version: "0.1.0".to_string(),
+                server_id: Some(server_id.to_string()),
+                plan_id: plan.id.clone(),
+                domain: format!("{name}.example.com"),
+                owner_email: "owner@example.com".to_string(),
+                env_sealed: json!([]),
+            })
+            .await
+            .expect("create site")
+    };
+    let own = mk_site(&server_a, format!("own-{unique}")).await;
+    let foreign = mk_site(&server_b, format!("foreign-{unique}")).await;
+
+    let at = chrono::Utc::now() - chrono::Duration::minutes(2);
+    let beat = async |kills: Value| {
+        let resp = agent_client()
+            .post(srv.url("/agent/v1/heartbeat"))
+            .bearer_auth(&token_a)
+            .json(&json!({
+                "agent_version": "0.1.10", "boot_id": "boot-1", "load1": 0.5,
+                "mem_free_mb": 1024, "disk_free_mb": 2048, "units": [], "metrics": [],
+                "oom_kills": kills,
+            }))
+            .send()
+            .await
+            .expect("heartbeat sends");
+        assert_eq!(resp.status(), reqwest::StatusCode::NO_CONTENT);
+    };
+    let kills = json!([
+        {"short_id": own.short_id, "at": at, "memory_peak_bytes": 67_108_864u64},
+        {"short_id": foreign.short_id, "at": at, "memory_peak_bytes": 1},
+    ]);
+    // The same kill twice in one beat is one row (not a failed upsert), and
+    // a kill an hour ahead of the control plane's clock is dropped.
+    let future = chrono::Utc::now() + chrono::Duration::hours(1);
+    beat(json!([
+        {"short_id": own.short_id, "at": at, "memory_peak_bytes": null},
+        {"short_id": own.short_id, "at": at, "memory_peak_bytes": 67_108_864u64},
+        {"short_id": own.short_id, "at": future, "memory_peak_bytes": 1},
+    ]))
+    .await;
+    // Reported again (the agent's overlapping window): one kill.
+    beat(kills.clone()).await;
+    beat(kills).await;
+
+    let owner = srv.login_as_owner().await;
+    let get = async |id: &str| -> Value {
+        owner
+            .get(srv.url(&format!("/api/v1/sites/{id}")))
+            .send()
+            .await
+            .expect("get site")
+            .json()
+            .await
+            .expect("site json")
+    };
+    let body = get(&own.id).await;
+    assert_eq!(body["oom"]["count_24h"], json!(1), "{body}");
+    assert_eq!(body["oom"]["memory_peak_bytes"], json!(67_108_864));
+    assert_eq!(
+        get(&foreign.id).await["oom"],
+        Value::Null,
+        "foreign site untouched"
+    );
+
+    alerts_are_delivered_once(&srv, &own.id, plan.memory_mb).await;
+}
+
+/// `site_id`'s pending kill: kept when the webhook fails, then delivered
+/// once, signed.
+async fn alerts_are_delivered_once(srv: &TestServer, site_id: &str, memory_mb: i32) {
+    // A failing webhook keeps the alert for the next tick.
+    let later = chrono::Utc::now() + chrono::Duration::minutes(1);
+    let public = url::Url::parse("https://panel.example.com/").expect("url");
+    let (bad_url, bad_seen) = receiver(500).await;
+    let bad = setu_common::AlertWebhook {
+        url: url::Url::parse(&bad_url).expect("url"),
+        secret: None,
+    };
+    let client = setu_api::alerts::client();
+    let sent = setu_api::alerts::send_pending(&srv.db, &client, &bad, &public, later)
+        .await
+        .expect("send");
+    assert_eq!((sent, bad_seen.lock().unwrap().len()), (0, 1));
+    assert!(bad_seen.lock().unwrap()[0]
+        .0
+        .get("x-setu-signature")
+        .is_none());
+
+    // Delivered once, signed; the next tick has nothing to send.
+    let (url, seen) = receiver(204).await;
+    let hook = setu_common::AlertWebhook {
+        url: url::Url::parse(&url).expect("url"),
+        secret: Some("s3cret".to_string()),
+    };
+    let sent = setu_api::alerts::send_pending(&srv.db, &client, &hook, &public, later)
+        .await
+        .expect("send");
+    assert_eq!(sent, 1);
+    let again = setu_api::alerts::send_pending(&srv.db, &client, &hook, &public, later)
+        .await
+        .expect("send again");
+    assert_eq!(again, 0);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let (headers, raw) = &seen[0];
+    let sig = headers["x-setu-signature"].to_str().expect("ascii");
+    let ts = headers["x-setu-timestamp"].to_str().expect("ascii");
+    assert_eq!(ts, later.timestamp().to_string());
+    let mut signed = format!("{ts}.").into_bytes();
+    signed.extend_from_slice(raw);
+    assert_eq!(
+        sig,
+        format!(
+            "sha256={}",
+            hex::encode(setu_api::alerts::hmac_sha256(b"s3cret", &signed))
+        )
+    );
+    assert_eq!(headers["x-setu-event"], "site.oom_kill");
+    let v: Value = serde_json::from_slice(raw).expect("json body");
+    assert_eq!(v["site"]["id"], json!(site_id));
+    assert_eq!(
+        v["site"]["url"],
+        json!(format!("https://panel.example.com/sites/{site_id}"))
+    );
+    assert_eq!(v["memory_limit_mb"], json!(memory_mb));
+    assert!(
+        v["text"]
+            .as_str()
+            .expect("text")
+            .contains("killed: out of memory (peak 64 MiB"),
+        "{v}"
+    );
+}

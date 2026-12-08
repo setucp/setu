@@ -7,6 +7,18 @@ matching the tag.
 
 ### Added
 
+- **An OOM-killed site shows on its page and can alert you.** The agent
+  reads systemd's `oom-kill` results of `setu-site@*` (with the memory
+  peak) from the journal and reports them with its heartbeat; before,
+  a site killed at its memory limit restarted silently. The site's
+  Overview shows *Killed: out of memory* with the 24-hour count, the time
+  and the peak. With `alert_webhook_url` set (`SETU_ALERT_WEBHOOK_URL`,
+  optional `alert_webhook_secret` for an HMAC-SHA256 signature of
+  `X-Setu-Timestamp` and the body), each kill is also a JSON `POST`, at
+  most one per site an hour (ntfy, Slack-style
+  relays and any HTTP endpoint). See OPERATIONS.md, *OOM kills and the
+  alert webhook*. Needs the new agent on each server.
+
 - **A site's limits can be changed after it is created.** `GET` and
   `PUT /sites/{id}/limits` read and set the site's plan and per-site
   overrides (memory, CPU); the panel's site page has a form for
@@ -200,6 +212,15 @@ matching the tag.
   another directory.
 
 ### Fixed
+
+- **Sites run with two glibc malloc arenas** (`Environment=MALLOC_ARENA_MAX=2` in
+  `setu-site@.service`). With glibc's default of eight arenas per core, a
+  multi-threaded site keeps memory it has freed in per-thread arenas: a Vyasa
+  docs site syncing 1,300 pages went from about 100 to 231 MiB of anonymous
+  memory and stayed there, and one with 2,000 pages was OOM-killed at its
+  512 MiB limit. With two arenas the same sync peaked at 94 MiB. A site's own
+  env file can still set another value. Existing servers get it by running
+  `setu agent install-system` again and restarting the sites.
 
 - **An unreadable `state.json` no longer takes every site offline
   (S-L11).** The agent started with an empty state and its first

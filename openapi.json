@@ -155,7 +155,7 @@
         "tags": [
           "super::agent"
         ],
-        "summary": "Heartbeat: marks the server `online` and stores the metrics batch\n(the repo upserts both atomically).",
+        "summary": "Heartbeat: marks the server `online` and stores the metrics batch\n(the repo upserts both atomically), then the OOM kills it reports.",
         "operationId": "heartbeat",
         "requestBody": {
           "content": {
@@ -6156,6 +6156,13 @@
               "$ref": "#/components/schemas/SiteMetric"
             }
           },
+          "oom_kills": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OomKill"
+            },
+            "description": "OOM kills seen in the journal since shortly before the last\ndelivered heartbeat (absent from agents before 0.1.11)."
+          },
           "units": {
             "type": "array",
             "items": {
@@ -6596,6 +6603,32 @@
           },
           "job": {
             "$ref": "#/components/schemas/JobOut"
+          }
+        }
+      },
+      "OomKill": {
+        "type": "object",
+        "description": "One kill of a site's unit by the kernel OOM killer: systemd's\n`Failed with result 'oom-kill'` journal entry for `setu-site@<short>`.\n`at` is the entry's journal time, so the same kill reported twice\n(the agent re-reads an overlapping window) is one row.",
+        "required": [
+          "short_id",
+          "at"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "memory_peak_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The unit's memory peak for that run (systemd's `MEMORY_PEAK`),\nwhen systemd logged one.",
+            "minimum": 0
+          },
+          "short_id": {
+            "type": "string"
           }
         }
       },
@@ -7203,6 +7236,17 @@
                     "$ref": "#/components/schemas/SiteMetricOut"
                   }
                 ]
+              },
+              "oom": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/SiteOomOut",
+                    "description": "The site's OOM kills in the last 24 hours, `null` when none."
+                  }
+                ]
               }
             }
           }
@@ -7320,6 +7364,34 @@
           "memory_bytes": {
             "type": "integer",
             "format": "int64"
+          }
+        }
+      },
+      "SiteOomOut": {
+        "type": "object",
+        "description": "A site killed by the kernel OOM killer at its memory limit.",
+        "required": [
+          "last_at",
+          "count_24h"
+        ],
+        "properties": {
+          "count_24h": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Kills in the last 24 hours."
+          },
+          "last_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The newest kill."
+          },
+          "memory_peak_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The memory peak of that run, when systemd logged it."
           }
         }
       },

@@ -2238,3 +2238,308 @@ async fn update_plan_fans_out_to_following_sites() {
         .expect("same limits");
     assert!(up.jobs.is_empty());
 }
+
+fn kill(short: &str, at: chrono::DateTime<chrono::Utc>, peak: Option<u64>) -> setu_proto::OomKill {
+    setu_proto::OomKill {
+        short_id: short.to_string(),
+        at,
+        memory_peak_bytes: peak,
+    }
+}
+
+#[tokio::test]
+async fn oom_kills_are_stored_once_per_site() {
+    let (test, db) = test_db().await;
+    let s = site(&db).await;
+    let other_server = online_server(&db, 100_000, false).await;
+    let now = chrono::Utc::now();
+    let t1 = now - chrono::Duration::minutes(10);
+    let t2 = now - chrono::Duration::minutes(5);
+    let repo = db.oom_kills();
+
+    // Another server cannot report this site; unknown short ids drop.
+    let n = repo
+        .record(&other_server.id, &[kill(&s.short_id, t1, Some(1))], now)
+        .await
+        .expect("record other");
+    assert_eq!(n, 0);
+    assert!(repo.summary(&s.id, now).await.expect("summary").is_none());
+
+    // A kill without its peak gains it when reported again; reported
+    // twice it stays one row.
+    let n = repo
+        .record(
+            &s.server_id,
+            &[kill(&s.short_id, t1, None), kill("zzzz9999", t1, None)],
+            now,
+        )
+        .await
+        .expect("record");
+    assert_eq!(n, 1);
+    let n = repo
+        .record(
+            &s.server_id,
+            &[
+                kill(&s.short_id, t1, Some(536_870_912)),
+                kill(&s.short_id, t2, None),
+            ],
+            now,
+        )
+        .await
+        .expect("record again");
+    assert_eq!(n, 1, "only t2 is new");
+    repo.record(&s.server_id, &[kill(&s.short_id, t1, Some(7))], now)
+        .await
+        .expect("record peak again");
+    let sum = repo
+        .summary(&s.id, now)
+        .await
+        .expect("summary")
+        .expect("some");
+    assert_eq!(sum.count_24h, 2);
+    assert_eq!(sum.at.timestamp_micros(), t2.timestamp_micros());
+    assert_eq!(sum.memory_peak_bytes, None);
+    let first: Option<i64> = sqlx::query_scalar(
+        "SELECT memory_peak_bytes FROM site_oom_kills WHERE site_id = $1 AND at = $2",
+    )
+    .bind(&s.id)
+    .bind(t1)
+    .fetch_one(&test.pool)
+    .await
+    .expect("peak");
+    assert_eq!(first, Some(536_870_912), "a stored peak is never replaced");
+    // Outside the 24 h window there is no summary.
+    let later = now + chrono::Duration::hours(25);
+    assert!(repo.summary(&s.id, later).await.expect("summary").is_none());
+}
+
+#[tokio::test]
+async fn oom_record_bounds_the_list() {
+    let (test, db) = test_db().await;
+    let s = site(&db).await;
+    let now = chrono::Utc::now();
+    let t1 = now - chrono::Duration::minutes(10);
+    let repo = db.oom_kills();
+    // The same kill twice in one list is one row with the peak either
+    // copy had (Postgres refuses to upsert one row twice in a statement).
+    let n = repo
+        .record(
+            &s.server_id,
+            &[kill(&s.short_id, t1, None), kill(&s.short_id, t1, Some(9))],
+            now,
+        )
+        .await
+        .expect("duplicate pair");
+    assert_eq!(n, 1);
+    let sum = repo
+        .summary(&s.id, now)
+        .await
+        .expect("summary")
+        .expect("some");
+    assert_eq!((sum.count_24h, sum.memory_peak_bytes), (1, Some(9)));
+    // Two times 100 ns apart in the same microsecond: Postgres stores
+    // microseconds, so they are one row, not a failed upsert.
+    let micro = chrono::DateTime::from_timestamp_micros(
+        (now - chrono::Duration::minutes(20)).timestamp_micros(),
+    )
+    .expect("micros");
+    let n = repo
+        .record(
+            &s.server_id,
+            &[
+                kill(
+                    &s.short_id,
+                    micro + chrono::Duration::nanoseconds(100),
+                    None,
+                ),
+                kill(
+                    &s.short_id,
+                    micro + chrono::Duration::nanoseconds(200),
+                    Some(7),
+                ),
+            ],
+            now,
+        )
+        .await
+        .expect("sub-microsecond pair");
+    assert_eq!(n, 1);
+    let stored: Vec<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT at FROM site_oom_kills WHERE site_id = $1 AND at < $2")
+            .bind(&s.id)
+            .bind(t1)
+            .fetch_all(&test.pool)
+            .await
+            .expect("stored");
+    assert_eq!(stored, vec![micro]);
+    // Ahead of the clock or older than the agent's lookback: dropped.
+    let n = repo
+        .record(
+            &s.server_id,
+            &[
+                kill(&s.short_id, now + chrono::Duration::hours(1), None),
+                kill(&s.short_id, now - chrono::Duration::hours(30), None),
+            ],
+            now,
+        )
+        .await
+        .expect("out of window");
+    assert_eq!(n, 0);
+    // Over the cap: the newest are kept.
+    let max = setu_proto::MAX_OOM_KILLS_PER_HEARTBEAT;
+    let many: Vec<_> = (0..max + 5)
+        .map(|i| {
+            let secs = i64::try_from(i).expect("small");
+            kill(&s.short_id, t1 + chrono::Duration::seconds(secs + 1), None)
+        })
+        .collect();
+    let n = repo.record(&s.server_id, &many, now).await.expect("many");
+    assert_eq!(n, max as u64);
+    let oldest_kept: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT min(at) FROM site_oom_kills WHERE site_id = $1 AND at > $2")
+            .bind(&s.id)
+            .bind(t1)
+            .fetch_one(&test.pool)
+            .await
+            .expect("min");
+    assert_eq!(
+        oldest_kept.map(|t| t.timestamp_micros()),
+        Some((t1 + chrono::Duration::seconds(6)).timestamp_micros())
+    );
+}
+
+#[tokio::test]
+async fn oom_alert_limit_follows_the_site_override() {
+    let (test, db) = test_db().await;
+    let s = site(&db).await;
+    let now = chrono::Utc::now();
+    let repo = db.oom_kills();
+    repo.record(
+        &s.server_id,
+        &[kill(&s.short_id, now - chrono::Duration::minutes(1), None)],
+        now - chrono::Duration::minutes(1),
+    )
+    .await
+    .expect("record");
+    sqlx::query("INSERT INTO site_limits (site_id, memory_mb) VALUES ($1, 1024)")
+        .bind(&s.id)
+        .execute(&test.pool)
+        .await
+        .expect("override");
+    let pending = repo
+        .pending_alerts(
+            now,
+            Duration::from_secs(30),
+            Duration::from_hours(24),
+            Duration::from_hours(1),
+        )
+        .await
+        .expect("pending");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        pending[0].memory_limit_mb, 1024,
+        "the override, not the plan's 512"
+    );
+}
+
+#[tokio::test]
+async fn oom_alerts_settle_cool_down_and_age_out() {
+    let (test, db) = test_db().await;
+    let s = site(&db).await;
+    let now = chrono::Utc::now();
+    let t1 = now - chrono::Duration::minutes(10);
+    let t2 = now - chrono::Duration::minutes(5);
+    let repo = db.oom_kills();
+    repo.record(
+        &s.server_id,
+        &[kill(&s.short_id, t1, Some(1)), kill(&s.short_id, t2, None)],
+        now,
+    )
+    .await
+    .expect("record");
+    let settle = Duration::from_secs(30);
+    let max_age = Duration::from_hours(24);
+    let cool = Duration::from_hours(1);
+    // Rows stored just now have not settled yet.
+    assert_eq!(
+        repo.pending_alerts(now, settle, max_age, cool)
+            .await
+            .expect("pending"),
+        vec![]
+    );
+    let soon = chrono::Utc::now() + chrono::Duration::minutes(1);
+    let pending = repo
+        .pending_alerts(soon, settle, max_age, cool)
+        .await
+        .expect("pending");
+    assert_eq!(pending.len(), 1);
+    let p = &pending[0];
+    assert_eq!((p.site_id.as_str(), p.kills), (s.id.as_str(), 2));
+    assert_eq!(p.at.timestamp_micros(), t2.timestamp_micros());
+    assert_eq!(p.domain, "a.example.com");
+    assert_eq!(p.memory_limit_mb, 512);
+    assert_eq!(
+        repo.mark_notified(&s.id, p.stored_through, soon)
+            .await
+            .expect("mark"),
+        2
+    );
+
+    // A new kill inside the cool-down waits; after it, it goes out alone.
+    let t3 = now - chrono::Duration::minutes(1);
+    repo.record(&s.server_id, &[kill(&s.short_id, t3, Some(3))], now)
+        .await
+        .expect("record t3");
+    let in_cool = soon + chrono::Duration::minutes(10);
+    assert_eq!(
+        repo.pending_alerts(in_cool, settle, max_age, cool)
+            .await
+            .expect("pending"),
+        vec![]
+    );
+    let after = soon + chrono::Duration::minutes(61);
+    let pending = repo
+        .pending_alerts(after, settle, max_age, cool)
+        .await
+        .expect("pending");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        (pending[0].kills, pending[0].memory_peak_bytes),
+        (1, Some(3))
+    );
+    // Older than max_age: never sent.
+    let stale = chrono::Utc::now() + chrono::Duration::hours(25);
+    assert_eq!(
+        repo.pending_alerts(stale, settle, max_age, cool)
+            .await
+            .expect("pending"),
+        vec![]
+    );
+
+    // A kill stored after the alert query, with an older journal time (a
+    // late report), is not marked by that query's alert.
+    let t0 = now - chrono::Duration::minutes(30);
+    let late = after + chrono::Duration::minutes(5);
+    repo.record(&s.server_id, &[kill(&s.short_id, t0, None)], late)
+        .await
+        .expect("record late");
+    assert_eq!(
+        repo.mark_notified(&s.id, pending[0].stored_through, after)
+            .await
+            .expect("mark"),
+        1,
+        "only t3"
+    );
+    exec(
+        &test,
+        "DELETE FROM site_oom_kills WHERE site_id = $1 AND notified_at IS NULL",
+        &s.id,
+    )
+    .await;
+
+    // Pruning keeps recent kills and removes old ones.
+    assert_eq!(
+        repo.prune(Duration::from_secs(120)).await.expect("prune"),
+        2
+    );
+    assert_eq!(repo.prune(Duration::from_secs(1)).await.expect("prune"), 1);
+}
