@@ -1,7 +1,8 @@
 name: CodeQL
 
 # Static analysis of the admin UI (TypeScript/JS) and the workflow files. Results land in the
-# repository's code-scanning alerts; the job fails on an error-level alert in a pull request.
+# repository's code-scanning alerts. The analyze job does not fail on an alert: the separate
+# `CodeQL` code-scanning check on a pull request does, at the repository's severity threshold.
 on:
   push:
     branches: [main]

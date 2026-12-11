@@ -1,6 +1,8 @@
 # osv-scanner exceptions (CI job `osv-scanner`, scripts/check-osv.sh). Every entry needs a reason
-# and an expiry date (`effectiveUntil`); when the date passes the finding fails CI again. Keep in
-# step with deny.toml and .cargo/audit.toml for Rust advisories.
+# and an expiry date (`effectiveUntil`); when the date passes the finding fails CI again. Keep the
+# Rust entries in step with deny.toml where cargo-deny sees the advisory too: RUSTSEC-2026-0543
+# is in both; RUSTSEC-2026-0459 is here only, because cargo-deny skips the uncompiled
+# sqlx-sqlite crate and never reports it.
 
 [[IgnoredVulns]]
 id = "RUSTSEC-2026-0543"

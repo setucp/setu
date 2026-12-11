@@ -39,9 +39,16 @@ matching the tag.
   `pnpm audit --audit-level high` and CodeQL (JavaScript/TypeScript and
   Actions). Every Action is pinned by commit SHA with read-only
   permissions, and the release workflow no longer uses caches.
-  Dev tooling only: minimatch 11 and cross-spawn 7.1.2
-  (GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f) are
-  forced through pnpm overrides.
+  Advisory fixes in what ships: seroval 1.8.2 in the admin UI that
+  setu-api embeds (through `@tanstack/router-core`; GHSA-9wx9-5pv9-3349,
+  GHSA-f86p-h4j2-7qgj) and rustix 1.1.6 in the binaries
+  (RUSTSEC-2026-0486). Build and test tooling only, not shipped: undici
+  8.14.0 (jsdom for the UI tests; GHSA-2m5v-pch6-74hx,
+  GHSA-4w7w-5xrc-9h26, GHSA-qrxm-fqhp-jwvm, GHSA-xjj6-f33q-929c and four
+  medium), zod 4.6.7 (the router code generator; GHSA-mrhx-c7xc-m3w5),
+  and through pnpm overrides minimatch 11 (GHSA-c859-jr93-m5j4,
+  GHSA-g3hv-75wg-m249) and cross-spawn 7.1.2 (GHSA-ghv9-86vm-4v8m,
+  GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f).
   SECURITY.md lists what CI checks.
 
 - **Viewers no longer see operator emails or client IPs in the audit
