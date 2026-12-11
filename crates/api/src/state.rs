@@ -82,7 +82,6 @@ pub struct AppState {
     agent_result_limit: usize,
 }
 
-#[allow(clippy::missing_fields_in_debug)] // reviewed: kept as-is (R150)
 impl std::fmt::Debug for AppState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AppState")
@@ -90,7 +89,7 @@ impl std::fmt::Debug for AppState {
             .field("sealer", &"[redacted]")
             .field("config", &self.config)
             .field("agent", &"AgentClient")
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -130,7 +129,7 @@ impl AppState {
 
     /// Override the per-server poll ceiling (tests set a tiny limit to
     /// exercise the 429 path without issuing 600 requests).
-    #[allow(clippy::return_self_not_must_use)] // reviewed: kept as-is (R150)
+    #[must_use]
     pub fn with_agent_poll_limit(mut self, limit: usize) -> Self {
         self.agent_poll_limit = limit;
         self

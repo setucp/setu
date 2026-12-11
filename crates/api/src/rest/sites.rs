@@ -136,7 +136,6 @@ pub struct CreateSiteRequest {
 }
 
 // Holds prompt answers: `Debug` prints their names only.
-#[allow(clippy::missing_fields_in_debug)] // reviewed: kept as-is (R150)
 impl std::fmt::Debug for CreateSiteRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CreateSiteRequest")
@@ -145,7 +144,7 @@ impl std::fmt::Debug for CreateSiteRequest {
             .field("version", &self.version)
             .field("domain", &self.domain)
             .field("prompts", &self.prompts.keys().collect::<Vec<_>>())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
