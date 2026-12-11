@@ -70,7 +70,7 @@ SETU_JOIN_TOKEN=setu_join_... setu agent install --control-plane https://setu.ex
 
 If you installed with `--tls internal`, the wizard's command also carries `--tls internal --ca /var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt`, so that this box's Caddy keeps the internal issuer and the agent trusts it. Run the command exactly as the wizard shows it.
 
-If you omit `SETU_JOIN_TOKEN`, `setu agent install` prompts for the token on stdin. Within a few seconds, the server sends a heartbeat and the **Done** step confirms your server is **online**.
+If you omit `SETU_JOIN_TOKEN`, `setu agent install` reads the token from stdin silently (paste the token and press Enter without waiting for a prompt). Within a few seconds, the server sends a heartbeat and the **Done** step confirms your server is **online**.
 
 ![The Servers list showing the local control-plane box online with load, memory, and disk telemetry](images/img-dashboard-servers-online.png)
 
@@ -111,9 +111,9 @@ If you provision PostgreSQL, systemd, and Caddy yourself:
 
 ## Uninstalling
 
-1. Delete every site in the panel (**Sites -> <site> -> Danger -> Delete site**): that stops its service and removes its route, database, role, user and files. Site services run on their own, so removing Setu's files under a running site leaves it running.
+1. Delete every site in the panel (**Sites -> <site> -> Danger -> Delete site**): that stops its service and removes its route, database, role, user and files. Site services run on their own, so removing Setu's files under a running site leaves it running. For a site in `failed` status, deletion proceeds even if its `pre_delete` backup fails and still removes the database and files; if any failed site holds data you want to keep, create and verify a backup first (**Backups -> Take backup**) or copy its database and files off the server manually before deleting it.
 2. Open **Jobs** and wait until every `delete_site` job reports `done` (resolving any failed deletion job first). Stopping `setu-agent` before deletion jobs finish interrupts site cleanup.
-3. **Copy any backups you want to keep before running the commands below:** the uninstall commands delete `/var/lib/setu` (which holds local site backups and control-plane dumps) and `/etc/setu/setu.toml` (which holds `secret_key` required to decrypt sealed values in a saved control-plane dump; see [Operations](OPERATIONS.md#backing-up-the-control-plane)). Copy both the dumps and `/etc/setu/setu.toml` off the server securely first.
+3. **Copy any backups you want to keep before running the commands below:** the uninstall commands delete `/var/lib/setu` on every server (which holds local site backup directories and control-plane dumps) and `/etc/setu/setu.toml` (which holds `secret_key` required to decrypt sealed values in a saved control-plane dump; see [Operations](OPERATIONS.md#backing-up-the-control-plane)). Copy the complete site backup directories (`/var/lib/setu/backups/<short>/<backup_id>/`, containing both `db.dump` and `dirs.tar.zst`) from **every** server, along with the control-plane dumps (`/var/lib/setu/backups/setu/`) and `/etc/setu/setu.toml`, off the servers securely first.
 4. As `root` on each server, remove the services and files:
 
 ```sh
