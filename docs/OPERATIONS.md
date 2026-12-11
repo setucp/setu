@@ -80,13 +80,27 @@ subscription) does not restore: `pg_restore` fails after the database was
 replaced and before the dirs are restored, and the restore job fails,
 also the automatic one after a failed update. The way out, with a dump
 you trust: stop the site; as
-`postgres`, drop `site_<short>` and create it again owned by `site_<short>`,
-create the extension in it, then restore by hand as below without
-`--clean --if-exists`, and start the site.
+`postgres`, drop `site_<short>`, create it again owned by `site_<short>`,
+revoke `CONNECT` on it from `PUBLIC`, and create the extension in it; then
+run the manual restore below from the throwaway-role step onward (skipping
+the `DROP DATABASE`/`CREATE DATABASE` step so the extension stays).
 
 
 ```sh
-# on the server, after provisioning a new site of the same app (short id NEW)
+# on the server, after provisioning a new site of the same app (short id NEW).
+# Run in a subshell so set -eu stops on failure without closing an interactive shell.
+(
+set -eu
+backup=/var/lib/setu/backups/OLD/<backup_id>
+# Every directory from the app manifest's [backup] dirs (space-separated; set to ''
+# if the app backs up no directories). Inspect the archive with:
+#   tar --zstd -tf "$backup/dirs.tar.zst" | cut -d/ -f1 | sort -u
+dirs='<manifest backup dirs>'
+
+# Verify the backup files exist before stopping the site or replacing the database.
+test -r "$backup/db.dump"
+[ -z "$dirs" ] || test -r "$backup/dirs.tar.zst"
+
 systemctl stop setu-site@NEW
 # Never pg_restore a site's dump as postgres: it is site code (S-H1). Log in
 # as a throwaway member of the site role instead, made exactly as the agent
@@ -94,39 +108,93 @@ systemctl stop setu-site@NEW
 # and every local user reads /proc/<pid>/cmdline): psql reads it on stdin,
 # pg_restore from a 0600 password file.
 umask 077
-pw=$(openssl rand -hex 24)
 # Every superuser session starts like the agent's: the timeouts are off from
 # the connection's start (startup options outrank what a site set on its
 # database; transaction_timeout exists from Postgres 17), names resolve in
 # the system catalog, and the role a site set is reset.
 opts='-c statement_timeout=0 -c lock_timeout=0 -c idle_session_timeout=0 -c idle_in_transaction_session_timeout=0'
-[ "$(sudo -u postgres psql -X -At -c 'SHOW server_version_num')" -ge 170000 ] &&
+if [ "$(sudo -u postgres psql -X -At -c 'SHOW server_version_num')" -ge 170000 ]; then
   opts="$opts -c transaction_timeout=0"
-sudo -u postgres psql -X -q -v ON_ERROR_STOP=1 -d "dbname=postgres options='$opts'" <<SQL
+fi
+# Replace the database before restoring it (matching the managed restore) so
+# objects created when NEW was provisioned do not survive alongside the dump.
+sudo -u postgres psql -X -q -v ON_ERROR_STOP=1 -d "dbname=postgres options='$opts'" <<'SQL'
+SET search_path = pg_catalog, pg_temp; SET ROLE NONE;
+DROP DATABASE IF EXISTS site_NEW WITH (FORCE);
+CREATE DATABASE site_NEW OWNER site_NEW;
+REVOKE CONNECT ON DATABASE site_NEW FROM PUBLIC;
+SQL
+
+pw=$(openssl rand -hex 24)
+pf=$(mktemp)
+rc=0
+sudo -u postgres psql -X -q -v ON_ERROR_STOP=1 -d "dbname=postgres options='$opts'" <<SQL || rc=$?
 SET search_path = pg_catalog, pg_temp; SET ROLE NONE;
 \set pw '$pw'
-CREATE ROLE setu_restore_NEW LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
+SELECT format('CREATE ROLE %I', 'setu_restore_NEW')
+  WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'setu_restore_NEW') \gexec
+ALTER ROLE setu_restore_NEW LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
   CONNECTION LIMIT 1 PASSWORD :'pw';
 SELECT format('ALTER ROLE %I VALID UNTIL %L', 'setu_restore_NEW', now() + interval '1 day') \gexec
 GRANT site_NEW TO setu_restore_NEW;
 SQL
-pf=$(mktemp)
-printf '127.0.0.1:5432:site_NEW:setu_restore_NEW:%s\n' "$pw" > "$pf"
-PGPASSFILE=$pf pg_restore -h 127.0.0.1 -U setu_restore_NEW --clean --if-exists \
-  --no-owner --no-privileges --role=site_NEW -d site_NEW \
-  < /var/lib/setu/backups/OLD/<backup_id>/db.dump
-# Run the rest whether or not pg_restore succeeded: the role goes.
+if [ "$rc" -eq 0 ]; then
+  printf '127.0.0.1:5432:site_NEW:setu_restore_NEW:%s\n' "$pw" > "$pf" || rc=$?
+fi
+if [ "$rc" -eq 0 ]; then
+  PGPASSFILE=$pf pg_restore -h 127.0.0.1 -U setu_restore_NEW \
+    --no-owner --no-privileges --role=site_NEW -d site_NEW \
+    < "$backup/db.dump" || rc=$?
+fi
+
+# Always clean up the password file and throwaway role, whether or not pg_restore succeeded.
 rm -f "$pf"; unset pw
-sudo -u postgres psql -X -q -c 'ALTER ROLE setu_restore_NEW NOLOGIN PASSWORD NULL'
-sudo -u postgres psql -X -q -v ON_ERROR_STOP=1 -d "dbname=site_NEW options='$opts'" \
-  -c 'SET search_path = pg_catalog, pg_temp; SET ROLE NONE' \
-  -c 'SET default_transaction_read_only = off' \
-  -c 'REASSIGN OWNED BY setu_restore_NEW TO site_NEW' \
-  -c 'DROP OWNED BY setu_restore_NEW' -c 'DROP ROLE setu_restore_NEW'
-# dirs: unpack into /srv/setu/sites/NEW/data/ and give them to the site user
-zstd -dc /var/lib/setu/backups/OLD/<backup_id>/dirs.tar.zst | tar -x -C /srv/setu/sites/NEW/data
-chown -R setu-site-NEW:setu-site-NEW /srv/setu/sites/NEW/data
+drop_rc=0
+sudo -u postgres psql -X -q -v ON_ERROR_STOP=1 -d "dbname=postgres options='$opts'" <<'SQL' || drop_rc=$?
+SET search_path = pg_catalog, pg_temp; SET ROLE NONE;
+SELECT format('ALTER ROLE %I NOLOGIN PASSWORD NULL', 'setu_restore_NEW')
+  WHERE EXISTS (SELECT FROM pg_roles WHERE rolname = 'setu_restore_NEW') \gexec
+SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'setu_restore_NEW';
+SQL
+sudo -u postgres psql -X -q -v ON_ERROR_STOP=1 -d "dbname=site_NEW options='$opts'" <<'SQL' || drop_rc=$?
+SET search_path = pg_catalog, pg_temp; SET ROLE NONE;
+SET default_transaction_read_only = off;
+SELECT format('REASSIGN OWNED BY %I TO %I', 'setu_restore_NEW', 'site_NEW')
+  WHERE EXISTS (SELECT FROM pg_roles WHERE rolname = 'setu_restore_NEW') \gexec
+SELECT format('DROP OWNED BY %I', 'setu_restore_NEW')
+  WHERE EXISTS (SELECT FROM pg_roles WHERE rolname = 'setu_restore_NEW') \gexec
+DROP ROLE IF EXISTS setu_restore_NEW;
+SQL
+# Stop if the database restore or role cleanup failed; do not touch dirs or start the site.
+[ "$rc" -eq 0 ] && [ "$drop_rc" -eq 0 ]
+
+# Stage and replace each backed-up directory instead of overlaying data/
+# (otherwise files created by the fresh site stay behind). Staging beside data/
+# keeps it on the same filesystem so mv is a rename; any directory absent from
+# the archive was empty at backup time and becomes an empty 0750 directory.
+if [ -n "$dirs" ]; then
+  stage=$(mktemp -d /srv/setu/sites/NEW/.restore-XXXXXX)
+  if ! tar --zstd -xf "$backup/dirs.tar.zst" -C "$stage"; then
+    rm -rf "$stage"
+    exit 1
+  fi
+  for d in $dirs; do
+    install -d -o setu-site-NEW -g setu-site-NEW -m 0750 "$stage/$d"
+    chown -R setu-site-NEW:setu-site-NEW "$stage/$d"
+    chmod 0750 "$stage/$d"
+  done
+  # Swap old copies into $stage first; $stage is removed only after every swap succeeds.
+  for d in $dirs; do
+    if [ -e "/srv/setu/sites/NEW/data/$d" ]; then
+      mv "/srv/setu/sites/NEW/data/$d" "$stage/.old-$d"
+    fi
+    mv "$stage/$d" "/srv/setu/sites/NEW/data/$d"
+  done
+  rm -rf "$stage"
+fi
+
 systemctl start setu-site@NEW
+)
 ```
 
 The new site has its own generated secrets (for Vyasa,
@@ -366,20 +434,53 @@ The procedure below reuses the server's row (its sites keep their ids,
 ports and env) and is not covered by the automated tests:
 
 1. Install Ubuntu 24.04 again and copy `/opt/setu/setu` (root:root
-   0755) onto it.
-2. Restore `/var/lib/setu/backups/` from your copy (`setu:setu`,
-   directories 0750).
-3. Run `setu agent install --control-plane <url> [--tls internal]` with
-   a join token from a **new** pending server (Servers → Add server),
-   then stop the agent and point it at the old row: put the old
-   server's id in `server_id` in `/etc/setu/agent.toml`, rotate the
-   old server's token in the UI and run `setu agent join` as above.
-   Delete the new, now unused pending server in the UI.
-4. For each site on the old server: mark it `failed` (`UPDATE sites SET
+   0755) onto it. If the rebuilt server has a new IP or sits behind a
+   proxy you control, keep DNS or upstream traffic pointed away from it
+   until every site's backup has been restored.
+2. Run `setu agent install --control-plane <url> [--tls internal]` with
+   a join token from a **new** pending server (Servers → Add server).
+   Installing first creates the `setu` system account and
+   `/var/lib/setu/backups` (mode 0750).
+3. Stop the agent, restore `/var/lib/setu/backups/` from your off-box
+   copy, and fix ownership and directory permissions recursively (now
+   that the `setu` account exists):
+
+   ```sh
+   systemctl stop setu-agent
+   # copy your backed-up tree into /var/lib/setu/backups/, then:
+   chown -R setu:setu /var/lib/setu/backups
+   find /var/lib/setu/backups -type d -exec chmod 0750 {} +
+   ```
+
+4. Point the agent at the old server row and start it again: rotate the
+   old server's token in the UI (Servers → the old server → **Rotate
+   token**), run `setu agent join` with that token (which rewrites
+   `server_id` and `server_token` in `/etc/setu/agent.toml`), and then
+   run `systemctl start setu-agent` (`setu agent join` only runs
+   `systemctl try-restart`, which leaves a stopped agent stopped, so
+   recovery jobs cannot reach it until you start it). Remove the
+   temporary unused pending server through `DELETE /api/v1/servers/<id>`.
+5. Keep each site inaccessible until its backup is restored (**Retry**
+   provisions the fresh empty site and installs its Caddy route before
+   the separate restore runs). If traffic can already reach this host
+   (for example, an in-place reinstall on the same IP), protect each
+   site before retrying it: while the site is still `running` or
+   `stopped` in the control plane, set temporary **Basic auth** on its
+   **Access** tab (unless it already has Basic auth) and wait for the
+   route update to finish; `Retry` preserves stored Basic auth on the
+   route it installs, so visitors receive `401` instead of reaching the
+   empty site. (If a site was already `failed`, Basic auth cannot be
+   changed from that status — block inbound site traffic at your
+   firewall or upstream proxy until the restore completes.)
+6. For each site on the old server: mark it `failed` (`UPDATE sites SET
    status = 'failed', failed_step = 'validate' WHERE id = '<site_id>'`
    in the `setu` database), then **Retry** in the UI. Provisioning
    re-runs from the first step with the same allocations and secrets.
-5. Restore each site's newest backup from its Backups tab.
+7. Restore each site's newest backup from its **Backups** tab and verify
+   the restored site.
+8. Once verified, remove any temporary **Basic auth** you added in step
+   5 on the **Access** tab, and re-enable DNS, proxy or firewall
+   traffic to the rebuilt server.
 
 ## Adding servers, cordoning, removing
 
