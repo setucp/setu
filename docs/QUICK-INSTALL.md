@@ -111,7 +111,10 @@ If you provision PostgreSQL, systemd, and Caddy yourself:
 
 ## Uninstalling
 
-First delete every site in the panel (**Sites -> <site> -> Danger -> Delete site**): that stops its service and removes its route, database, role, user and files. Site services run on their own, so removing Setu's files under a running site leaves it running. Then, as `root` on each server:
+1. Delete every site in the panel (**Sites -> <site> -> Danger -> Delete site**): that stops its service and removes its route, database, role, user and files. Site services run on their own, so removing Setu's files under a running site leaves it running.
+2. Open **Jobs** and wait until every `delete_site` job reports `done` (resolving any failed deletion job first). Stopping `setu-agent` before deletion jobs finish interrupts site cleanup.
+3. **Copy any backups you want to keep before running the commands below:** the uninstall commands delete `/var/lib/setu` (which holds local site backups and control-plane dumps) and `/etc/setu/setu.toml` (which holds `secret_key` required to decrypt sealed values in a saved control-plane dump; see [Operations](OPERATIONS.md#backing-up-the-control-plane)). Copy both the dumps and `/etc/setu/setu.toml` off the server securely first.
+4. As `root` on each server, remove the services and files:
 
 ```sh
 systemctl disable --now setu setu-agent setu-nftables caddy-api
@@ -124,4 +127,4 @@ systemctl daemon-reload
 rm -rf /opt/setu /usr/local/bin/setu /etc/setu /var/lib/setu /srv/setu
 ```
 
-`/var/lib/setu` holds the backups: copy off any you want to keep first. Remove the `setu` PostgreSQL database and role, plus the `setu` Unix user, if no longer needed.
+Remove the `setu` PostgreSQL database and role, plus the `setu` Unix user, if no longer needed.
