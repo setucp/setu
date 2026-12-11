@@ -1976,7 +1976,7 @@
         "tags": [
           "super::servers"
         ],
-        "summary": "Journal of a service on the server (operator and above): `unit` is\n`caddy` or `agent`. Poll with the returned `cursor` for new lines.\n400 for another unit or a malformed cursor, 502 when the agent does\nnot answer or cannot read the journal.",
+        "summary": "Journal of a service on the server (operator and above): `unit` is\n`caddy` or `agent`. Poll with the returned `cursor` for new lines.\n400 for another unit or a malformed cursor, 502 when the agent does\nnot answer, cannot read the journal or sends an unreadable answer.",
         "operationId": "logs",
         "parameters": [
           {
@@ -5664,7 +5664,7 @@
           },
           {
             "type": "object",
-            "description": "Read the journal of one of the host's own services (server level,\nread-only). Absent in older agents: they refuse it as unknown.",
+            "description": "Read the journal of one of the host's own services (server level,\nread-only). Agents older than 0.1.7 cannot decode it (the whole\npoll fails), so the control plane never queues it for one\n(`agent_at_least`).",
             "required": [
               "unit",
               "lines",
