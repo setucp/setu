@@ -213,6 +213,16 @@ matching the tag.
 
 ### Fixed
 
+- **Site logs no longer start with a systemd "no ExecStart=" error.**
+  `setu-site@.service` had no `ExecStart=`, so when the agent's heartbeat ran
+  `systemctl show` for a newly created site before `write-unit` wrote
+  `10-setu.conf` (or when systemd inspected the bare template), systemd logged
+  `Service has no ExecStart=, ExecStop=, or SuccessAction=. Refusing.` into the
+  site's journal. The template now sets a placeholder `ExecStart=/usr/bin/false`
+  which each site's `10-setu.conf` drop-in already clears with `ExecStart=`
+  before setting the app executable. Existing servers pick up the updated
+  template on `setu agent install-system`.
+
 - **Sites run with two glibc malloc arenas** (`Environment=MALLOC_ARENA_MAX=2` in
   `setu-site@.service`). With glibc's default of eight arenas per core, a
   multi-threaded site keeps memory it has freed in per-thread arenas: a Vyasa
