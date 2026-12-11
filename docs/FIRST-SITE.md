@@ -15,7 +15,7 @@ You have two ways to publish an app version:
 
 ## 2. Check or create a plan
 
-Open **Plans** in the sidebar to see the available resource plans (`memory_mb`, `cpu_percent` as % of one core, `disk_mb`, and allowed apps). Setu seeds a **Default** plan (`512 MB` memory, `100%` of one core CPU, `5120 MB` disk, all apps allowed); you can select it directly or click **New plan** to customize resource caps and restrict allowed apps before creating sites. Plan limits override the defaults declared in a manifest's `[limits.default]`.
+Open **Plans** in the sidebar to see the available resource plans (`memory_mb` and `cpu_percent` as enforced caps — % of one core — plus a reported `disk_mb` budget and allowed apps; disk usage is measured and displayed, not enforced, so a site can exceed `disk_mb`). Setu seeds a **Default** plan (`512 MB` memory, `100%` of one core CPU, `5120 MB` disk, all apps allowed); you can select it directly or click **New plan** to customize limits and restrict allowed apps before creating sites. Plan limits override the defaults declared in a manifest's `[limits.default]`.
 
 ## 3. Launch a site
 
@@ -40,7 +40,7 @@ When provisioning succeeds, open the site page (`/sites/<id>`). Eight tabs organ
 - **Overview:** Shows status, clickable `https://<domain>` link (plus **Admin** link built from the manifest's `admin_path`), app version, server link, plan, owner email, database name (`site_<short>`), local port, the latest 1-minute resource sample, and a **Certificate** card (state, issuer, expiry, and **Retry now**).
 - **Logs:** Streams the site's systemd journal output verbatim with terminal ANSI escape sequences stripped (`0.1.6+`).
 - **Env:** Lists every environment variable for the site (`secret`, `once`, and `extra` badges).
-  - Secret values and `postgres_url` entries are always masked in the list (`••••••••`). Click **Reveal** and re-enter your operator password to decrypt and view a secret (each attempt is written to the audit log). This is how you retrieve an app's auto-generated initial admin password (`once = true`).
+  - Secret values and `postgres_url` entries are always masked in the list (`••••••••`). Click **Reveal** and re-enter your operator password to decrypt and view a secret (successful reveals and wrong-password attempts that reach verification are written to the audit log; rate-limited requests return `429` before auditing). This is how you retrieve an app's auto-generated initial admin password (`once = true`).
   - Non-secret `value`/`prompt` variables can be edited inline (triggers a site restart job).
   - Click **Add variable** (`0.1.4+`) to set extra environment variables not declared in the manifest (up to 64 per site, optionally marked secret; reserved system names such as `PATH`, `LD_*`, `SETU_*`, and `SYSTEMD_*` are refused).
 - **Access (`0.1.7+`):** Put an HTTP basic-auth login in front of the site, add extra hostnames (each one redirects to the site's domain or serves the site too, with a DNS pre-check per name), and turn **noindex** on or off. See [Domains and HTTPS](DOMAINS.md#extra-hostnames-noindex-and-basic-auth).

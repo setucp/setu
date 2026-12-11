@@ -21,7 +21,7 @@ Setu normalizes and validates every site domain:
 - **Changing a site's domain:** Phase 1 has no in-place domain edit. Because the Env API refuses changes to generated secrets (such as `VYASA_SECRET_KEY`), a newly provisioned site always uses fresh generated keys — this move **cannot preserve data encrypted under the old site's generated secrets** (if the app encrypts stored data with a generated key, export or re-encrypt it before moving, or keep the existing site and add the new domain as a `serve` extra hostname on its **Access** tab instead). Otherwise, to move a site to a new domain:
   1. Stop the old site (**Sites -> <old site> -> Danger -> Stop**) and verify that all writers are stopped before taking the final backup, and keep the old site stopped through cutover so no post-backup writes are lost (basic auth alone is not write quiescence: route updates are asynchronous and authenticated clients can still write, and the later `pre_delete` backup is not restored to the new site).
   2. Note any non-generated environment values (`value`, `prompt`, or extra variables) from **Sites -> <old site> -> Env** that you want to copy to the new site, since deleting the old site removes its environment.
-  3. Create a new site with the new domain, copy any non-generated environment variables to it, and restore the old site's backup using the manual cross-site restore procedure in [Operations](OPERATIONS.md#site-backups) (UI restore only restores backups belonging to the same site; you need `root` access on the new site's server with the old backup's `db.dump` and `dirs.tar.zst` present on that server). Verify the new site.
+  3. Create a new site with the new domain using the old site's app version (or a version known to accept its backup), copy any non-generated environment variables to it, and restore the old site's backup using the manual cross-site restore procedure in [Operations](OPERATIONS.md#site-backups) (UI restore only restores backups belonging to the same site; you need `root` access on the new site's server with the old backup's `db.dump` and `dirs.tar.zst` present on that server). Verify the new site.
   4. Delete the old site so the old domain becomes free, then add the old domain on the new site's **Access** tab as a `redirect` hostname (below) so old links keep working.
 
 ## Checking DNS before you create a site
@@ -58,14 +58,14 @@ Do **not** re-run `setu agent install` on an existing server to change TLS setti
 
 ```sh
 setu agent install-system --panel-host setu.example.com --upstream unix//run/setu/http.sock
-sudo -u setu setu setting set tls_internal false
+cd /etc/setu && sudo -u setu setu setting set tls_internal false
 ```
 
 ### Switch a control-plane box to Caddy's internal CA
 
 ```sh
 setu agent install-system --tls internal --panel-host setu.example.com --upstream unix//run/setu/http.sock
-sudo -u setu setu setting set tls_internal true
+cd /etc/setu && sudo -u setu setu setting set tls_internal true
 ```
 
 Every agent that connects to the panel over HTTPS through Caddy — including the panel server's own agent on a Unix-socket install, as well as agents on remote servers — must trust Caddy's internal CA once the panel switches.
@@ -86,7 +86,7 @@ If you rename the panel hostname (`setu.example.com` -> `panel.example.com`):
 
 1. Point the new hostname's DNS `A`/`AAAA` record at the control-plane server and confirm it resolves before switching, so ACME issuance works and clients and agents can reach the panel as soon as the old route is replaced.
 2. Check that no site uses the new name as its domain, as an extra hostname, or through an active automatic `www.` redirect (for example, if a site serves `example.com` with `www.` redirect enabled, `www.example.com` is already in use). The panel route comes first on the control-plane box, so it would take precedence over that site or its redirect.
-3. Run `setu agent install-system --panel-host panel.example.com --upstream unix//run/setu/http.sock` (adding `--tls internal` if applicable).
-4. Update `public_url = "https://panel.example.com"` in `/etc/setu/setu.toml` and run `systemctl restart setu`.
-5. On the control-plane box, update `host = "panel.example.com"` under `[panel]` in `/etc/setu/agent.toml` (so periodic Caddy reconciliation keeps the new `setu-panel` route) and, on a Unix-socket install where the local agent connects through Caddy, also update `control_plane = "https://panel.example.com"`; then run `systemctl restart setu-agent`.
+3. On the control-plane box, update `host = "panel.example.com"` under `[panel]` in `/etc/setu/agent.toml` (and `control_plane = "https://panel.example.com"` if the local agent connects through Caddy on a Unix-socket install) **before** switching the route, so the agent restart inside step 4 reconciles to the new hostname rather than putting the old one back.
+4. Run `setu agent install-system --panel-host panel.example.com --upstream unix//run/setu/http.sock` (adding `--tls internal` if applicable), which updates Caddy's `setu-panel` route and restarts `setu-agent`.
+5. Update `public_url = "https://panel.example.com"` in `/etc/setu/setu.toml` and run `systemctl restart setu`.
 6. On any remote servers joined to this panel, update `control_plane` in `/etc/setu/agent.toml` and restart `setu-agent`.

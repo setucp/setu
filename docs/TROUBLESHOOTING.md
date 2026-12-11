@@ -10,7 +10,7 @@ sudo setu agent doctor
 
 | Check | What it verifies | Typical fix |
 |---|---|---|
-| `helper` | `/opt/setu/setu` is a regular file owned `root:root`, mode `0755`, in a root-owned non-group/world-writable directory | Re-install binary with `chown root:root /opt/setu /opt/setu/setu && chmod 0755 /opt/setu/setu` |
+| `helper` | `/opt/setu/setu` is a regular file owned `root:root`, mode `0755`, in a root-owned non-group/world-writable directory | Re-install binary with `chown root:root /opt/setu /opt/setu/setu && chmod 0755 /opt/setu /opt/setu/setu` |
 | `sudoers` | `visudo -cf /etc/sudoers.d/setu` succeeds | Re-run `setu agent install-system` as root |
 | `site-template` | `/etc/systemd/system/setu-site@.service` exists | Re-run `setu agent install-system` as root |
 | `protected-hardlinks` | Kernel sysctl `fs.protected_hardlinks` equals `1` | Enable via `sysctl -w fs.protected_hardlinks=1` and persist in `/etc/sysctl.d/` |
@@ -22,8 +22,8 @@ sudo setu agent doctor
 | `postgres` | `sudo -n -u postgres psql -X -c 'select 1'` succeeds | Ensure `postgresql.service` is running |
 | `postgres-version` | Warns below PostgreSQL 17.6, 16.10, 15.14, 14.19 or 13.22 (CVE-2025-8714, CVE-2025-8715) | Install your distribution's PostgreSQL minor update |
 | `state-file` | `/var/lib/setu/state.json` parses cleanly | Check permissions (`setu:setu 0600`) or inspect JSON syntax |
-| `state-set-aside` | No `state.json.bad-*` beside it (warning only) | An unreadable `state.json` was moved aside at a start; inspect it, then remove it |
-| `server-token` | `/etc/setu/agent.toml` holds a non-empty `server_token` | Re-join using `Rotate token` and `setu agent join` |
+| `state-set-aside` | No `state.json.bad-*` beside it (warning only) | An unreadable `state.json` was moved aside and the agent started empty; repair and restore it per [Operations](OPERATIONS.md#an-unreadable-agent-state-file) before removing the `.bad-*` file |
+| `server-token` | `/etc/setu/agent.toml` holds a non-empty `server_token` | Re-join using `Rotate token` and `setu agent join`, then run `systemctl start setu-agent` if stopped and check `systemctl status setu-agent` |
 | `control-plane` | `GET <control_plane>/healthz` returns `2xx` | Check panel `setu.service`, DNS, TLS CA (`--ca` / `/etc/setu/ca.pem`), or firewall |
 
 ## Checking logs
@@ -32,7 +32,7 @@ sudo setu agent doctor
 - **Server agent:** `journalctl -u setu-agent -n 100 --no-pager`
 - **Caddy:** `journalctl -u caddy-api -n 100 --no-pager`
 - **A specific site:** Open **Sites -> <site> -> Logs**, or run `journalctl -u 'setu-site@<short>' -n 100 --no-pager` on the host.
-- **Failed provisioning/update jobs:** Open **Jobs -> <job>** to inspect step-by-step logs (every job resumes from its last completed step on retry or control-plane restart).
+- **Failed provisioning/update jobs:** Open **Jobs -> <job>** to inspect step-by-step logs. A job reclaimed after a control-plane restart resumes from its saved step cursor; **Retry from failed** creates a new `provision_site` job starting at `validate`.
 
 ## Common issues
 
@@ -81,7 +81,7 @@ No. Setu is built for self-contained native executables in Phase 1 and container
 No. In Phase 1, site backups (`/var/lib/setu/backups/<short>/`) and control-plane nightly dumps (`/var/lib/setu/backups/setu/`) stay on the local box. Schedule an external copy (`rsync`, `restic`, etc.) off the server, and include `/etc/setu/setu.toml` alongside control-plane dumps.
 
 **Can I move a running site from Server A to Server B?**  
-Live cross-server `move_site` and server `drain` are Phase 2 features. Today, create a new site on Server B and restore the backup manually as described in [Backups and operations](BACKUPS.md).
+Live cross-server `move_site` and server `drain` are Phase 2 features. Today, stop the old site and its writers before taking a final backup, keep them stopped through cutover, create a new site on Server B, and restore the backup manually as described in [Operations](OPERATIONS.md#site-backups).
 
 **Is there an API reference inside the panel?**  
 Authenticated operators can fetch the live OpenAPI JSON at `/api/v1/openapi.json` (or export it via `setu openapi --out openapi.json`); no Swagger UI is bundled.
