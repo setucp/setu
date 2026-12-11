@@ -146,8 +146,8 @@ matching the tag.
   `/var/lib/setu/downloads`. The sha256 check was already in place.
 - **Site roles can no longer connect to `template1` (S-L2, low).** The
   install's `REVOKE CONNECT ... FROM PUBLIC` script closed only the
-  `postgres` database; it now closes `template1` too, so a site role
-  reaches its own database and no other. `setu agent install` runs it on
+  `postgres` database; it now closes `template1` too. Other databases
+  that grant `CONNECT` to `PUBLIC` are not changed. `setu agent install` runs it on
   a new server; `install-system` does not, so on an existing server run
   it once: `sudo -u postgres psql -c 'REVOKE CONNECT ON DATABASE
   template1 FROM PUBLIC'`.
@@ -253,12 +253,14 @@ matching the tag.
   lock, the prune and the cleanup use that handle, so a symlink at
   `backups` or `backups/setu` is a recorded failure, not a path into
   another directory.
-- **Removing a site no longer fails on a deep directory tree, and never
-  leaves files under a freed uid (S-L15, low).** `site-remove` walked the
+- **Removing a site no longer fails on a deep directory tree, and does
+  not free the uid while the site's files remain (S-L15, low).** `site-remove` walked the
   site tree with one open directory per level, so a tree deeper than the
   file-descriptor limit failed with `EMFILE`; it now keeps at most 64
   open and removes the tree before the site user, so a failed removal
-  leaves a site that still owns its files and can be retried. A backup
+  leaves a site that still owns its files and can be retried. One case
+  is still open: if the sites directory itself cannot be opened, the user
+  is removed without walking the tree (a fix is planned for 0.1.11). A backup
   refuses a tree more than 256 levels deep and names the directory.
 
 ### Fixed
