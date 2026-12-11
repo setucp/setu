@@ -2,3 +2,4 @@ allowBuilds:
   esbuild: false
 overrides:
   "@typescript-eslint/typescript-estree>minimatch": ">=11.0.1"
+  "eslint>cross-spawn": "^7.1.1"

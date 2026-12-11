@@ -33,6 +33,17 @@ matching the tag.
 
 ### Security
 
+- **Security checks in CI.** Every pull request now runs an OSV scan of
+  `Cargo.lock` and `ui/pnpm-lock.yaml` (fails on High or Critical;
+  exceptions with a reason and expiry in `osv-scanner.toml`),
+  `pnpm audit --audit-level high` and CodeQL (JavaScript/TypeScript and
+  Actions). Every Action is pinned by commit SHA with read-only
+  permissions, and the release workflow no longer uses caches.
+  Dev tooling only: minimatch 11 and cross-spawn 7.1.2
+  (GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f) are
+  forced through pnpm overrides.
+  SECURITY.md lists what CI checks.
+
 - **Viewers no longer see operator emails or client IPs in the audit
   log (S-L5, low).** `GET /audit` is still open to viewers, but below
   owner a row has no `ip`, and operator, login and setup rows have no
