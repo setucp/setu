@@ -231,6 +231,8 @@ matching the tag.
 
 ### Fixed
 
+- **Helper `site-remove` no longer frees a site's uid when `units` or `sites` cannot be opened:** only a missing directory (`ENOENT`) is ignored; any other I/O or refusal error returns before removing the user.
+
 - **Sites run with two glibc malloc arenas** (`Environment=MALLOC_ARENA_MAX=2` in
   `setu-site@.service`). With glibc's default of eight arenas per core, a
   multi-threaded site keeps memory it has freed in per-thread arenas: a Vyasa

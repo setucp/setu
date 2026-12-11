@@ -61,10 +61,22 @@ pub fn open_root(root: &Path) -> Result<OwnedFd, HelperError> {
     .map_err(|e| HelperError::io(root.display(), e))
 }
 
+/// Open one child directory without following a symlink; `Ok(None)` when missing (`ENOENT`).
+pub fn open_dir_nofollow_opt(
+    dir: BorrowedFd<'_>,
+    name: &OsStr,
+) -> Result<Option<OwnedFd>, HelperError> {
+    check_name(name)?;
+    match openat(dir, name, DIR_FLAGS, Mode::empty()) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(Errno::ENOENT) => Ok(None),
+        Err(e) => Err(open_err(name, e)),
+    }
+}
+
 /// Open one child directory without following a symlink.
 pub fn open_dir_nofollow(dir: BorrowedFd<'_>, name: &OsStr) -> Result<OwnedFd, HelperError> {
-    check_name(name)?;
-    openat(dir, name, DIR_FLAGS, Mode::empty()).map_err(|e| open_err(name, e))
+    open_dir_nofollow_opt(dir, name)?.ok_or_else(|| open_err(name, Errno::ENOENT))
 }
 
 /// Walk `comps` from `root`, each step `O_NOFOLLOW|O_DIRECTORY`.
@@ -75,6 +87,23 @@ pub fn walk_nofollow(root: BorrowedFd<'_>, comps: &[&str]) -> Result<OwnedFd, He
         cur = open_dir_nofollow(cur.as_fd(), OsStr::new(c))?;
     }
     Ok(cur)
+}
+
+/// Walk `comps` from `root`, returning `Ok(None)` if any component is missing
+/// (`ENOENT`) and propagating every other error (such as `ELOOP` or `EACCES`).
+pub fn walk_nofollow_opt(
+    root: BorrowedFd<'_>,
+    comps: &[&str],
+) -> Result<Option<OwnedFd>, HelperError> {
+    let mut cur =
+        openat(root, ".", DIR_FLAGS, Mode::empty()).map_err(|e| HelperError::io(".", e))?;
+    for c in comps {
+        let Some(next) = open_dir_nofollow_opt(cur.as_fd(), OsStr::new(c))? else {
+            return Ok(None);
+        };
+        cur = next;
+    }
+    Ok(Some(cur))
 }
 
 /// Like [`walk_nofollow`] but creates missing components (mode 0755,
@@ -523,5 +552,36 @@ mod tests {
         let root = open_root(dir.path()).expect("root");
         remove_tree_at(root.as_fd(), OsStr::new("f")).expect("remove");
         assert!(!dir.path().join("f").exists());
+    }
+
+    #[test]
+    fn walk_nofollow_opt_distinguishes_missing_from_other_errors() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = open_root(dir.path()).expect("root");
+        assert!(walk_nofollow_opt(root.as_fd(), &["missing", "sub"])
+            .expect("missing")
+            .is_none());
+
+        std::fs::create_dir_all(dir.path().join("real/sub")).expect("mkdir");
+        assert!(walk_nofollow_opt(root.as_fd(), &["real", "sub"])
+            .expect("present")
+            .is_some());
+
+        std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("link"))
+            .expect("symlink");
+        let err = walk_nofollow_opt(root.as_fd(), &["link", "sub"]).expect_err("symlink");
+        assert!(matches!(err, HelperError::Refused(_)), "{err:?}");
+
+        if !nix::unistd::geteuid().is_root() {
+            let locked = dir.path().join("locked");
+            std::fs::create_dir_all(locked.join("sub")).expect("mkdir");
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("000");
+            let res = walk_nofollow_opt(root.as_fd(), &["locked", "sub"]);
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("755");
+            let err = res.expect_err("EACCES");
+            assert!(matches!(err, HelperError::Io(..)), "{err:?}");
+        }
     }
 }
