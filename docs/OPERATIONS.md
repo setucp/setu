@@ -84,7 +84,9 @@ you trust: stop the site; as
 revoke `CONNECT` on it from `PUBLIC`, and create the extension in it; then
 run the manual restore script below from the top (`backup`, `dirs`, `umask`,
 and `opts` setup included), skipping only the `DROP DATABASE`/`CREATE DATABASE`
-block so the extension stays.
+block so the extension stays and adding `--no-comments` to `pg_restore` so
+comments on the `postgres`-owned extension do not fail the site-role restore
+(re-apply any needed extension comment as `postgres` afterwards).
 
 
 ```sh
@@ -149,8 +151,9 @@ if [ "$rc" -eq 0 ]; then
 fi
 
 # Always clean up the password file and throwaway role, whether or not pg_restore succeeded.
-rm -f "$pf"; unset pw
 drop_rc=0
+rm -f "$pf" || drop_rc=$?
+unset pw
 sudo -u postgres psql -X -q -v ON_ERROR_STOP=1 -d "dbname=postgres options='$opts'" <<'SQL' || drop_rc=$?
 SET search_path = pg_catalog, pg_temp; SET ROLE NONE;
 SELECT format('ALTER ROLE %I NOLOGIN PASSWORD NULL', 'setu_restore_NEW')
