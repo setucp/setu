@@ -82,8 +82,9 @@ also the automatic one after a failed update. The way out, with a dump
 you trust: stop the site; as
 `postgres`, drop `site_<short>`, create it again owned by `site_<short>`,
 revoke `CONNECT` on it from `PUBLIC`, and create the extension in it; then
-run the manual restore below from the throwaway-role step onward (skipping
-the `DROP DATABASE`/`CREATE DATABASE` step so the extension stays).
+run the manual restore script below from the top (`backup`, `dirs`, `umask`,
+and `opts` setup included), skipping only the `DROP DATABASE`/`CREATE DATABASE`
+block so the extension stays.
 
 
 ```sh
@@ -166,7 +167,9 @@ SELECT format('DROP OWNED BY %I', 'setu_restore_NEW')
 DROP ROLE IF EXISTS setu_restore_NEW;
 SQL
 # Stop if the database restore or role cleanup failed; do not touch dirs or start the site.
-[ "$rc" -eq 0 ] && [ "$drop_rc" -eq 0 ]
+if [ "$rc" -ne 0 ] || [ "$drop_rc" -ne 0 ]; then
+  exit 1
+fi
 
 # Stage and replace each backed-up directory instead of overlaying data/
 # (otherwise files created by the fresh site stay behind). Staging beside data/
