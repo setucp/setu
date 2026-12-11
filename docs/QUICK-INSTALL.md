@@ -68,6 +68,8 @@ Open the printed URL (`https://setu.example.com/setup`) in your browser. If you 
 SETU_JOIN_TOKEN=setu_join_... setu agent install --control-plane https://setu.example.com --panel-host setu.example.com
 ```
 
+If you installed with `--tls internal`, the wizard's command also carries `--tls internal --ca /var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt`, so that this box's Caddy keeps the internal issuer and the agent trusts it. Run the command exactly as the wizard shows it.
+
 If you omit `SETU_JOIN_TOKEN`, `setu agent install` prompts for the token on stdin. Within a few seconds, the server sends a heartbeat and the **Done** step confirms your server is **online**.
 
 ![The Servers list showing the local control-plane box online with load, memory, and disk telemetry](images/img-dashboard-servers-online.png)
@@ -109,11 +111,17 @@ If you provision PostgreSQL, systemd, and Caddy yourself:
 
 ## Uninstalling
 
-Stop and disable services, then remove Setu's binaries, state, and Postgres role as `root`:
+First delete every site in the panel (**Sites -> <site> -> Danger -> Delete site**): that stops its service and removes its route, database, role, user and files. Site services run on their own, so removing Setu's files under a running site leaves it running. Then, as `root` on each server:
 
 ```sh
-systemctl disable --now setu setu-agent
+systemctl disable --now setu setu-agent setu-nftables caddy-api
+nft delete table inet setu
+rm -f /etc/systemd/system/setu.service /etc/systemd/system/setu-agent.service \
+  /etc/systemd/system/setu-site@.service /etc/systemd/system/setu-nftables.service \
+  /etc/sudoers.d/setu
+rm -rf /etc/systemd/system/caddy-api.service.d/10-setu.conf /etc/caddy/setu.json
+systemctl daemon-reload
 rm -rf /opt/setu /usr/local/bin/setu /etc/setu /var/lib/setu /srv/setu
 ```
 
-Remove the `setu` PostgreSQL database and role, plus the `setu` Unix user and per-site `setu-site-*` users if no longer needed.
+`/var/lib/setu` holds the backups: copy off any you want to keep first. Remove the `setu` PostgreSQL database and role, plus the `setu` Unix user, if no longer needed.

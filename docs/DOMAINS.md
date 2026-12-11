@@ -18,7 +18,7 @@ Setu normalizes and validates every site domain:
 - **Bare hostname only:** No `https://` scheme, no `:port`, no `/path`, no whitespace, no IP address, and no wildcards (`*.example.com` is rejected).
 - **At least two labels:** Single-word hostnames such as `localhost` are rejected; IDNA internationalized domains are normalized to lowercase Punycode ASCII (up to 253 characters).
 - **Unique & non-reserved:** A domain already used by another site returns `409 Conflict` (`domain already in use`). Domains matching the panel hostname (`public_url`), any joined server's hostname, `localhost`, `*.localhost`, or `localhost.localdomain` are refused so a hosted site cannot shadow the panel.
-- **Changing a site's domain:** Phase 1 does not expose an in-place domain edit for an existing site. To keep an old name working, add it as a `redirect` hostname on the **Access** tab (below). To move to a different domain, back up the site, create a new site with the desired domain, and restore the backup manually (see [Backups and operations](BACKUPS.md)).
+- **Changing a site's domain:** Phase 1 has no in-place domain edit. To move a site to a new domain: back up the site, create a new site with the new domain, and restore the backup into it (see [Backups and operations](BACKUPS.md)). Check the new site, then delete the old one (it takes a `pre_delete` backup first). Only then is the old domain free: add it on the new site's **Access** tab as a `redirect` hostname (below) so old links keep working.
 
 ## Checking DNS before you create a site
 
@@ -64,6 +64,8 @@ setu agent install-system --tls internal --panel-host setu.example.com --upstrea
 sudo -u setu setu setting set tls_internal true
 ```
 
+Agents on other servers that joined while the panel had a public certificate do not trust the internal CA, and they stop reaching the panel once it switches. Before the switch, copy the panel box's `root.crt` (path above) to each of them as `/etc/setu/ca.pem` (`0644`), set `ca = "/etc/setu/ca.pem"` in `/etc/setu/agent.toml` and run `systemctl restart setu-agent`.
+
 On standalone agent servers (not hosting the panel), omit `--panel-host` and `--upstream`:
 
 ```sh
@@ -75,7 +77,8 @@ setu agent install-system --tls internal
 
 If you rename the panel hostname (`setu.example.com` -> `panel.example.com`):
 
-1. Run `setu agent install-system --panel-host panel.example.com --upstream unix//run/setu/http.sock` (adding `--tls internal` if applicable).
-2. Update `public_url = "https://panel.example.com"` in `/etc/setu/setu.toml` and run `systemctl restart setu`.
-3. Update `host = "panel.example.com"` under `[panel]` in `/etc/setu/agent.toml` and run `systemctl restart setu-agent` so periodic Caddy reconciliation keeps the new `setu-panel` route.
-4. On any remote servers joined to this panel, update `control_plane` in `/etc/setu/agent.toml` and restart `setu-agent`.
+1. Check that no site uses the new name as its domain or as an extra hostname. The panel route comes first on the control-plane box, so it would hide that site.
+2. Run `setu agent install-system --panel-host panel.example.com --upstream unix//run/setu/http.sock` (adding `--tls internal` if applicable).
+3. Update `public_url = "https://panel.example.com"` in `/etc/setu/setu.toml` and run `systemctl restart setu`.
+4. Update `host = "panel.example.com"` under `[panel]` in `/etc/setu/agent.toml` and run `systemctl restart setu-agent` so periodic Caddy reconciliation keeps the new `setu-panel` route.
+5. On any remote servers joined to this panel, update `control_plane` in `/etc/setu/agent.toml` and restart `setu-agent`.

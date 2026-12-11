@@ -24,7 +24,7 @@ Go to **Sites** and click **New site** (`/sites/new`). Fill out the numbered ste
 ![The New site wizard selecting app, version, plan, target domain, owner email, and prompt variables beside the live summary](images/img-dashboard-new-site.png)
 
 1. **App & Version:** Pick your app (only apps/versions compatible with at least one online server's architecture can run there) and select the version.
-2. **Plan:** Pick a resource plan. Setu automatically selects an eligible online, non-cordoned server with enough capacity for the plan.
+2. **Plan and server:** Pick a resource plan. Leave **Server** on **Automatic (most free memory)** and Setu picks an online, non-cordoned server with room for the plan, or pick one. Automatic placement does not check the app's architecture yet: if your servers mix `x86_64` and `aarch64` and the app has a binary for only one of them, pick a matching server, or provisioning fails at `validate`.
 3. **Site name & Domain:** Give the site a name and bare hostname (for example `blog.example.com`; see [Domains and HTTPS](DOMAINS.md) for validation rules and DNS requirements).
 4. **Owner email:** Passed to manifests that use `{ from = "owner_email" }` (for example, to seed an app's initial admin account).
 5. **Configuration prompts (if any):** If the manifest defines `{ prompt = "..." }` env variables, fill them in when prompted.
@@ -47,7 +47,7 @@ When provisioning succeeds, open the site page (`/sites/<id>`). Eight tabs organ
 - **Backups:** Take a manual backup, restore any completed backup, or configure a scheduled reset point (`0.1.4+`).
 - **Updates:** See newer published versions, apply updates (with automatic rollback on failed health check), and review the last update outcome.
 - **Limits:** Compare plan limits against current memory, cumulative CPU seconds, and disk usage.
-- **Danger:** **Start**, **Stop**, **Restart**, **Retry from failed** (when a job stops at a failed step), and **Delete site** (requires typing the site name and takes a `pre_delete` backup first).
+- **Danger:** **Start**, **Stop**, **Restart**, **Retry from failed** (when a job stops at a failed step), and **Delete site** (requires typing the site name and takes a `pre_delete` backup first; if that backup fails, the delete stops and the site is untouched). A site in the `failed` state is the exception: its delete goes on without the backup, since it may never have had a database or files. If a failed site's data matters, take a backup with **Backups -> Back up now** and check that it completed before you delete it.
 
 ![The site Env tab showing masked secret values, the Reveal password modal trigger, and the Add variable form](images/img-dashboard-site-env.png)
 
@@ -56,5 +56,5 @@ When provisioning succeeds, open the site page (`/sites/<id>`). Eight tabs organ
 To join another machine to the same control plane:
 
 1. Open **Servers -> Add server** and copy the `setu agent install ...` command and separate one-time join token (`setu_join_...`, valid for 1 hour).
-2. On the new machine (running a supported Ubuntu or Debian OS with ports `80` and `443` available), install the `setu` binary (from the release archive to `/opt/setu/setu` and `/usr/local/bin/setu`) and run the join command as `root` with `SETU_JOIN_TOKEN=<token>`.
+2. On the new machine (running a supported Ubuntu or Debian OS with ports `80` and `443` available), install the `setu` binary (from the release archive to `/opt/setu/setu` and `/usr/local/bin/setu`) and run the join command as `root` with `SETU_JOIN_TOKEN=<token>`. If the panel uses `--tls internal`, the command does not carry the CA: copy the panel box's `root.crt` (see [Domains and HTTPS](DOMAINS.md)) to the new machine and add `--ca /path/to/root.crt`, plus `--tls internal` if this server's sites should get internal certificates too.
 3. Open a server's detail page (`/servers/<id>`) to view telemetry, placed sites, **Cordon** (stops new site placement while keeping existing sites running), or **Rotate token** (`owner` only). A server can only be deleted once it hosts zero sites.

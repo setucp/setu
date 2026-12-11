@@ -43,7 +43,7 @@ sudo setu agent doctor
 
 ### Join token failed or connection dropped mid-join
 
-Join tokens (`setu_join_...`) expire after **1 hour** and are single-use. If `setu agent install` failed to receive the HTTP response due to a transient network glitch, running the same command again within **60 seconds** returns the same server token safely; after that (or on expiry), delete the pending server (or use **Rotate token** for an existing server) to issue a fresh join token.
+Join tokens (`setu_join_...`) expire after **1 hour** and are single-use. If `setu agent install` gets no HTTP response (a network glitch), it retries once by itself with the same request, which the control plane accepts within **60 seconds**. Running the command again is a new join attempt, and it is refused if the first one went through. So after a failed install: if the server is still `pending` under **Servers**, delete it and add it again for a fresh token; if it already shows as joined, use **Rotate token** and run `setu agent join` with the new token.
 
 ### Provisioning failed at a step
 

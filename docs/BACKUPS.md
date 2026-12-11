@@ -48,53 +48,7 @@ Site backups are stored on the server hosting that site at `/var/lib/setu/backup
 
 - **Same existing site:** Open **Sites -> <site> -> Backups -> Restore**. Setu takes a safety `pre_restore` backup, stops the site, drops and restores its Postgres database, swaps its data directories, restarts it, and verifies `/health`.
 - **Scheduled resets (`0.1.4+`):** Useful for public demos or sandboxes. Click **Use as reset point** on any completed backup and pick an interval (`every 15 minutes`, `every 30 minutes`, `hourly`, `every 6 hours`, `daily`, or `weekly`). Scheduled resets skip taking a `pre_restore` backup and lock the pinned backup against pruning or accidental deletion until cleared.
-- **Deleted site (manual restore into a new site):** Backups of deleted sites remain listed and deletable under the global backups API (`GET /api/v1/backups`). To restore one into a freshly provisioned site (`NEW` short id) of the same app on the target server:
-
-```sh
-# on the server, after provisioning a new site of the same app (short id NEW)
-systemctl stop setu-site@NEW
-# Never pg_restore a site's dump as postgres: it is site code (S-H1). Log in
-# as a throwaway member of the site role instead, made exactly as the agent
-# makes it. The password never reaches a command line (sudo logs commands,
-# and every local user reads /proc/<pid>/cmdline): psql reads it on stdin,
-# pg_restore from a 0600 password file.
-umask 077
-pw=$(openssl rand -hex 24)
-# Every superuser session starts like the agent's: the timeouts are off from
-# the connection's start (startup options outrank what a site set on its
-# database; transaction_timeout exists from Postgres 17), names resolve in
-# the system catalog, and the role a site set is reset.
-opts='-c statement_timeout=0 -c lock_timeout=0 -c idle_session_timeout=0 -c idle_in_transaction_session_timeout=0'
-[ "$(sudo -u postgres psql -X -At -c 'SHOW server_version_num')" -ge 170000 ] &&
-  opts="$opts -c transaction_timeout=0"
-sudo -u postgres psql -X -q -v ON_ERROR_STOP=1 -d "dbname=postgres options='$opts'" <<SQL
-SET search_path = pg_catalog, pg_temp; SET ROLE NONE;
-\set pw '$pw'
-CREATE ROLE setu_restore_NEW LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
-  CONNECTION LIMIT 1 PASSWORD :'pw';
-SELECT format('ALTER ROLE %I VALID UNTIL %L', 'setu_restore_NEW', now() + interval '1 day') \gexec
-GRANT site_NEW TO setu_restore_NEW;
-SQL
-pf=$(mktemp)
-printf '127.0.0.1:5432:site_NEW:setu_restore_NEW:%s\n' "$pw" > "$pf"
-PGPASSFILE=$pf pg_restore -h 127.0.0.1 -U setu_restore_NEW --clean --if-exists \
-  --no-owner --no-privileges --role=site_NEW -d site_NEW \
-  < /var/lib/setu/backups/OLD/<backup_id>/db.dump
-# Run the rest whether or not pg_restore succeeded: the role goes.
-rm -f "$pf"; unset pw
-sudo -u postgres psql -X -q -c 'ALTER ROLE setu_restore_NEW NOLOGIN PASSWORD NULL'
-sudo -u postgres psql -X -q -v ON_ERROR_STOP=1 -d "dbname=site_NEW options='$opts'" \
-  -c 'SET search_path = pg_catalog, pg_temp; SET ROLE NONE' \
-  -c 'SET default_transaction_read_only = off' \
-  -c 'REASSIGN OWNED BY setu_restore_NEW TO site_NEW' \
-  -c 'DROP OWNED BY setu_restore_NEW' -c 'DROP ROLE setu_restore_NEW'
-# dirs: unpack into /srv/setu/sites/NEW/data/ and give them to the site user
-zstd -dc /var/lib/setu/backups/OLD/<backup_id>/dirs.tar.zst | tar -x -C /srv/setu/sites/NEW/data
-chown -R setu-site-NEW:setu-site-NEW /srv/setu/sites/NEW/data
-systemctl start setu-site@NEW
-```
-
-A dump with an object only a superuser can create (an extension that is not trusted, an event trigger, a subscription) does not restore this way; [Operations](OPERATIONS.md#site-backups) has the way out.
+- **Deleted site (manual restore into a new site):** Backups of deleted sites stay listed, and deletable, under the global backups API (`GET /api/v1/backups`). Restoring one into a freshly provisioned site of the same app is a manual procedure on the server. Follow [Operations: Site backups](OPERATIONS.md#site-backups) step by step: it never runs the site's dump as the Postgres superuser, and it says what to do when a dump holds an object only a superuser can create.
 
 Note that a newly provisioned site generates fresh secrets (such as app session/encryption keys), so any application data encrypted with the deleted site's key cannot be decrypted with the new key.
 
@@ -147,13 +101,7 @@ SETU_JOIN_TOKEN=setu_join_... setu agent join
 
 ### Rebuilding a lost server
 
-This procedure is not covered by the automated tests. Because Phase 1 has no live site-move feature, recovering a dead managed server requires your off-box copies of `/var/lib/setu/backups/`:
-
-1. Provision a fresh supported Linux host and copy `/opt/setu/setu` (`root:root`, `0755`) onto it.
-2. Restore `/var/lib/setu/backups/` (`setu:setu`, `0750`).
-3. Create a temporary pending server in **Servers -> Add server**, run `setu agent install --control-plane <url>` on the replacement box, then stop `setu-agent`.
-4. Edit `/etc/setu/agent.toml` to replace `server_id` with the **old** server's ID, click **Rotate token** on the old server in the UI, run `setu agent join` with the rotated token, and delete the unused temporary server entry.
-5. In the control-plane database, mark each site on that server as `failed` (`UPDATE sites SET status = 'failed', failed_step = 'validate' WHERE id = '<site_id>';`), click **Retry from failed** on each site's **Danger** tab (recreates users, units, DBs, and env with existing ports/secrets), and restore each site's latest backup from its **Backups** tab.
+Phase 1 has no live site move, and backups live on the server itself, so a lost managed server is recovered only from your off-box copies of `/var/lib/setu/backups/`. The procedure reuses the old server's entry, so its sites keep their ids, ports and secrets. It is not covered by the automated tests. Follow [Operations: Rebuilding a server](OPERATIONS.md#rebuilding-a-server).
 
 ## Managing operators & settings
 
