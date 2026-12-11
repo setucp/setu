@@ -1,0 +1,60 @@
+# Your first site
+
+Once your control plane is installed and at least one server shows **online**, launching an application takes three steps: add an app manifest, check your resource plans, and run the **New site** wizard.
+
+## 1. Add an app to the catalogue
+
+Open **Apps** in the sidebar and click **Add app**.
+
+![The Add app dialog offering Paste TOML with inline validation and From URL tabs](images/img-dashboard-apps-add.png)
+
+You have two ways to publish an app version:
+
+- **Paste TOML:** Paste the full TOML manifest (see [App manifests](MANIFEST.md)), click **Validate** to verify every key and rule inline, then click **Publish**.
+- **From URL:** Paste an HTTPS URL to a `manifest.toml` file and click **Publish**. Setu fetches and validates it immediately, and checks that URL automatically every 6 hours for newer versions (without auto-updating existing sites). You can trigger **Check now** or click **Stop following** on the app card at any time.
+
+## 2. Check or create a plan
+
+Open **Plans** in the sidebar to see the available resource plans (`memory_mb`, `cpu_percent` as % of one core, `disk_mb`, and allowed apps). Setu seeds a **Default** plan (`512 MB` memory, `100%` of one core CPU, `5120 MB` disk, all apps allowed); you can select it directly or click **New plan** to customize resource caps and restrict allowed apps before creating sites. Plan limits override the defaults declared in a manifest's `[limits.default]`.
+
+## 3. Launch a site
+
+Go to **Sites** and click **New site** (`/sites/new`). Fill out the numbered steps while watching the live summary card on the right:
+
+![The New site wizard selecting app, version, plan, target domain, owner email, and prompt variables beside the live summary](images/img-dashboard-new-site.png)
+
+1. **App & Version:** Pick your app (only apps/versions compatible with at least one online server's architecture can run there) and select the version.
+2. **Plan:** Pick a resource plan. Setu automatically selects an eligible online, non-cordoned server with enough capacity for the plan.
+3. **Site name & Domain:** Give the site a name and bare hostname (for example `blog.example.com`; see [Domains and HTTPS](DOMAINS.md) for validation rules and DNS requirements).
+4. **Owner email:** Passed to manifests that use `{ from = "owner_email" }` (for example, to seed an app's initial admin account).
+5. **Configuration prompts (if any):** If the manifest defines `{ prompt = "..." }` env variables, fill them in when prompted.
+
+Click **Create site**. Setu creates the site row, allocates a loopback port (`20000`–`29999`), creates sealed credentials in one transaction, starts a 12-step provisioning job, and redirects you to **Jobs** so you can watch live step logs.
+
+## 4. Inspect your running site
+
+When provisioning succeeds, open the site page (`/sites/<id>`). Eight tabs organize everything for that site:
+
+![The site Overview tab showing running status, HTTPS URL, Admin link, database name, loopback port, and 1-minute usage stats](images/img-dashboard-site-overview.png)
+
+- **Overview:** Shows status, clickable `https://<domain>` link (plus **Admin** link built from the manifest's `admin_path`), app version, server link, plan, owner email, database name (`site_<short>`), local port, the latest 1-minute resource sample, and a **Certificate** card (state, issuer, expiry, and **Retry now**).
+- **Logs:** Streams the site's systemd journal output verbatim with terminal ANSI escape sequences stripped (`0.1.6+`).
+- **Env:** Lists every environment variable for the site (`secret`, `once`, and `extra` badges).
+  - Secret values and `postgres_url` entries are always masked in the list (`••••••••`). Click **Reveal** and re-enter your operator password to decrypt and view a secret (each attempt is written to the audit log). This is how you retrieve an app's auto-generated initial admin password (`once = true`).
+  - Non-secret `value`/`prompt` variables can be edited inline (triggers a site restart job).
+  - Click **Add variable** (`0.1.4+`) to set extra environment variables not declared in the manifest (up to 64 per site, optionally marked secret; reserved system names such as `PATH`, `LD_*`, `SETU_*`, and `SYSTEMD_*` are refused).
+- **Access (`0.1.7+`):** Put an HTTP basic-auth login in front of the site, add extra hostnames (each one redirects to the site's domain or serves the site too, with a DNS pre-check per name), and turn **noindex** on or off. See [Domains and HTTPS](DOMAINS.md#extra-hostnames-noindex-and-basic-auth).
+- **Backups:** Take a manual backup, restore any completed backup, or configure a scheduled reset point (`0.1.4+`).
+- **Updates:** See newer published versions, apply updates (with automatic rollback on failed health check), and review the last update outcome.
+- **Limits:** Compare plan limits against current memory, cumulative CPU seconds, and disk usage.
+- **Danger:** **Start**, **Stop**, **Restart**, **Retry from failed** (when a job stops at a failed step), and **Delete site** (requires typing the site name and takes a `pre_delete` backup first).
+
+![The site Env tab showing masked secret values, the Reveal password modal trigger, and the Add variable form](images/img-dashboard-site-env.png)
+
+## Adding more servers later
+
+To join another machine to the same control plane:
+
+1. Open **Servers -> Add server** and copy the `setu agent install ...` command and separate one-time join token (`setu_join_...`, valid for 1 hour).
+2. On the new machine (running a supported Ubuntu or Debian OS with ports `80` and `443` available), install the `setu` binary (from the release archive to `/opt/setu/setu` and `/usr/local/bin/setu`) and run the join command as `root` with `SETU_JOIN_TOKEN=<token>`.
+3. Open a server's detail page (`/servers/<id>`) to view telemetry, placed sites, **Cordon** (stops new site placement while keeping existing sites running), or **Rotate token** (`owner` only). A server can only be deleted once it hosts zero sites.

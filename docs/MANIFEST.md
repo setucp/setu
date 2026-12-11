@@ -39,7 +39,7 @@ holding `ok` or the one expected error line). `POST
 | `[update] strategy` | yes | `"replace"`, the only strategy; `"command"` is refused as not supported in this version |
 
 Targets: declare at least one of `x86_64-linux` and `aarch64-linux`; a site is only placed on a server whose architecture the manifest covers.
-(Setu ships no aarch64 build until phase 2). Archives may not contain
+Archives may not contain
 symlinks, hard links, devices, absolute names, `..` or
 setuid/setgid/sticky bits: the helper refuses the whole install.
 

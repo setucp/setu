@@ -1,14 +1,32 @@
 {
   "README": "Overview",
-  "INSTALL": "Installing",
-  "OPERATIONS": "Operations",
+  "QUICK-INSTALL": "Quick install",
+  "FIRST-SITE": "Your first site",
+  "DOMAINS": "Domains and HTTPS",
+  "BACKUPS": "Backups and operations",
+  "UPGRADING": "Upgrading",
+  "TROUBLESHOOTING": "Troubleshooting and FAQ",
+  "INSTALL": "Installing (reference)",
+  "OPERATIONS": "Operations (reference)",
   "MANIFEST": "App manifests",
   "AGENT": "Agents",
   "TRUST": "Trust model",
   "SECURITY": "Security model",
   "ROADMAP": "Roadmap",
-  "E2E": {"title": "End-to-end test", "hidden": true},
-  "RELEASING": {"title": "Releasing", "hidden": true},
-  "specs": {"title": "Design specs", "hidden": true},
-  "brand": {"title": "Brand", "hidden": true}
+  "E2E": {
+    "title": "End-to-end test",
+    "hidden": true
+  },
+  "RELEASING": {
+    "title": "Releasing",
+    "hidden": true
+  },
+  "specs": {
+    "title": "Design specs",
+    "hidden": true
+  },
+  "brand": {
+    "title": "Brand",
+    "hidden": true
+  }
 }

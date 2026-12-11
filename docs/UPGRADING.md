@@ -1,0 +1,60 @@
+# Upgrading
+
+Upgrading **Setu itself** (the `setu` binary and database schema) and upgrading **your hosted apps** are two separate operations.
+
+## 1. Upgrading Setu (`setu upgrade`)
+
+Upgrade the **control-plane server first**, then each managed server running `setu-agent`.
+
+As `root` on each server (`0.1.5+`):
+
+```sh
+setu upgrade                    # upgrade to the latest release
+setu upgrade --version 0.1.9    # upgrade to a specific version
+```
+
+### What `setu upgrade` does
+
+1. Resolves the target version (`--version`, or the latest release from `setucp/setu`). If already on that version, it exits cleanly.
+2. Downloads `setu-<version>-<target>.tar.gz` and `SHA256SUMS` from GitHub releases, verifies the SHA-256 digest, extracts `setu`, and checks that the extracted binary reports the requested version.
+3. On a control-plane machine (`setu.service` enabled), automatically takes a control-plane database backup into `/var/lib/setu/backups/setu/` first and aborts if the backup fails.
+4. Atomically replaces `/opt/setu/setu`.
+5. Restarts `setu.service` (running forward-only database migrations on startup) and restarts `setu-agent.service` when enabled.
+6. On the control plane, waits up to 90 seconds for `/healthz` to return `200`.
+
+Because database migrations are **forward-only**, `setu upgrade` refuses older versions unless you pass `--allow-downgrade` (only safe if the database has never run a newer version's migrations).
+
+### Upgrading via `install.sh` (or from `0.1.0`–`0.1.4`)
+
+Before `0.1.5`, or whenever you want `install.sh` to handle package checks too, re-run `install.sh` as `root` with `--version <new>` and the same `--panel-host` / `--tls internal` flags as your original install. Take a manual control-plane backup first:
+
+```sh
+sudo -u setu setu backup --out /var/lib/setu/setu-$(date +%F).dump
+bash install.sh --panel-host setu.example.com --version 0.1.9
+```
+
+`install.sh` keeps `/etc/setu/setu.toml`, verifies the archive checksum, replaces `/opt/setu/setu`, and restarts `setu.service` (and `setu-agent.service` if present).
+
+## 2. Updating hosted apps
+
+Apps are never upgraded without your approval. You control both how new app versions enter your catalogue and when individual sites roll forward.
+
+### Publishing new versions to the catalogue
+
+- **Followed URLs (`0.1.5+`):** When an app was published **From URL**, Setu re-checks that URL every 6 hours and publishes any new semver version found (existing published versions are never overwritten automatically; re-publish manually to replace an existing version). On **Apps**, click **Check now** to poll immediately or **Stop following** to disable automatic checks.
+- **Manual paste/URL:** Click **Apps -> Add app** and paste or submit the new version's TOML manifest.
+
+### Rolling out an update to a site (with automatic rollback)
+
+![The site Updates tab listing the currently running version, newer catalogue versions with Update buttons, and latest update job result](images/img-dashboard-site-updates.png)
+
+1. Open **Sites -> <site> -> Updates**.
+2. Click **Update to <version>** beside a newer published version.
+3. If the new manifest introduces new `{ prompt = "..." }` env variables, fill them in when prompted.
+4. Click confirm to start the update job. Setu automatically:
+   - Takes a `pre_update` backup (both database and backed-up `dirs`).
+   - Downloads and verifies the new binary (`sha256`).
+   - Stops the site, updates `env` and systemd drop-in, swaps `bin/current` to the new version, and starts the site.
+   - Polls `health` on `127.0.0.1:<port>` for up to `startup_grace_s` seconds.
+
+If the new version fails its health check (or crashes before reporting healthy), Setu **automatically rolls back**: restores the `pre_update` database and directories, restores the previous `env` and systemd drop-in, switches `bin/current` back to the prior version, and starts the old release cleanly. The site returns to `running` on the old version, while the job records `failed` with rollback details in **Jobs**.
