@@ -14,8 +14,10 @@ note in the changelog; reporters are credited unless they ask not to be.
 
 Every pull request runs `cargo deny` (advisories, licences, sources), an
 OSV scan of `Cargo.lock` and `ui/pnpm-lock.yaml` that fails on a new
-High or Critical finding, `pnpm audit` for the admin UI, and CodeQL for
-the TypeScript/JavaScript and workflow files. Every GitHub Action is
+High or Critical finding, and `pnpm audit` for the admin UI. CodeQL
+scans the TypeScript/JavaScript and workflow files once the pull request
+is ready for review (a draft skips it), on every push to `main` and
+weekly. Every GitHub Action is
 pinned by full commit SHA. An accepted exception is written down with
 its reason and an expiry date in `deny.toml` or `osv-scanner.toml`.
 On that date a maintainer renews or drops it by hand: cargo-deny has no
