@@ -38,7 +38,7 @@ use super::setup::{LocalServerRequest, LocalServerResponse, SetupRequest, SetupS
 use super::sites::{
     CreateSiteRequest, CreateSiteResponse, EnvEntryOut, EnvGetOut, EnvPutRequest, JobOut,
     JobResponse, RevealOut, RevealRequest, SiteDetailOut, SiteJobResponse, SiteListItemOut,
-    SiteListOut, SiteMetricOut, SiteOut, UpdateSiteRequest,
+    SiteListOut, SiteMetricOut, SiteOomOut, SiteOut, UpdateSiteRequest,
 };
 use super::www_redirect::{WwwRedirectRequest, WwwRedirectResponse};
 use super::{ErrorBody, ErrorDetail, HealthOut, ReadyOut};
@@ -177,6 +177,7 @@ use super::{ErrorBody, ErrorDetail, HealthOut, ReadyOut};
         PromptListOut,
         SiteDetailOut,
         SiteMetricOut,
+        SiteOomOut,
         JobOut,
         JobResponse,
         RevealRequest,
@@ -227,6 +228,7 @@ use super::{ErrorBody, ErrorDetail, HealthOut, ReadyOut};
         setu_proto::Heartbeat,
         setu_proto::SiteSpec,
         setu_proto::SiteMetric,
+        setu_proto::OomKill,
         setu_proto::UnitState,
         setu_proto::EnvVar,
         setu_proto::Limits,

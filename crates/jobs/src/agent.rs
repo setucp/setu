@@ -189,6 +189,8 @@ pub mod testing {
         write_envs: Vec<Vec<EnvVar>>,
         switch_versions: Vec<String>,
         log_lines: Vec<String>,
+        /// The raw log-page answer, in place of the pages from `log_lines`.
+        log_output: Option<serde_json::Value>,
         cert: setu_proto::CertOutput,
     }
 
@@ -363,6 +365,12 @@ pub mod testing {
             self.lock().log_lines = lines;
         }
 
+        /// Every later `FetchLogs` and `FetchSystemLogs` answers `ok` with
+        /// exactly this output.
+        pub fn set_log_output(&self, output: serde_json::Value) {
+            self.lock().log_output = Some(output);
+        }
+
         /// Record the call; the scripted reply plus how long to wait.
         fn script(&self, cmd: &Command) -> (Result<CommandResult, AgentError>, Option<Duration>) {
             let mut inner = self.lock();
@@ -407,6 +415,11 @@ pub mod testing {
                 }
                 Command::Backup { .. } => serde_json::json!({"size_bytes": 4096}),
                 // Cursor `fake-<n>`: the lines after the first n.
+                Command::FetchLogs { .. } | Command::FetchSystemLogs { .. }
+                    if inner.log_output.is_some() =>
+                {
+                    inner.log_output.clone().unwrap_or_default()
+                }
                 Command::FetchLogs { cursor, lines, .. }
                 | Command::FetchSystemLogs { cursor, lines, .. } => {
                     let from = cursor

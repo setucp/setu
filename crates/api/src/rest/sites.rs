@@ -217,6 +217,19 @@ pub struct SiteDetailOut {
     pub admin_url: Option<String>,
     /// The limits the site runs with (plan values, overrides on top).
     pub limits: super::limits::LimitsOut,
+    /// The site's OOM kills in the last 24 hours, `null` when none.
+    pub oom: Option<SiteOomOut>,
+}
+
+/// A site killed by the kernel OOM killer at its memory limit.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct SiteOomOut {
+    /// The newest kill.
+    pub last_at: chrono::DateTime<chrono::Utc>,
+    /// The memory peak of that run, when systemd logged it.
+    pub memory_peak_bytes: Option<i64>,
+    /// Kills in the last 24 hours.
+    pub count_24h: i64,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -726,12 +739,23 @@ pub async fn get(
         Err(e) if e.code == ErrorCode::NotFound => None,
         Err(e) => return Err(e),
     };
+    let oom = state
+        .db
+        .oom_kills()
+        .summary(&site.id, state.clock.now())
+        .await?
+        .map(|o| SiteOomOut {
+            last_at: o.at,
+            memory_peak_bytes: o.memory_peak_bytes,
+            count_24h: o.count_24h,
+        });
     let eff = state.db.limits().effective(&site.id).await?;
     Ok(Json(SiteDetailOut {
         site: SiteOut::from_row(&site),
         metrics,
         admin_url: admin,
         limits: super::limits::LimitsOut::new(&site.plan_id, &eff),
+        oom,
     }))
 }
 
@@ -1351,8 +1375,14 @@ pub async fn logs(
                 .await;
             match call {
                 Ok(result) if result.ok => {
-                    let page: setu_proto::LogsOutput =
-                        serde_json::from_value(result.output).unwrap_or_default();
+                    let page: setu_proto::LogsOutput = match serde_json::from_value(result.output) {
+                        Ok(page) => page,
+                        Err(e) => {
+                            tracing::warn!(site = %short, error = %e, "logs: unreadable agent answer");
+                            sse::send(&mut tx, sse::event("error", "fetching logs failed")).await;
+                            return;
+                        }
+                    };
                     for line in &page.lines {
                         if !sse::send(&mut tx, sse::data(line)).await {
                             return;

@@ -853,23 +853,25 @@ async fn health_polls_until_2xx_or_grace() {
     );
 }
 
+/// A fake `journalctl` in `bin`: a symlink to a checked-in executable
+/// fixture that writes its argv to `args` beside the symlink. The test
+/// process never opens an executable for writing (a script written then
+/// exec'd races with forks on other test threads and fails with ETXTBSY).
+fn fake_journalctl(bin: &std::path::Path, fixture: &str) -> std::path::PathBuf {
+    let link = bin.join("journalctl");
+    let target = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(fixture);
+    std::os::unix::fs::symlink(target, &link).expect("symlink fixture");
+    link
+}
+
 #[tokio::test]
 async fn fetch_logs_returns_cursor() {
     let dir = tempfile::tempdir().expect("tempdir");
     let bin = tempfile::tempdir().expect("bindir");
-    let args_file = dir.path().join("args");
-    let script = bin.path().join("journalctl");
-    std::fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n\
-             echo '{{\"__CURSOR\":\"c1\",\"MESSAGE\":\"one\"}}'\n\
-             echo '{{\"__CURSOR\":\"c2\",\"MESSAGE\":\"two\"}}'\n",
-            args_file.display()
-        ),
-    )
-    .expect("script");
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let script = fake_journalctl(bin.path(), "fake_journalctl_site.sh");
+    let args_file = bin.path().join("args");
     let rt: FakeRt = NativeRuntime::new(
         FakeHelper::new(),
         FakePostgres::new(),
@@ -1021,18 +1023,8 @@ async fn fetch_logs_refuses_an_entry_over_the_raw_budget() {
 async fn fetch_system_logs_reads_the_fixed_unit() {
     let dir = tempfile::tempdir().expect("tempdir");
     let bin = tempfile::tempdir().expect("bindir");
-    let args_file = dir.path().join("args");
-    let script = bin.path().join("journalctl");
-    std::fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n\
-             echo '{{\"__CURSOR\":\"c1\",\"MESSAGE\":\"\\u001b[32mcaddy up\"}}'\n",
-            args_file.display()
-        ),
-    )
-    .expect("script");
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let script = fake_journalctl(bin.path(), "fake_journalctl_system.sh");
+    let args_file = bin.path().join("args");
     let rt: FakeRt = NativeRuntime::new(
         FakeHelper::new(),
         FakePostgres::new(),
@@ -1092,6 +1084,110 @@ async fn heartbeat_includes_metrics() {
         helper.calls_for(Verb::Unit)[0].input,
         serde_json::json!({"op": "show"})
     );
+}
+
+#[tokio::test]
+async fn heartbeat_carries_oom_kills_of_its_sites_and_rereads_after_a_failed_read() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let bin = tempfile::tempdir().expect("bindir");
+    let args_file = dir.path().join("args");
+    let fail_flag = dir.path().join("fail");
+    let script = bin.path().join("journalctl");
+    let failure = serde_json::json!({
+        "UNIT": "setu-site@abcd1234.service", "UNIT_RESULT": "oom-kill",
+        "MESSAGE_ID": setu_agent::oom::FAILURE_MESSAGE_ID,
+        "__REALTIME_TIMESTAMP": "1796221404282034",
+    });
+    let resources = serde_json::json!({
+        "UNIT": "setu-site@abcd1234.service", "MEMORY_PEAK": "536870912",
+        "MESSAGE_ID": setu_agent::oom::RESOURCES_MESSAGE_ID,
+        "__REALTIME_TIMESTAMP": "1796221404282534",
+    });
+    let other = serde_json::json!({
+        "UNIT": "setu-site@zzzz9999.service", "UNIT_RESULT": "oom-kill",
+        "MESSAGE_ID": setu_agent::oom::FAILURE_MESSAGE_ID,
+        "__REALTIME_TIMESTAMP": "1796221404282034",
+    });
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nif [ -e '{}' ]; then echo boom >&2; exit 1; fi\n\
+             printf '%s\\n' \"$@\" >> '{}'\ncat <<'EOF'\n{failure}\n{resources}\n{other}\nEOF\n",
+            fail_flag.display(),
+            args_file.display()
+        ),
+    )
+    .expect("script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let rt: FakeRt = NativeRuntime::new(
+        FakeHelper::new(),
+        FakePostgres::new(),
+        FakeCaddy::new(),
+        fake_config(dir.path()),
+    )
+    .with_journalctl(script);
+    let agent = Agent::new(rt);
+    agent
+        .runtime()
+        .update_state("abcd1234", |r| r.port = 20001)
+        .expect("state");
+    let mut cache = setu_agent::heartbeat::DataBytesCache::default();
+    let mut window = setu_agent::heartbeat::OomWindow::default();
+
+    let mut hb = setu_agent::heartbeat::collect_heartbeat(agent.runtime(), &mut cache).await;
+    let read_at = window.attach(agent.runtime(), &mut hb).await;
+    assert!(read_at.is_some());
+    assert_eq!(
+        hb.oom_kills.len(),
+        1,
+        "only this server's site: {:?}",
+        hb.oom_kills
+    );
+    assert_eq!(hb.oom_kills[0].short_id, "abcd1234");
+    assert_eq!(hb.oom_kills[0].memory_peak_bytes, Some(536_870_912));
+    let first: Vec<String> = std::fs::read_to_string(&args_file)
+        .expect("args")
+        .lines()
+        .filter(|l| l.starts_with("--since=@"))
+        .map(str::to_string)
+        .collect();
+    let since = |arg: &str| {
+        arg.trim_start_matches("--since=@")
+            .parse::<i64>()
+            .expect("secs")
+    };
+    let now = chrono::Utc::now().timestamp();
+    assert!((now - 24 * 3600 - since(&first[0])).abs() < 60, "{first:?}");
+
+    // Delivered: the next read starts 120 s before that read.
+    window.delivered(read_at);
+    let mut hb2 = setu_agent::heartbeat::collect_heartbeat(agent.runtime(), &mut cache).await;
+    window.attach(agent.runtime(), &mut hb2).await;
+    let sinces: Vec<i64> = std::fs::read_to_string(&args_file)
+        .expect("args")
+        .lines()
+        .filter(|l| l.starts_with("--since=@"))
+        .map(since)
+        .collect();
+    assert_eq!(sinces[1], read_at.unwrap().timestamp() - 120, "{sinces:?}");
+
+    // A failed read sends no kills and keeps the window.
+    std::fs::write(&fail_flag, "").expect("flag");
+    let mut hb3 = setu_agent::heartbeat::collect_heartbeat(agent.runtime(), &mut cache).await;
+    let failed = window.attach(agent.runtime(), &mut hb3).await;
+    assert!(failed.is_none() && hb3.oom_kills.is_empty());
+    window.delivered(failed);
+    std::fs::remove_file(&fail_flag).expect("unflag");
+    let mut hb4 = setu_agent::heartbeat::collect_heartbeat(agent.runtime(), &mut cache).await;
+    window.attach(agent.runtime(), &mut hb4).await;
+    let sinces: Vec<i64> = std::fs::read_to_string(&args_file)
+        .expect("args")
+        .lines()
+        .filter(|l| l.starts_with("--since=@"))
+        .map(since)
+        .collect();
+    assert_eq!(sinces.last(), Some(&(read_at.unwrap().timestamp() - 120)));
+    assert_eq!(hb4.oom_kills.len(), 1);
 }
 
 // ---------------------------------------------------------------------

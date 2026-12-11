@@ -67,7 +67,7 @@ export interface paths {
         put?: never;
         /**
          * Heartbeat: marks the server `online` and stores the metrics batch
-         *     (the repo upserts both atomically).
+         *     (the repo upserts both atomically), then the OOM kills it reports.
          */
         post: operations["heartbeat"];
         delete?: never;
@@ -1678,6 +1678,11 @@ export interface components {
             /** Format: int64 */
             mem_free_mb: number;
             metrics: components["schemas"]["SiteMetric"][];
+            /**
+             * @description OOM kills seen in the journal since shortly before the last
+             *     delivered heartbeat (absent from agents before 0.1.11).
+             */
+            oom_kills?: components["schemas"]["OomKill"][];
             units: components["schemas"]["UnitState"][];
         };
         JobListOut: {
@@ -1840,6 +1845,23 @@ export interface components {
         NoindexSetResponse: {
             enabled: boolean;
             job: components["schemas"]["JobOut"];
+        };
+        /**
+         * @description One kill of a site's unit by the kernel OOM killer: systemd's
+         *     `Failed with result 'oom-kill'` journal entry for `setu-site@<short>`.
+         *     `at` is the entry's journal time, so the same kill reported twice
+         *     (the agent re-reads an overlapping window) is one row.
+         */
+        OomKill: {
+            /** Format: date-time */
+            at: string;
+            /**
+             * Format: int64
+             * @description The unit's memory peak for that run (systemd's `MEMORY_PEAK`),
+             *     when systemd logged one.
+             */
+            memory_peak_bytes?: number | null;
+            short_id: string;
         };
         OperatorListOut: {
             operators: components["schemas"]["OperatorOut"][];
@@ -2048,6 +2070,7 @@ export interface components {
             /** @description The limits the site runs with (plan values, overrides on top). */
             limits: components["schemas"]["LimitsOut"];
             metrics?: null | components["schemas"]["SiteMetricOut"];
+            oom?: null | components["schemas"]["SiteOomOut"];
         };
         SiteJobResponse: {
             job: components["schemas"]["JobOut"];
@@ -2085,6 +2108,24 @@ export interface components {
             disk_bytes: number;
             /** Format: int64 */
             memory_bytes: number;
+        };
+        /** @description A site killed by the kernel OOM killer at its memory limit. */
+        SiteOomOut: {
+            /**
+             * Format: int64
+             * @description Kills in the last 24 hours.
+             */
+            count_24h: number;
+            /**
+             * Format: date-time
+             * @description The newest kill.
+             */
+            last_at: string;
+            /**
+             * Format: int64
+             * @description The memory peak of that run, when systemd logged it.
+             */
+            memory_peak_bytes?: number | null;
         };
         /** @description One site row (the sealed `env` is never included; see `./env`). */
         SiteOut: {

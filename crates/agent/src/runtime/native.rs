@@ -65,6 +65,11 @@ impl<H, P, C> NativeRuntime<H, P, C> {
         self
     }
 
+    /// The `journalctl` program (a fake script in tests).
+    pub fn journalctl(&self) -> &std::path::Path {
+        &self.journalctl
+    }
+
     /// The shared state (`state.json`).
     pub fn state(&self) -> &StateStore {
         &self.state

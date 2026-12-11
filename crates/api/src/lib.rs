@@ -9,6 +9,7 @@
 //! [`testing::TestServer`] boots the whole stack against a throwaway
 //! database for integration tests.
 
+pub mod alerts;
 pub mod auth;
 pub mod cli;
 pub mod dns;

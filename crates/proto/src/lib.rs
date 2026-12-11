@@ -261,7 +261,9 @@ pub enum Command {
         domain: String,
     },
     /// Read the journal of one of the host's own services (server level,
-    /// read-only). Absent in older agents: they refuse it as unknown.
+    /// read-only). Agents older than 0.1.7 cannot decode it (the whole
+    /// poll fails), so the control plane never queues it for one
+    /// (`agent_at_least`).
     FetchSystemLogs {
         unit: SystemUnit,
         cursor: Option<String>,
@@ -499,6 +501,23 @@ pub struct SiteMetric {
     pub disk_bytes: u64,
 }
 
+/// The most OOM kills one heartbeat carries (the agent keeps the newest;
+/// the control plane drops the oldest of a longer list).
+pub const MAX_OOM_KILLS_PER_HEARTBEAT: usize = 100;
+
+/// One kill of a site's unit by the kernel OOM killer: systemd's
+/// `Failed with result 'oom-kill'` journal entry for `setu-site@<short>`.
+/// `at` is the entry's journal time, so the same kill reported twice
+/// (the agent re-reads an overlapping window) is one row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct OomKill {
+    pub short_id: String,
+    pub at: DateTime<Utc>,
+    /// The unit's memory peak for that run (systemd's `MEMORY_PEAK`),
+    /// when systemd logged one.
+    pub memory_peak_bytes: Option<u64>,
+}
+
 /// Agent heartbeat posted every 15 s. `boot_id` changes whenever the
 /// agent process (or the host) restarts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -510,6 +529,10 @@ pub struct Heartbeat {
     pub disk_free_mb: u64,
     pub units: Vec<UnitState>,
     pub metrics: Vec<SiteMetric>,
+    /// OOM kills seen in the journal since shortly before the last
+    /// delivered heartbeat (absent from agents before 0.1.11).
+    #[serde(default)]
+    pub oom_kills: Vec<OomKill>,
 }
 
 /// First contact: the agent redeems a single-use join token with a
@@ -888,9 +911,21 @@ mod tests {
                 memory_bytes: 1024,
                 disk_bytes: 2048,
             }],
+            oom_kills: vec![OomKill {
+                short_id: short(),
+                at,
+                memory_peak_bytes: Some(512 << 20),
+            }],
         };
         let v = serde_json::to_value(&hb).unwrap();
-        assert_eq!(serde_json::from_value::<Heartbeat>(v).unwrap(), hb);
+        assert_eq!(serde_json::from_value::<Heartbeat>(v.clone()).unwrap(), hb);
+        // An agent before 0.1.11 sends no `oom_kills`.
+        let mut old = v.clone();
+        old.as_object_mut().unwrap().remove("oom_kills");
+        assert_eq!(
+            serde_json::from_value::<Heartbeat>(old).unwrap().oom_kills,
+            vec![]
+        );
         let inv = InventoryReport {
             units: hb.units.clone(),
             sites_on_disk: vec![short()],

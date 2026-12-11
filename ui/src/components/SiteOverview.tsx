@@ -18,12 +18,15 @@ function Row({ term, children }: { term: string; children: React.ReactNode }) {
 
 /**
  * Overview tab (spec §7): status, version, the site's URL, placement and
- * the latest 1-minute metrics sample (memory, CPU seconds, disk). `aside`
- * goes under the usage card (the route puts the certificate card there).
+ * the latest 1-minute metrics sample (memory, CPU seconds, disk), and a
+ * warning when the kernel OOM killer killed the site in the last 24 hours.
+ * `aside` goes under the usage card (the route puts the certificate card
+ * there).
  */
 export function SiteOverview({ site, aside }: { site: SiteDetail; aside?: React.ReactNode }) {
   const m = site.metrics ?? null;
   const failed = site.failed_step !== null && site.failed_step !== undefined;
+  const oom = site.oom ?? null;
   return (
     <div className="grid gap-6 lg:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
       <Card>
@@ -97,6 +100,17 @@ export function SiteOverview({ site, aside }: { site: SiteDetail; aside?: React.
             <CardDescription>Latest one-minute sample from the agent.</CardDescription>
           </CardHeader>
           <CardContent>
+            {oom !== null ? (
+              <Alert variant="warning" className="mb-3" title="Killed: out of memory">
+                {oom.count_24h > 1 ? `${oom.count_24h} times in the last 24 hours, last ` : "Last "}
+                <RelativeTime iso={oom.last_at} />
+                {oom.memory_peak_bytes !== null && oom.memory_peak_bytes !== undefined
+                  ? ` (peak ${formatBytes(oom.memory_peak_bytes)})`
+                  : ""}
+                . The site restarts by itself; a larger plan or memory limit, or a lower memory use
+                in the app, stops it.
+              </Alert>
+            ) : null}
             {m === null ? (
               <p className="rounded-md border border-dashed px-4 py-6 text-center text-sm text-muted-foreground">
                 No sample yet — the agent reports usage every minute while the site runs.

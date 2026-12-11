@@ -3,9 +3,21 @@
 All notable changes to Setu. Release notes are cut from the section
 matching the tag.
 
-## 0.1.10 — 2026-12-06
+## 0.1.10 — 2026-12-11
 
 ### Added
+
+- **An OOM-killed site shows on its page and can alert you.** The agent
+  reads systemd's `oom-kill` results of `setu-site@*` (with the memory
+  peak) from the journal and reports them with its heartbeat; before,
+  a site killed at its memory limit restarted silently. The site's
+  Overview shows *Killed: out of memory* with the 24-hour count, the time
+  and the peak. With `alert_webhook_url` set (`SETU_ALERT_WEBHOOK_URL`,
+  optional `alert_webhook_secret` for an HMAC-SHA256 signature of
+  `X-Setu-Timestamp` and the body), each kill is also a JSON `POST`, at
+  most one per site an hour (ntfy, Slack-style
+  relays and any HTTP endpoint). See OPERATIONS.md, *OOM kills and the
+  alert webhook*. Needs the new agent on each server.
 
 - **A site's limits can be changed after it is created.** `GET` and
   `PUT /sites/{id}/limits` read and set the site's plan and per-site
@@ -24,6 +36,24 @@ matching the tag.
 - **serde_json 1.0.157 (RUSTSEC-2026-0649).** The control plane and
   agent were built with serde_json 1.0.151, which the advisory covers
   (deserializing `RawValue`); the lock file now pins 1.0.157.
+- **Security checks in CI.** Every pull request now runs an OSV scan of
+  `Cargo.lock` and `ui/pnpm-lock.yaml` (fails on High or Critical;
+  exceptions with a reason and expiry in `osv-scanner.toml`),
+  `pnpm audit --audit-level high` and CodeQL (JavaScript/TypeScript and
+  Actions). Every Action is pinned by commit SHA with read-only
+  permissions, and the release workflow no longer uses caches.
+  Advisory fixes in what ships: seroval 1.8.2 in the admin UI that
+  setu-api embeds (through `@tanstack/router-core`; GHSA-9wx9-5pv9-3349,
+  GHSA-f86p-h4j2-7qgj) and rustix 1.1.6 in the binaries
+  (RUSTSEC-2026-0486). Build and test tooling only, not shipped: undici
+  8.14.0 (jsdom for the UI tests; GHSA-2m5v-pch6-74hx,
+  GHSA-4w7w-5xrc-9h26, GHSA-qrxm-fqhp-jwvm, GHSA-xjj6-f33q-929c and four
+  medium), zod 4.6.7 (the router code generator; GHSA-mrhx-c7xc-m3w5),
+  and through pnpm overrides minimatch 11 (GHSA-c859-jr93-m5j4,
+  GHSA-g3hv-75wg-m249) and cross-spawn 7.1.2 (GHSA-ghv9-86vm-4v8m,
+  GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f).
+  SECURITY.md lists what CI checks.
+
 - **Viewers no longer see operator emails or client IPs in the audit
   log (S-L5, low).** `GET /audit` is still open to viewers, but below
   owner a row has no `ip`, and operator, login and setup rows have no
@@ -233,6 +263,15 @@ matching the tag.
 
 ### Fixed
 
+- **Sites run with two glibc malloc arenas** (`Environment=MALLOC_ARENA_MAX=2` in
+  `setu-site@.service`). With glibc's default of eight arenas per core, a
+  multi-threaded site keeps memory it has freed in per-thread arenas: a Vyasa
+  docs site syncing 1,300 pages went from about 100 to 231 MiB of anonymous
+  memory and stayed there, and one with 2,000 pages was OOM-killed at its
+  512 MiB limit. With two arenas the same sync peaked at 94 MiB. A site's own
+  env file can still set another value. Existing servers get it by running
+  `setu agent install-system` again and restarting the sites.
+
 - **An unreadable `state.json` no longer takes every site offline
   (S-L11).** The agent started with an empty state and its first
   reconcile removed every site route, then the next save wrote the empty
@@ -278,6 +317,12 @@ matching the tag.
   update. OPERATIONS.md ("Restore") has the manual way out.
 
 ### Fixed
+
+- **An unreadable log answer from an agent is an error.** `GET
+  /servers/{id}/logs` answered an empty page with no cursor, so the Logs
+  tab polled again from the newest lines and showed them as new; it now
+  answers 502, and a quiet journal keeps the caller's cursor. The site
+  log stream ends with an `error` event instead of polling on in silence.
 
 - **The sites list no longer hangs on a large metrics history.** The
   latest-metrics lookup read every sample of every listed site (8-10 s
