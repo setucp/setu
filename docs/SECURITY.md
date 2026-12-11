@@ -17,8 +17,18 @@ planning repository).
   shell), not *who* asks. Protect the control plane accordingly.
 - **The agent is not root.** It runs as `setu` and reaches root only
   through `sudo -n /opt/setu/setu helper <verb> --site <short>` and
-  `postgres` only through `psql`/`pg_dump`/`pg_restore`. A compromised
-  agent process is bounded by the same verbs.
+  `postgres` only through `psql`/`pg_dump`. A compromised agent process
+  is bounded by the same verbs.
+- **A restore never runs a site's dump as a superuser.** The dump is the
+  site's own database, so a function in it is site code, and `SET ROLE`
+  is undone by `RESET ROLE`. `pg_restore` runs as `setu` (not through
+  sudo) and logs in over TCP as `setu_restore_<short>`, a role made for
+  that restore with a random password (in a 0600 password file, never
+  argv) whose only privilege is membership in the site role and one
+  connection; it is locked and dropped after the restore (S-H1). With
+  `log_statement` set to `ddl` or `all` on the server (not the default),
+  Postgres logs the `CREATE ROLE`/`ALTER ROLE ... PASSWORD` statements in
+  clear text, the restore role's as it does a site role's.
 - **Sites are untrusted.** Each runs as its own user under a hardened
   unit and cannot write anything a privileged path later reads (only its
   `data/` and `run/`).
@@ -64,14 +74,15 @@ agent doctor` checks both). The agent calls it only as `sudo -n
 | verb | what root does |
 |---|---|
 | `site-create {dirs}` | `useradd setu-site-<short>` (uid 30000–39999, no shell); site tree root 0755, `data/`, `run/`, `data/<dir>` site user 0750 |
-| `write-unit {short_id, version, exec, args, workdir, memory_mb, cpu_percent}` | the drop-in `setu-site@<short>.service.d/10-setu.conf` from a fixed template; `daemon-reload` when changed |
+| `write-unit {short_id, version, exec, args, workdir, memory_mb, cpu_percent, port}` | the drop-in `setu-site@<short>.service.d/10-setu.conf` from a fixed template, with the site user's `uid . port` as the `site_own` element its `ExecStartPre=+` adds and `ExecStopPost=+` deletes; refused before `site-create`; `daemon-reload` when changed |
 | `write-env [{name, value}]` | `/srv/setu/sites/<short>/env`, root:root 0600 |
 | `install {version, sha256[, format, exec]}` | verify `/var/lib/setu/downloads/<sha256>.tar.gz` (the name is kept for a raw binary too), then extract it to `bin/<version>/`, or with `format: "binary"` copy it to `bin/<version>/<exec>` (`exec` one file name), 0755 |
 | `switch-version {version}` | atomic swap of the `bin/current` symlink |
 | `unit {op}` | `start` = `systemctl enable --now`, `stop` = `disable --now`, `restart` = `enable` + `restart`, `show` = unit properties + `du -sb data/` (R118); `data_bytes: false` (bool, default true) skips the `du` walk (#5) |
 | `backup {dirs}` | `tar.zst` of `data/<dir>`… to stdout |
 | `restore {dirs}` + stream | unit must be inactive; staging, chown to the site user, swap into `data/` |
-| `site-remove {}` | `disable --now`, remove the drop-in, `userdel`, remove the tree |
+| `site-remove {}` | `disable --now`, delete the user's `site_own` elements (`nft -j -n list set`, then `nft delete element`), remove the drop-in, remove the tree, `userdel` |
+| `own-port {port}` | a drop-in without the `site_own` lines (written before 0.1.11) gets them, `daemon-reload`; when the unit is active, `nft add element inet setu site_own { uid . port }` |
 
 ### sudoers
 
@@ -79,7 +90,7 @@ agent doctor` checks both). The agent calls it only as `sudo -n
 
 ```
 setu ALL=(root) NOPASSWD: /opt/setu/setu helper *
-setu ALL=(postgres) NOPASSWD: /usr/bin/psql, /usr/bin/pg_dump, /usr/bin/pg_restore
+setu ALL=(postgres) NOPASSWD: /usr/bin/psql, /usr/bin/pg_dump
 ```
 
 `helper *` is safe because every verb takes only `--site <short>` and
@@ -94,6 +105,7 @@ typed stdin. `psql` receives SQL on stdin; a role password is a
 | Rule | Where |
 |---|---|
 | Inbound non-loopback TCP to 20000–29999 dropped (site ports) | `table inet setu` from `/etc/setu/nftables.conf`, loaded by `setu-nftables.service`; never `flush ruleset`, other tables untouched |
+| Loopback TCP from a site uid (30000–39999) to a site port dropped, except to its own port | the `output` chain of `table inet setu`; set `site_own` holds `uid . port` of each running site, added by the unit's `ExecStartPre=+nft add element` and deleted by `ExecStopPost=`; a reload `flush`es only Setu's chains, so the set survives `install-system` |
 | Caddy serves `:443` with automatic HTTPS (ACME, or its internal CA with `--tls internal`) and the HTTP→HTTPS redirect on `:80` | `/etc/caddy/setu.json` |
 | Caddy's TCP admin (2019) is off | `doctor` and e2e assertion 5 check it is closed |
 | The panel has no TCP listener on an installer box | `setu serve` listens on `/run/setu/http.sock` |
@@ -119,20 +131,23 @@ users can see the socket's name, not use it.
 ## What hosted sites share
 
 Sites are isolated by user, unit hardening (`ProtectSystem=strict`,
-`ProtectHome`, `PrivateTmp`, `NoNewPrivileges`, `RestrictSUIDSGID`,
-`UMask=0027`) and cgroup limits, but they share:
+`ProtectHome`, `PrivateTmp`, `PrivateDevices`, `ProtectProc=invisible`,
+no capabilities, a syscall filter, `RemoveIPC`, `NoNewPrivileges`,
+`RestrictSUIDSGID`, `UMask=0027`; the full list is in
+`crates/agent/assets/setu-site@.service`) and cgroup limits, but they share:
 
 - **the kernel**: a kernel exploit in one site is every site's;
 - **the Postgres instance**: each site has its own role and database
   with `REVOKE CONNECT … FROM PUBLIC` (a test asserts another site's
-  role cannot connect), but one site can load the shared server;
-- **loopback**: any site can connect to another site's port on
-  127.0.0.1 (the firewall only blocks other interfaces), and can send
-  forged `X-Forwarded-For` headers to apps that trust 127.0.0.1 as a
-  proxy. Vyasa does (`VYASA_TRUSTED_PROXIES = "127.0.0.1"`), so a
-  hostile neighbour can make its requests appear to come from any IP
-  (rate limits, audit IPs). Host mutually distrusting customers on
-  separate servers until phase 2 adds network isolation;
+  role cannot connect; `postgres` and `template1` are closed the same
+  way, so a site cannot list the others), but one site can load the
+  shared server;
+- **loopback**: a site cannot connect to another site's TCP port (an
+  nftables rule drops loopback TCP from site uids to 20000–29999 except
+  to the site's own port), so it cannot reach a neighbour past Caddy or
+  send it forged `X-Forwarded-For` headers. Other loopback services are
+  still shared: Postgres (role and `CONNECT` limits above), DNS, and the
+  panel when it listens on TCP (below);
 - **disk**: `disk_mb` is reported, not enforced, in phase 1.
 
 The same applies to the panel when it listens on TCP: with the default
@@ -148,13 +163,37 @@ results, but it cannot know what an app prints: apps must not log their
 own secrets (database URLs, generated keys, the one-time admin
 password).
 
+A live Logs tab keeps one `fetch_logs` in its server's command queue
+every 2 s, and the Certificate card queues a `cert_status`. So viewers
+cannot crowd out job steps (S-M3): an operator may hold 4 open log
+streams and a server 8 (429 past either); job commands are delivered
+before read-only ones; an agent poll that delivers a command is not
+counted against the 600-a-minute poll limit; and log fetches and
+certificate checks expire after 15 s.
+
 ## Operators and sessions
 
 - Passwords are argon2id. An unknown email is verified against a dummy
   hash, so its timing and its 401 match a wrong password.
 - Login rate limit: 10 failures per client IP per 15 minutes → 429
-  `rate_limited`. Wrong passwords on reveal count in the same limiter.
-  An unknown client IP shares one bucket.
+  `rate_limited`; an IPv6 client counts by its /64. Wrong passwords on
+  reveal count in the same limiter. An unknown client IP shares one
+  bucket. Each account (the email as typed, any letter case) also takes
+  at most 50 failed logins an hour from all addresses together, then
+  429; one address alone (40 an hour) cannot reach that. An address (an
+  IPv6 /64) the account logged in from in the last 30 days (`audit_log`)
+  is not counted per account and is not refused by it, so others
+  guessing cannot lock the operator out where they usually log in.
+  Remaining lockout: two or more addresses failing at the account keep
+  it at 429 from any *new* address for as long as they keep at it. The
+  way out is on the host: `systemctl restart setu` empties the in-memory
+  limiter, and `setu operator create` makes another operator. The table
+  keys are SHA-256 digests of the email (32 bytes whatever is sent). An
+  email that finds an operator is counted in a table that is never
+  evicted (one key per operator); other emails share a table of at most
+  10,000 keys where the one with the fewest live failures goes first, so
+  no junk-email flood resets an operator's count. At most 4 argon2
+  runs at once; past 32 waiting, a password check answers 429.
 - Sessions live in the `sessions` table: the cookie `setu_session`
   carries 32 random bytes, only their SHA-256 is stored; `HttpOnly`,
   `SameSite=Lax`, `Secure` when `public_url` is https; 7 days, sliding.

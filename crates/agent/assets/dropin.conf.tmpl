@@ -1,6 +1,8 @@
 [Service]
 ExecStart=
 ExecStart=/srv/setu/sites/{short}/bin/current/{exec} {args}
+ExecStartPre=-+/usr/sbin/nft add element inet setu site_own {own}
+ExecStopPost=-+/usr/sbin/nft delete element inet setu site_own {own}
 WorkingDirectory={workdir}
 MemoryMax={memory_mb}M
 CPUQuota={cpu_percent}%

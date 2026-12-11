@@ -88,6 +88,7 @@ pub async fn get(
         (status = 200, description = "SSE log tail (`data: <line>` events, then `event: end`)"),
         (status = 401, body = super::ErrorBody),
         (status = 404, body = super::ErrorBody),
+        (status = 429, body = super::ErrorBody),
     )
 )]
 pub async fn log(
@@ -96,13 +97,26 @@ pub async fn log(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
     use super::sse;
-    require_role(&session, Role::Viewer).await?;
+    let operator = require_role(&session, Role::Viewer).await?;
     let job = state.db.jobs().get(&id).await?;
+    // A finished job's log is sent once and the stream ends; only a live
+    // tail polls the database, so only it takes a slot (S-L6).
+    let active = |status: &str| status == "queued" || status == "running";
+    let slot = if active(&job.status) {
+        Some(
+            state
+                .job_log_streams
+                .open(&operator.id, crate::streams::JOB_SCOPE)?,
+        )
+    } else {
+        None
+    };
 
     let (tx, rx) = mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(64);
     let db = state.db.clone();
     tokio::spawn(sse::with_lifetime(tx, move |mut tx| async move {
-        let active = |status: &str| status == "queued" || status == "running";
+        // Held until the stream task ends, however it ends.
+        let _slot = slot;
         // Backlog first (the whole log for a finished job).
         for line in job.log.lines() {
             if !sse::send(&mut tx, sse::data(line)).await {
@@ -170,7 +184,10 @@ pub struct AuditListOut {
 }
 
 /// Recent audit rows, newest first (viewer and above — the authz matrix
-/// grants viewers every GET).
+/// grants viewers every GET). Below owner the rows are masked (S-L5):
+/// no client `ip`, and no `target` on operator, login and setup rows,
+/// whose target is an operator's email or id (`GET /operators` is
+/// owner-only).
 #[utoipa::path(
     get,
     path = "/api/v1/audit",
@@ -185,20 +202,33 @@ pub async fn audit_list(
     session: Session,
     Query(query): Query<AuditQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    require_role(&session, Role::Viewer).await?;
+    let caller = require_role(&session, Role::Viewer).await?;
+    let owner = Role::parse(&caller.role)? >= Role::Owner;
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
     let rows = state.db.audit().list_recent(limit).await?;
     Ok(Json(AuditListOut {
         audit: rows
             .into_iter()
-            .map(|e| AuditEntryOut {
-                id: e.id,
-                operator_id: e.operator_id,
-                action: e.action,
-                target: e.target_id,
-                ip: e.ip,
-                at: e.at,
+            .map(|e| {
+                let names_an_operator = OPERATOR_TARGET_PREFIXES
+                    .iter()
+                    .any(|p| e.action.starts_with(p));
+                AuditEntryOut {
+                    id: e.id,
+                    operator_id: e.operator_id,
+                    target: if owner || !names_an_operator {
+                        e.target_id
+                    } else {
+                        None
+                    },
+                    ip: if owner { e.ip } else { None },
+                    action: e.action,
+                    at: e.at,
+                }
             })
             .collect(),
     }))
 }
+
+/// Audit actions whose `target` is an operator's email or id.
+const OPERATOR_TARGET_PREFIXES: &[&str] = &["operator.", "auth.", "setup.create-owner"];

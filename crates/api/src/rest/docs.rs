@@ -25,6 +25,7 @@ use super::basic_auth::{
 use super::certificate::{CertState, CertificateOut};
 use super::domain_check::DomainCheckOut;
 use super::jobs::{AuditEntryOut, AuditListOut, AuditQuery, JobListOut, JobsQuery};
+use super::limits::{LimitsDetailOut, LimitsOut, LimitsPutRequest, LimitsPutResponse};
 use super::noindex::{NoindexRequest, NoindexResponse, NoindexSetResponse};
 use super::operators::{CreateOperatorRequest, OperatorListOut, SetPasswordRequest};
 use super::panel::SelfBackupOut;
@@ -37,7 +38,7 @@ use super::setup::{LocalServerRequest, LocalServerResponse, SetupRequest, SetupS
 use super::sites::{
     CreateSiteRequest, CreateSiteResponse, EnvEntryOut, EnvGetOut, EnvPutRequest, JobOut,
     JobResponse, RevealOut, RevealRequest, SiteDetailOut, SiteJobResponse, SiteListItemOut,
-    SiteListOut, SiteMetricOut, SiteOut, UpdateSiteRequest,
+    SiteListOut, SiteMetricOut, SiteOomOut, SiteOut, UpdateSiteRequest,
 };
 use super::www_redirect::{WwwRedirectRequest, WwwRedirectResponse};
 use super::{ErrorBody, ErrorDetail, HealthOut, ReadyOut};
@@ -104,6 +105,8 @@ use super::{ErrorBody, ErrorDetail, HealthOut, ReadyOut};
         super::basic_auth::put,
         super::basic_auth::delete,
         super::www_redirect::set,
+        super::limits::get,
+        super::limits::put,
         super::aliases::get,
         super::aliases::put,
         super::noindex::get,
@@ -174,6 +177,7 @@ use super::{ErrorBody, ErrorDetail, HealthOut, ReadyOut};
         PromptListOut,
         SiteDetailOut,
         SiteMetricOut,
+        SiteOomOut,
         JobOut,
         JobResponse,
         RevealRequest,
@@ -197,6 +201,11 @@ use super::{ErrorBody, ErrorDetail, HealthOut, ReadyOut};
         NoindexSetResponse,
         WwwRedirectRequest,
         WwwRedirectResponse,
+        LimitsOut,
+        super::plans::PlanUpdateOut,
+        LimitsDetailOut,
+        LimitsPutRequest,
+        LimitsPutResponse,
         BasicAuthOut,
         BasicAuthRoute,
         RouteStatus,
@@ -219,6 +228,7 @@ use super::{ErrorBody, ErrorDetail, HealthOut, ReadyOut};
         setu_proto::Heartbeat,
         setu_proto::SiteSpec,
         setu_proto::SiteMetric,
+        setu_proto::OomKill,
         setu_proto::UnitState,
         setu_proto::EnvVar,
         setu_proto::Limits,

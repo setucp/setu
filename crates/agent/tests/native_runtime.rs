@@ -170,12 +170,13 @@ async fn write_unit_sends_typed_input_without_paths() {
     rt.write_unit(&site).await.expect("write_unit");
     let call = &helper.calls_for(Verb::WriteUnit)[0];
     assert_eq!(call.short, SHORT);
-    // Version, exec, args, workdir and limits all come from the spec.
+    // Version, exec, args, workdir, limits and port all come from the spec.
     assert_eq!(
         call.input,
         json!({
             "short_id": SHORT, "version": "0.1.0", "exec": "dist/app", "args": ["serve"],
-            "workdir": "data", "memory_mb": 512, "cpu_percent": 100
+            "workdir": "data", "memory_mb": 512, "cpu_percent": 100,
+            "port": 20001
         })
     );
     assert!(!call
@@ -370,4 +371,103 @@ async fn restore_fails_when_dirs_archive_missing() {
     setu_agent::backup::restore_site(&rt, short, "site_abcd1234", "site_abcd1234", &[], "b1")
         .await
         .expect("db-only restore");
+}
+
+#[tokio::test]
+async fn own_ports_asks_the_helper_for_every_site_with_a_port() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let helper = FakeHelper::new();
+    let rt = fake_rt(dir.path(), helper.clone());
+    rt.update_state("aaaaaaaa", |e| e.port = 20001)
+        .expect("state");
+    rt.update_state("bbbbbbbb", |e| e.port = 0).expect("state");
+    rt.update_state("cccccccc", |e| e.port = 20003)
+        .expect("state");
+    // One failure is logged and the others still run.
+    helper.push_error(Verb::OwnPort, "nft: no such table");
+    assert_eq!(rt.own_ports().await, 1);
+    let calls = helper.calls_for(Verb::OwnPort);
+    let sent: Vec<(String, serde_json::Value)> = calls
+        .iter()
+        .map(|c| (c.short.clone(), c.input.clone()))
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            ("aaaaaaaa".to_string(), json!({"port": 20001})),
+            ("cccccccc".to_string(), json!({"port": 20003})),
+        ]
+    );
+}
+
+/// Fable 8871d8f F1: `install-system` after `setu upgrade` loads the set
+/// after the agent started, so the first `own-port` fails; the next
+/// reconcile pass asks again and succeeds without an agent restart.
+#[tokio::test]
+async fn a_failed_own_port_is_retried_on_the_next_reconcile_pass() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let helper = FakeHelper::new();
+    let rt = fake_rt(dir.path(), helper.clone());
+    rt.update_state("aaaaaaaa", |e| e.port = 20001)
+        .expect("state");
+    helper.push_error(Verb::OwnPort, "nft: no such set site_own");
+    setu_agent::reconcile::run_runtime(&rt)
+        .await
+        .expect("first pass");
+    setu_agent::reconcile::run_runtime(&rt)
+        .await
+        .expect("second pass");
+    let calls = helper.calls_for(Verb::OwnPort);
+    assert_eq!(calls.len(), 2, "asked on both passes: {calls:?}");
+    assert!(calls
+        .iter()
+        .all(|c| c.short == "aaaaaaaa" && c.input == json!({"port": 20001})));
+}
+
+/// Fable 988fe6b F1: a reconcile pass's `own-port` waits for a running
+/// `site-remove` and then skips the removed site, so its add can never
+/// land after the remove deleted the uid's elements.
+#[tokio::test]
+async fn own_port_waits_for_a_site_remove_and_skips_the_removed_site() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let helper = FakeHelper::new();
+    let rt = fake_rt(dir.path(), helper.clone());
+    rt.update_state("aaaaaaaa", |e| e.port = 20001)
+        .expect("state");
+    helper.set_delay(Verb::SiteRemove, std::time::Duration::from_millis(200));
+    // `join!` polls the remove first: it holds the lock while the helper
+    // call sleeps, and the pass's own-port must wait behind it.
+    let (removed, owned) = tokio::join!(rt.remove_inner("aaaaaaaa"), rt.own_ports());
+    removed.expect("remove");
+    assert_eq!(owned, 0);
+    assert!(
+        helper.calls_for(Verb::OwnPort).is_empty(),
+        "own-port ran for a removed site: {:?}",
+        helper.calls()
+    );
+}
+
+/// The same lock covers a unit stop: the pass's own-port runs after the
+/// stop returned (where the helper sees the unit inactive), never in it.
+#[tokio::test]
+async fn own_port_waits_for_a_unit_stop() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let helper = FakeHelper::new();
+    let rt = fake_rt(dir.path(), helper.clone());
+    rt.update_state("aaaaaaaa", |e| e.port = 20001)
+        .expect("state");
+    helper.set_delay(Verb::Unit, std::time::Duration::from_millis(200));
+    let t0 = std::time::Instant::now();
+    let (stopped, (owned, waited)) = tokio::join!(rt.stop_inner("aaaaaaaa"), async {
+        let n = rt.own_ports().await;
+        (n, t0.elapsed())
+    });
+    stopped.expect("stop");
+    assert_eq!(owned, 1);
+    assert!(
+        waited >= std::time::Duration::from_millis(190),
+        "own-port did not wait for the stop: {waited:?}"
+    );
+    let verbs: Vec<Verb> = helper.calls().iter().map(|c| c.verb).collect();
+    assert_eq!(verbs, [Verb::Unit, Verb::OwnPort]);
 }

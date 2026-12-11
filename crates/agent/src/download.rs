@@ -22,7 +22,16 @@ pub enum DownloadError {
     BadUrl(String),
     #[error("download I/O for {0}: {1}")]
     Io(String, String),
+    #[error("download {0} is larger than {1} bytes")]
+    TooLarge(String, u64),
 }
+
+/// The largest archive a download keeps (S-L1): a hostile or broken
+/// server must not fill `/var/lib/setu/downloads`.
+pub const MAX_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Redirect hops a download follows; every hop passes [`check_url`].
+const MAX_REDIRECTS: usize = 10;
 
 /// What a download may use. `insecure` (agent `--insecure`) allows
 /// plain http to any host; https is always allowed.
@@ -151,7 +160,7 @@ pub async fn fetch_verified_with(
     // One part file per attempt: two sites installing the same release
     // concurrently (one task per command) must not share it.
     let part = downloads_dir.join(format!("{sha}.{}.part", setu_common::random_hex(6)));
-    let result = stream_to(url, &sha, &part, timeouts).await;
+    let result = stream_to(url, &sha, &part, timeouts, *policy, MAX_DOWNLOAD_BYTES).await;
     if let Err(e) = result {
         let _ = std::fs::remove_file(&part);
         return Err(e);
@@ -163,11 +172,52 @@ pub async fn fetch_verified_with(
     Ok(dest)
 }
 
+/// A redirect policy that re-runs [`check_url`] on every hop (S-L1):
+/// without it reqwest follows https to plain http, or to any host.
+fn redirect_policy(policy: DownloadPolicy) -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(move |attempt| {
+        // reqwest has already pushed the current URL: `previous()` is 1 on
+        // the first redirect, so `>` follows exactly MAX_REDIRECTS hops.
+        if attempt.previous().len() > MAX_REDIRECTS {
+            let hop = attempt.url().to_string();
+            return attempt.error(DownloadError::Fetch(
+                hop,
+                format!("more than {MAX_REDIRECTS} redirects"),
+            ));
+        }
+        match check_url(attempt.url().as_str(), &policy) {
+            Ok(()) => attempt.follow(),
+            Err(e) => attempt.error(e),
+        }
+    })
+}
+
+/// The [`DownloadError`] a redirect hop refused, if that is what ended
+/// the request (reqwest wraps it).
+fn refused_hop(e: &reqwest::Error) -> Option<DownloadError> {
+    let mut source = std::error::Error::source(e);
+    while let Some(s) = source {
+        if let Some(d) = s.downcast_ref::<DownloadError>() {
+            return Some(match d {
+                DownloadError::PlainHttp(u) => DownloadError::PlainHttp(u.clone()),
+                DownloadError::BadUrl(u) => DownloadError::BadUrl(u.clone()),
+                DownloadError::Fetch(u, m) => DownloadError::Fetch(u.clone(), m.clone()),
+                // Unreachable: the policy only refuses with the three above.
+                other => DownloadError::Fetch(String::new(), other.to_string()),
+            });
+        }
+        source = s.source();
+    }
+    None
+}
+
 async fn stream_to(
     url: &str,
     sha: &str,
     part: &Path,
     timeouts: Timeouts,
+    policy: DownloadPolicy,
+    max_bytes: u64,
 ) -> Result<(), DownloadError> {
     use futures::StreamExt;
     use sha2::{Digest, Sha256};
@@ -176,22 +226,32 @@ async fn stream_to(
     let client = reqwest::Client::builder()
         .connect_timeout(timeouts.connect)
         .timeout(timeouts.total)
+        .redirect(redirect_policy(policy))
         .build()
         .map_err(|e| fetch(e.to_string()))?;
     let resp = client
         .get(url)
         .send()
         .await
-        .map_err(|e| fetch(e.to_string()))?;
+        .map_err(|e| refused_hop(&e).unwrap_or_else(|| fetch(e.to_string())))?;
     if !resp.status().is_success() {
         return Err(fetch(format!("HTTP {}", resp.status())));
+    }
+    let too_large = || DownloadError::TooLarge(url.to_string(), max_bytes);
+    if resp.content_length().is_some_and(|n| n > max_bytes) {
+        return Err(too_large());
     }
     let io = |e: std::io::Error| DownloadError::Io(part.display().to_string(), e.to_string());
     let mut file = tokio::fs::File::create(part).await.map_err(io)?;
     let mut hasher = Sha256::new();
     let mut stream = resp.bytes_stream();
+    let mut written: u64 = 0;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| fetch(e.to_string()))?;
+        written = written.saturating_add(chunk.len() as u64);
+        if written > max_bytes {
+            return Err(too_large());
+        }
         hasher.update(&chunk);
         file.write_all(&chunk).await.map_err(io)?;
     }
@@ -378,5 +438,135 @@ mod tests {
             .expect_err("refused");
         assert!(matches!(err, DownloadError::PlainHttp(_)));
         assert!(!target.exists());
+    }
+
+    /// A loopback test server: `/to?u=<url>` redirects to `u`, `/loop`
+    /// redirects to itself, `/ok` answers `body`, `/big` streams
+    /// `big` bytes without a length.
+    async fn serve_redirects(body: Vec<u8>, big: usize) -> String {
+        use axum::response::Redirect;
+        #[derive(serde::Deserialize)]
+        struct To {
+            u: String,
+        }
+        let app = axum::Router::new()
+            .route(
+                "/to",
+                axum::routing::get(|q: axum::extract::Query<To>| async move {
+                    Redirect::temporary(&q.u)
+                }),
+            )
+            .route(
+                "/loop",
+                axum::routing::get(|| async { Redirect::temporary("/loop") }),
+            )
+            .route(
+                "/ok",
+                axum::routing::get(move || {
+                    let b = body.clone();
+                    async move { axum::body::Body::from(b) }
+                }),
+            )
+            .route(
+                "/big",
+                axum::routing::get(move || async move {
+                    let chunks = (0..big.div_ceil(1024))
+                        .map(|_| Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![7u8; 1024])));
+                    axum::body::Body::from_stream(futures::stream::iter(chunks))
+                }),
+            );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = l.local_addr().expect("addr");
+        tokio::spawn(async move { axum::serve(l, app).await.expect("serve") });
+        format!("http://{addr}")
+    }
+
+    fn no_parts(dir: &Path) -> bool {
+        std::fs::read_dir(dir).map_or(true, |d| {
+            !d.filter_map(Result::ok)
+                .any(|e| e.file_name().to_string_lossy().ends_with(".part"))
+        })
+    }
+
+    /// Every redirect hop passes `check_url` (S-L1): a loopback hop is
+    /// followed, a plain-http hop to another host is refused before any
+    /// request to it, a `file:` hop is not followed and a redirect loop
+    /// ends.
+    #[tokio::test]
+    async fn every_redirect_hop_is_checked() {
+        let body = b"release".to_vec();
+        let base = serve_redirects(body.clone(), 0).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let strict = DownloadPolicy::default();
+
+        let ok = format!("{base}/to?u={base}/ok");
+        let got = fetch_verified(&ok, &sha(&body), dir.path(), &strict)
+            .await
+            .expect("loopback hop followed");
+        assert_eq!(std::fs::read(got).expect("read"), body);
+
+        let away = format!("{base}/to?u=http://192.0.2.1/a.tar.gz");
+        let err = fetch_verified(&away, &"b".repeat(64), dir.path(), &strict)
+            .await
+            .expect_err("refused hop");
+        assert!(
+            matches!(&err, DownloadError::PlainHttp(u) if u.starts_with("http://192.0.2.1")),
+            "{err}"
+        );
+
+        let file = format!("{base}/to?u=file:///etc/passwd");
+        let err = fetch_verified(&file, &"b".repeat(64), dir.path(), &strict)
+            .await
+            .expect_err("refused scheme");
+        // reqwest never follows a non-http(s) Location: the redirect
+        // itself is the answer, so it fails as a non-success status.
+        assert!(
+            matches!(&err, DownloadError::Fetch(_, m) if m.starts_with("HTTP 3")),
+            "{err}"
+        );
+
+        let err = fetch_verified(
+            &format!("{base}/loop"),
+            &"b".repeat(64),
+            dir.path(),
+            &strict,
+        )
+        .await
+        .expect_err("loop ends");
+        assert!(
+            matches!(&err, DownloadError::Fetch(_, m) if m.contains("redirects")),
+            "{err}"
+        );
+        assert!(no_parts(dir.path()));
+    }
+
+    /// A body over the cap is refused, by its length header (before the
+    /// part file exists) or while it streams (S-L1). The part file of a
+    /// failed stream is removed by `fetch_verified_with`, tested above.
+    #[tokio::test]
+    async fn download_over_the_cap_is_refused() {
+        let body = vec![1u8; 4096];
+        let base = serve_redirects(body.clone(), 8192).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let part = dir.path().join("x.part");
+        let t = Timeouts::default();
+        let p = DownloadPolicy::default();
+
+        let err = stream_to(&format!("{base}/ok"), &sha(&body), &part, t, p, 1000)
+            .await
+            .expect_err("length over cap");
+        assert!(matches!(err, DownloadError::TooLarge(_, 1000)), "{err}");
+        assert!(!part.exists(), "refused before the file is made");
+
+        let err = stream_to(&format!("{base}/big"), &"c".repeat(64), &part, t, p, 5000)
+            .await
+            .expect_err("stream over cap");
+        assert!(matches!(err, DownloadError::TooLarge(_, 5000)), "{err}");
+
+        stream_to(&format!("{base}/ok"), &sha(&body), &part, t, p, 4096)
+            .await
+            .expect("at the cap is fine");
     }
 }

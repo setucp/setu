@@ -303,6 +303,10 @@ impl SystemUnit {
 pub const INSTALL_TIMEOUT: Duration = Duration::from_mins(15);
 /// `backup`/`restore` dump or replace a whole database.
 pub const BACKUP_TIMEOUT: Duration = Duration::from_hours(1);
+/// The read-only commands a panel request waits on (`fetch_logs`,
+/// `fetch_system_logs`, `cert_status`): each is cheap, and a backlog of
+/// them should expire rather than queue (S-M3).
+pub const READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// Everything else.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_mins(2);
 /// Added to `startup_grace_s` for `health`.
@@ -382,7 +386,8 @@ impl Command {
 
     /// TTL of the command (its `expires_at`) and the control plane's
     /// wait: `install` 15 min, `health` grace + 30 s, `backup`/`restore`
-    /// 60 min, everything else 2 min (spec §5).
+    /// 60 min, `fetch_logs`/`fetch_system_logs`/`cert_status` 15 s,
+    /// everything else 2 min (spec §5).
     pub fn default_timeout(&self) -> Duration {
         match self {
             Self::Install { .. } => INSTALL_TIMEOUT,
@@ -390,6 +395,9 @@ impl Command {
                 Duration::from_secs(u64::from(site.startup_grace_s)) + HEALTH_SLACK
             }
             Self::Backup { .. } | Self::Restore { .. } => BACKUP_TIMEOUT,
+            Self::FetchLogs { .. } | Self::FetchSystemLogs { .. } | Self::CertStatus { .. } => {
+                READ_TIMEOUT
+            }
             _ => DEFAULT_TIMEOUT,
         }
     }
@@ -491,6 +499,23 @@ pub struct SiteMetric {
     pub disk_bytes: u64,
 }
 
+/// The most OOM kills one heartbeat carries (the agent keeps the newest;
+/// the control plane drops the oldest of a longer list).
+pub const MAX_OOM_KILLS_PER_HEARTBEAT: usize = 100;
+
+/// One kill of a site's unit by the kernel OOM killer: systemd's
+/// `Failed with result 'oom-kill'` journal entry for `setu-site@<short>`.
+/// `at` is the entry's journal time, so the same kill reported twice
+/// (the agent re-reads an overlapping window) is one row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct OomKill {
+    pub short_id: String,
+    pub at: DateTime<Utc>,
+    /// The unit's memory peak for that run (systemd's `MEMORY_PEAK`),
+    /// when systemd logged one.
+    pub memory_peak_bytes: Option<u64>,
+}
+
 /// Agent heartbeat posted every 15 s. `boot_id` changes whenever the
 /// agent process (or the host) restarts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
@@ -502,6 +527,10 @@ pub struct Heartbeat {
     pub disk_free_mb: u64,
     pub units: Vec<UnitState>,
     pub metrics: Vec<SiteMetric>,
+    /// OOM kills seen in the journal since shortly before the last
+    /// delivered heartbeat (absent from agents before 0.1.11).
+    #[serde(default)]
+    pub oom_kills: Vec<OomKill>,
 }
 
 /// First contact: the agent redeems a single-use join token with a
@@ -880,9 +909,21 @@ mod tests {
                 memory_bytes: 1024,
                 disk_bytes: 2048,
             }],
+            oom_kills: vec![OomKill {
+                short_id: short(),
+                at,
+                memory_peak_bytes: Some(512 << 20),
+            }],
         };
         let v = serde_json::to_value(&hb).unwrap();
-        assert_eq!(serde_json::from_value::<Heartbeat>(v).unwrap(), hb);
+        assert_eq!(serde_json::from_value::<Heartbeat>(v.clone()).unwrap(), hb);
+        // An agent before 0.1.11 sends no `oom_kills`.
+        let mut old = v.clone();
+        old.as_object_mut().unwrap().remove("oom_kills");
+        assert_eq!(
+            serde_json::from_value::<Heartbeat>(old).unwrap().oom_kills,
+            vec![]
+        );
         let inv = InventoryReport {
             units: hb.units.clone(),
             sites_on_disk: vec![short()],
@@ -983,6 +1024,7 @@ mod tests {
                 "install" => min(15),
                 "health" => Duration::from_secs(60 + 30),
                 "backup" | "restore" => min(60),
+                "fetch_logs" | "fetch_system_logs" | "cert_status" => Duration::from_secs(15),
                 _ => min(2),
             };
             assert_eq!(cmd.default_timeout(), want, "{kind}");

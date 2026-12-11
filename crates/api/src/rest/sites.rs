@@ -215,6 +215,21 @@ pub struct SiteDetailOut {
     /// `https://<domain><app.admin_path>`, or `null` when the manifest
     /// names no usable path (or the version row is missing).
     pub admin_url: Option<String>,
+    /// The limits the site runs with (plan values, overrides on top).
+    pub limits: super::limits::LimitsOut,
+    /// The site's OOM kills in the last 24 hours, `null` when none.
+    pub oom: Option<SiteOomOut>,
+}
+
+/// A site killed by the kernel OOM killer at its memory limit.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct SiteOomOut {
+    /// The newest kill.
+    pub last_at: chrono::DateTime<chrono::Utc>,
+    /// The memory peak of that run, when systemd logged it.
+    pub memory_peak_bytes: Option<i64>,
+    /// Kills in the last 24 hours.
+    pub count_24h: i64,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -563,6 +578,8 @@ pub async fn create(
         return Err(AppError::validation("owner_email must contain @"));
     }
     refuse_reserved_domain(&state, &domain).await?;
+    // A new site redirects its `www.` name, so that name is claimed too (S-L4).
+    refuse_reserved_domain(&state, &format!("www.{domain}")).await?;
     // Pre-check for the friendly 409 before resolving env; `create`
     // re-checks inside its transaction.
     if state
@@ -638,7 +655,6 @@ pub async fn create(
                 domain: domain.clone(),
                 owner_email: body.owner_email.clone(),
                 env_sealed: serde_json::json!([]),
-                plan_memory_mb: i64::from(plan.memory_mb),
             },
             |alloc| {
                 setu_jobs::resolve_site_env(
@@ -723,10 +739,23 @@ pub async fn get(
         Err(e) if e.code == ErrorCode::NotFound => None,
         Err(e) => return Err(e),
     };
+    let oom = state
+        .db
+        .oom_kills()
+        .summary(&site.id, state.clock.now())
+        .await?
+        .map(|o| SiteOomOut {
+            last_at: o.at,
+            memory_peak_bytes: o.memory_peak_bytes,
+            count_24h: o.count_24h,
+        });
+    let eff = state.db.limits().effective(&site.id).await?;
     Ok(Json(SiteDetailOut {
         site: SiteOut::from_row(&site),
         metrics,
         admin_url: admin,
+        limits: super::limits::LimitsOut::new(&site.plan_id, &eff),
+        oom,
     }))
 }
 
@@ -1298,7 +1327,8 @@ pub async fn env_reveal(
 /// fails, or the channel reports closed) and the agent is no longer
 /// called. The stream ends on disconnect, after an `error` event with a
 /// fixed message when the agent call fails (details are logged), or
-/// with a `reconnect` event after 30 minutes.
+/// with a `reconnect` event after 30 minutes. Open streams are capped
+/// at 4 per operator and 8 per server (429 past either, S-M3).
 #[utoipa::path(
     get,
     path = "/api/v1/sites/{id}/logs",
@@ -1307,6 +1337,7 @@ pub async fn env_reveal(
         (status = 200, description = "SSE log stream (`data: <line>` events)"),
         (status = 401, body = super::ErrorBody),
         (status = 404, body = super::ErrorBody),
+        (status = 429, body = super::ErrorBody),
     )
 )]
 pub async fn logs(
@@ -1315,14 +1346,17 @@ pub async fn logs(
     Path(id): Path<String>,
 ) -> Result<impl IntoResponse, AppError> {
     use super::sse;
-    require_role(&session, Role::Viewer).await?;
+    let operator = require_role(&session, Role::Viewer).await?;
     let site = state.db.sites().get(&id).await?;
     let server_id = site.server_id.clone();
     let short = site.short_id.clone();
+    let slot = state.log_streams.open(&operator.id, &server_id)?;
 
     let (tx, rx) = mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(32);
     let agent = state.agent.clone();
     tokio::spawn(sse::with_lifetime(tx, move |mut tx| async move {
+        // Held until the stream task ends, however it ends.
+        let _slot = slot;
         let mut cursor: Option<String> = None;
         loop {
             if tx.is_closed() {
@@ -1366,7 +1400,14 @@ pub async fn logs(
             if !sse::offer(&mut tx, sse::KEEP_ALIVE) {
                 return;
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            // A gone client ends the stream (and frees its slot) within
+            // 250 ms, not after the whole 2 s wait (review 75d1ba4).
+            for _ in 0..8 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if tx.is_closed() {
+                    return;
+                }
+            }
         }
     }));
 

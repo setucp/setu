@@ -15,7 +15,7 @@
         "tags": [
           "super::agent"
         ],
-        "summary": "The next undelivered command for this server (200), or 204 when none\narrives within the wait window. The poll subscribes to the\n[`crate::notifier::Notifier`] BEFORE it checks the queue, then sleeps\nuntil a `setu_commands` notification for this server (or the 5 s\nfallback tick) and checks again, so an enqueue racing the check is\nnever missed. Delivery marks the command delivered; a new agent\n`boot_id` requeues delivered commands (spec §5). More than 600 polls\nper server per minute is 429.",
+        "summary": "The next undelivered command for this server (200), or 204 when none\narrives within the wait window. The poll subscribes to the\n[`crate::notifier::Notifier`] BEFORE it checks the queue, then sleeps\nuntil a `setu_commands` notification for this server (or the 5 s\nfallback tick) and checks again, so an enqueue racing the check is\nnever missed. Delivery marks the command delivered; a new agent\n`boot_id` requeues delivered commands (spec §5). More than 600 polls\nper server per minute is 429; a poll that delivers a command is taken\nback, so the limit binds only an agent spinning on an empty queue and\na backlog of read-only commands cannot shut out a job step (S-M3).",
         "operationId": "commands",
         "parameters": [
           {
@@ -136,6 +136,16 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         }
       }
@@ -145,7 +155,7 @@
         "tags": [
           "super::agent"
         ],
-        "summary": "Heartbeat: marks the server `online` and stores the metrics batch\n(the repo upserts both atomically).",
+        "summary": "Heartbeat: marks the server `online` and stores the metrics batch\n(the repo upserts both atomically), then the OOM kills it reports.",
         "operationId": "heartbeat",
         "requestBody": {
           "content": {
@@ -172,6 +182,16 @@
             }
           },
           "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
             "description": "",
             "content": {
               "application/json": {
@@ -282,8 +302,18 @@
           "required": true
         },
         "responses": {
+          "200": {
+            "description": "the same manifest was already published",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublishResponse"
+                }
+              }
+            }
+          },
           "201": {
-            "description": "",
+            "description": "a new version",
             "content": {
               "application/json": {
                 "schema": {
@@ -314,6 +344,16 @@
           },
           "403": {
             "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "the version is published with another manifest",
             "content": {
               "application/json": {
                 "schema": {
@@ -621,7 +661,7 @@
         "tags": [
           "super::jobs"
         ],
-        "summary": "Recent audit rows, newest first (viewer and above — the authz matrix\ngrants viewers every GET).",
+        "summary": "Recent audit rows, newest first (viewer and above — the authz matrix\ngrants viewers every GET). Below owner the rows are masked (S-L5):\nno client `ip`, and no `target` on operator, login and setup rows,\nwhose target is an operator's email or id (`GET /operators` is\nowner-only).",
         "operationId": "audit_list",
         "parameters": [
           {
@@ -664,7 +704,7 @@
         "tags": [
           "super::auth"
         ],
-        "summary": "Log in: verify the argon2id hash, start a fresh session (a new random\ncookie, never the one the request carried: fixation guard) and return\nthe operator. Failures count per client IP (spec §7, behind Caddy or a\ntrusted proxy the forwarded address): 10 within 15 minutes → 429.",
+        "summary": "Log in: verify the argon2id hash, start a fresh session (a new random\ncookie, never the one the request carried: fixation guard) and return\nthe operator. Failures count per client IP (spec §7, behind Caddy or a\ntrusted proxy the forwarded address; an IPv6 client by its /64): 10\nwithin 15 minutes → 429; and per account from any address: 50 within\nan hour → 429 (S-M5), except from an address (an IPv6 /64) the account\nlogged in from in the last 30 days.",
         "operationId": "login",
         "requestBody": {
           "content": {
@@ -1087,6 +1127,16 @@
             }
           },
           "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
             "description": "",
             "content": {
               "application/json": {
@@ -1557,7 +1607,7 @@
         "tags": [
           "super::plans"
         ],
-        "summary": "Update a plan (owner only).",
+        "summary": "Update a plan (owner only). A memory or CPU change queues a\n`limits_update` for every running or stopped site that follows the\nplan; a memory raise that would overfill one of their servers, or a\nfollowing site with an active job, is a 409 and nothing is stored.",
         "operationId": "update",
         "parameters": [
           {
@@ -1586,7 +1636,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/PlanOut"
+                  "$ref": "#/components/schemas/PlanUpdateOut"
                 }
               }
             }
@@ -3473,12 +3523,154 @@
         }
       }
     },
+    "/api/v1/sites/{id}/limits": {
+      "get": {
+        "tags": [
+          "super::limits"
+        ],
+        "summary": "A site's limits (viewer and above), its server's room and its 24 h\nmemory peak.",
+        "operationId": "get",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Site id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LimitsDetailOut"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "super::limits"
+        ],
+        "summary": "Change a site's plan and overrides (operator and above); queues a\n`limits_update` that applies them without a restart. 409 when the site\nis not running or stopped, has an active job, or the new memory does\nnot fit its server; 404 for an unknown plan; 400 when the plan does not\nallow the site's app or an override is out of range (memory\n64..=server memory, CPU 1..=100 per core).",
+        "operationId": "put",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Site id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LimitsPutRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LimitsPutResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/sites/{id}/logs": {
       "get": {
         "tags": [
           "super::sites"
         ],
-        "summary": "Live logs as SSE (viewer and above): `FetchLogs` every 2 s with the\njournal cursor of the previous page, so each line renders once as a\n`data: <line>` event (CR/LF inside a line escaped). Every poll also\nsends a `: keep-alive` comment, so a gone client is noticed (the send\nfails, or the channel reports closed) and the agent is no longer\ncalled. The stream ends on disconnect, after an `error` event with a\nfixed message when the agent call fails (details are logged), or\nwith a `reconnect` event after 30 minutes.",
+        "summary": "Live logs as SSE (viewer and above): `FetchLogs` every 2 s with the\njournal cursor of the previous page, so each line renders once as a\n`data: <line>` event (CR/LF inside a line escaped). Every poll also\nsends a `: keep-alive` comment, so a gone client is noticed (the send\nfails, or the channel reports closed) and the agent is no longer\ncalled. The stream ends on disconnect, after an `error` event with a\nfixed message when the agent call fails (details are logged), or\nwith a `reconnect` event after 30 minutes. Open streams are capped\nat 4 per operator and 8 per server (429 past either, S-M3).",
         "operationId": "logs",
         "parameters": [
           {
@@ -3506,6 +3698,16 @@
             }
           },
           "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "429": {
             "description": "",
             "content": {
               "application/json": {
@@ -4230,7 +4432,7 @@
         "tags": [
           "super::www_redirect"
         ],
-        "summary": "Turn the `www.` redirect on or off (operator and above); queues a route\nupdate. 409 (and nothing stored) when the site has an active job or is\nnot running or stopped.",
+        "summary": "Turn the `www.` redirect on or off (operator and above); queues a route\nupdate. 409 (and nothing stored) when the site has an active job, is\nnot running or stopped, or `www.<domain>` is another site's alias or\ndomain; 400 when that name is reserved (the panel, a server).",
         "operationId": "set",
         "parameters": [
           {
@@ -5954,6 +6156,13 @@
               "$ref": "#/components/schemas/SiteMetric"
             }
           },
+          "oom_kills": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OomKill"
+            },
+            "description": "OOM kills seen in the journal since shortly before the last\ndelivered heartbeat (absent from agents before 0.1.11)."
+          },
           "units": {
             "type": "array",
             "items": {
@@ -6169,6 +6378,124 @@
           }
         }
       },
+      "LimitsDetailOut": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/LimitsOut"
+          },
+          {
+            "type": "object",
+            "required": [
+              "room_mb",
+              "max_cpu_percent"
+            ],
+            "properties": {
+              "max_cpu_percent": {
+                "type": "integer",
+                "format": "int32",
+                "description": "The highest CPU override the server allows (100 per core)."
+              },
+              "peak_memory_mb_24h": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "description": "The site's highest sampled memory in the last 24 hours, in MB."
+              },
+              "room_mb": {
+                "type": "integer",
+                "format": "int64",
+                "description": "The most memory the site could have on its server (its own current\nmemory counted as free), in MB."
+              }
+            }
+          }
+        ],
+        "description": "`GET /sites/{id}/limits`: the limits, and what the change form needs."
+      },
+      "LimitsOut": {
+        "type": "object",
+        "description": "A site's limits as applied, and which of them are its own overrides\n(`null`: the plan's value).",
+        "required": [
+          "plan_id",
+          "memory_mb",
+          "cpu_percent",
+          "disk_mb"
+        ],
+        "properties": {
+          "cpu_override": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "cpu_percent": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "disk_mb": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "memory_mb": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "memory_override": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "plan_id": {
+            "type": "string"
+          }
+        }
+      },
+      "LimitsPutRequest": {
+        "type": "object",
+        "description": "`PUT /sites/{id}/limits` body; a `null` override follows the plan.",
+        "required": [
+          "plan_id"
+        ],
+        "properties": {
+          "cpu_percent": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "memory_mb": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "plan_id": {
+            "type": "string"
+          }
+        }
+      },
+      "LimitsPutResponse": {
+        "type": "object",
+        "description": "The stored limits and the job that applies them.",
+        "required": [
+          "limits",
+          "job"
+        ],
+        "properties": {
+          "job": {
+            "$ref": "#/components/schemas/JobOut"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/LimitsOut"
+          }
+        }
+      },
       "LocalServerRequest": {
         "type": "object",
         "properties": {
@@ -6279,6 +6606,32 @@
           }
         }
       },
+      "OomKill": {
+        "type": "object",
+        "description": "One kill of a site's unit by the kernel OOM killer: systemd's\n`Failed with result 'oom-kill'` journal entry for `setu-site@<short>`.\n`at` is the entry's journal time, so the same kill reported twice\n(the agent re-reads an overlapping window) is one row.",
+        "required": [
+          "short_id",
+          "at"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "memory_peak_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The unit's memory peak for that run (systemd's `MEMORY_PEAK`),\nwhen systemd logged one.",
+            "minimum": 0
+          },
+          "short_id": {
+            "type": "string"
+          }
+        }
+      },
       "OperatorListOut": {
         "type": "object",
         "required": [
@@ -6384,6 +6737,26 @@
             "format": "date-time"
           }
         }
+      },
+      "PlanUpdateOut": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/PlanOut"
+          },
+          {
+            "type": "object",
+            "required": [
+              "sites_updated"
+            ],
+            "properties": {
+              "sites_updated": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        ],
+        "description": "`PUT /plans/{id}` result: the plan and how many sites that follow it\nhad a `limits_update` queued (0 when memory and CPU did not change)."
       },
       "PromptListOut": {
         "type": "object",
@@ -6839,6 +7212,9 @@
           },
           {
             "type": "object",
+            "required": [
+              "limits"
+            ],
             "properties": {
               "admin_url": {
                 "type": [
@@ -6847,6 +7223,10 @@
                 ],
                 "description": "`https://<domain><app.admin_path>`, or `null` when the manifest\nnames no usable path (or the version row is missing)."
               },
+              "limits": {
+                "$ref": "#/components/schemas/LimitsOut",
+                "description": "The limits the site runs with (plan values, overrides on top)."
+              },
               "metrics": {
                 "oneOf": [
                   {
@@ -6854,6 +7234,17 @@
                   },
                   {
                     "$ref": "#/components/schemas/SiteMetricOut"
+                  }
+                ]
+              },
+              "oom": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/SiteOomOut",
+                    "description": "The site's OOM kills in the last 24 hours, `null` when none."
                   }
                 ]
               }
@@ -6973,6 +7364,34 @@
           "memory_bytes": {
             "type": "integer",
             "format": "int64"
+          }
+        }
+      },
+      "SiteOomOut": {
+        "type": "object",
+        "description": "A site killed by the kernel OOM killer at its memory limit.",
+        "required": [
+          "last_at",
+          "count_24h"
+        ],
+        "properties": {
+          "count_24h": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Kills in the last 24 hours."
+          },
+          "last_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The newest kill."
+          },
+          "memory_peak_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The memory peak of that run, when systemd logged it."
           }
         }
       },

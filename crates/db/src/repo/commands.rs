@@ -100,14 +100,16 @@ impl<'a> Commands<'a> {
         let value = to_value(command)?;
         let mut tx = self.pool.begin().await.map_err(map_db_error)?;
         let row = sqlx::query!(
-            "INSERT INTO agent_commands (id, server_id, site_short_id, command, expires_at)
-             VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))
+            "INSERT INTO agent_commands
+                 (id, server_id, site_short_id, command, expires_at, read_only)
+             VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5), $6)
              RETURNING id, created_at, expires_at",
             setu_common::new_id(),
             server_id,
             site_short_id,
             value,
             crate::repo::secs(ttl),
+            command.is_read_only(),
         )
         .fetch_one(&mut *tx)
         .await
@@ -126,8 +128,11 @@ impl<'a> Commands<'a> {
         })
     }
 
-    /// Deliver the server's oldest live `queued` command: rows whose
-    /// `expires_at` passed are first marked `expired` (and redacted).
+    /// Deliver the server's next live `queued` command: job commands
+    /// before read-only ones ([`setu_proto::Command::is_read_only`]), each
+    /// oldest first, so a viewer's log fetches never hold up a job step
+    /// (S-M3). Rows whose `expires_at` passed are first marked `expired`
+    /// (and redacted).
     pub async fn next_for(
         &self,
         server_id: &str,
@@ -147,7 +152,7 @@ impl<'a> Commands<'a> {
              WHERE id = (
                  SELECT id FROM agent_commands
                  WHERE server_id = $1 AND status = 'queued' AND expires_at > now()
-                 ORDER BY created_at, id
+                 ORDER BY read_only, created_at, id
                  FOR UPDATE SKIP LOCKED
                  LIMIT 1
              )

@@ -6,7 +6,7 @@ use sqlx::PgPool;
 
 use crate::{map_db_error, AppError};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, sqlx::FromRow)]
 pub struct Plan {
     pub id: String,
     pub name: String,

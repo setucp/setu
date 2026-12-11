@@ -1,6 +1,6 @@
 import { SkeletonRows } from "@/components/ui/skeleton";
 import { ErrorText } from "@/components/ErrorText";
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { SiteLimits } from "@/components/SiteLimits";
 import { useSite } from "@/lib/api";
 import { ApiError } from "@/lib/client";
@@ -12,6 +12,7 @@ export const Route = createFileRoute("/sites/$id/limits")({
 function SiteLimitsTab() {
   const { id } = Route.useParams();
   const site = useSite(id);
+  const navigate = useNavigate({ from: Route.fullPath });
 
   if (site.isPending) {
     return <SkeletonRows rows={3} />;
@@ -22,5 +23,10 @@ function SiteLimitsTab() {
   if (site.data === undefined) {
     return <SkeletonRows rows={3} />;
   }
-  return <SiteLimits site={site.data} />;
+  return (
+    <SiteLimits
+      site={site.data}
+      onSubmitted={(jobId) => void navigate({ to: "/jobs/$id", params: { id: jobId } })}
+    />
+  );
 }

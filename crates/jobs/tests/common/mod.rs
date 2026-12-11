@@ -145,7 +145,12 @@ pub async fn setup(manifest_src: &str) -> (setu_testkit::TestDb, Fx) {
     let manifest = Manifest::parse(manifest_src)
         .unwrap_or_else(|errors| panic!("test manifest must parse: {errors:?}"));
     let manifest_json = serde_json::to_value(&manifest).unwrap();
-    let app_version = db.apps().upsert_version(&manifest_json).await.unwrap();
+    let app_version = db
+        .apps()
+        .publish_version(&manifest_json)
+        .await
+        .unwrap()
+        .version;
 
     let plan = db.plans().seed_default().await.unwrap();
     let site = create_site(
@@ -159,7 +164,6 @@ pub async fn setup(manifest_src: &str) -> (setu_testkit::TestDb, Fx) {
             domain: "hello.example.com".to_string(),
             owner_email: "owner@example.com".to_string(),
             env_sealed: json!([]),
-            plan_memory_mb: i64::from(plan.memory_mb),
         },
     )
     .await;
@@ -184,7 +188,7 @@ pub async fn publish_version(db: &Db, manifest_src: &str) {
     let manifest = Manifest::parse(manifest_src)
         .unwrap_or_else(|errors| panic!("test manifest must parse: {errors:?}"));
     let manifest_json = serde_json::to_value(&manifest).unwrap();
-    db.apps().upsert_version(&manifest_json).await.unwrap();
+    db.apps().publish_version(&manifest_json).await.unwrap();
 }
 
 pub fn test_sealer() -> Sealer {
@@ -211,7 +215,6 @@ pub fn ctx_with_logs(db: Db, agent: &FakeAgent) -> (JobCtx, Arc<Mutex<Vec<String
 /// same server.
 pub async fn add_site(db: &Db, like: &str, domain: &str) -> String {
     let base = db.sites().get(like).await.unwrap();
-    let plan = db.plans().get(&base.plan_id).await.unwrap();
     create_site(
         db,
         &NewSite {
@@ -223,7 +226,6 @@ pub async fn add_site(db: &Db, like: &str, domain: &str) -> String {
             domain: domain.to_string(),
             owner_email: "owner@example.com".to_string(),
             env_sealed: json!([]),
-            plan_memory_mb: i64::from(plan.memory_mb),
         },
     )
     .await

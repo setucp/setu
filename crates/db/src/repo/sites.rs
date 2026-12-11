@@ -86,8 +86,6 @@ pub struct NewSite {
     pub domain: String,
     pub owner_email: String,
     pub env_sealed: Value,
-    /// The plan's memory (MB) counted for this site's admission.
-    pub plan_memory_mb: i64,
 }
 
 impl std::fmt::Debug for NewSite {
@@ -101,7 +99,6 @@ impl std::fmt::Debug for NewSite {
             .field("domain", &self.domain)
             .field("env_sealed", &"[redacted]")
             .field("owner_email", &self.owner_email)
-            .field("plan_memory_mb", &self.plan_memory_mb)
             .finish()
     }
 }
@@ -152,9 +149,14 @@ fn db_err(e: sqlx::Error) -> CreateError {
     CreateError::Db(map_db_error(e))
 }
 
-/// Capacity rule: other sites' plan memory + this site + 256 MB
+/// Capacity rule: other sites' effective memory (override, else plan) + this site + 256 MB
 /// (+ 512 MB on the control plane's server) ≤ 85 % of memory.
-fn fits(memory_mb: Option<i64>, used_mb: i64, need_mb: i64, is_control_plane: bool) -> bool {
+pub(crate) fn fits(
+    memory_mb: Option<i64>,
+    used_mb: i64,
+    need_mb: i64,
+    is_control_plane: bool,
+) -> bool {
     let Some(mem) = memory_mb.filter(|m| *m > 0) else {
         return false;
     };
@@ -167,7 +169,7 @@ fn fits(memory_mb: Option<i64>, used_mb: i64, need_mb: i64, is_control_plane: bo
 }
 
 /// Memory left under the 85 % line (overheads excluded), for ranking.
-fn free_mb(memory_mb: Option<i64>, used_mb: i64, is_control_plane: bool) -> i64 {
+pub(crate) fn free_mb(memory_mb: Option<i64>, used_mb: i64, is_control_plane: bool) -> i64 {
     let cp = if is_control_plane {
         CONTROL_PLANE_OVERHEAD_MB
     } else {
@@ -217,6 +219,18 @@ impl<'a> Sites<'a> {
         F: FnOnce(&Allocation) -> Result<Value, AppError>,
     {
         let mut tx = self.pool.begin().await.map_err(db_err)?;
+        // The plan's memory, read under a share lock in this transaction: a
+        // plan edit that commits first is seen, and one that starts later
+        // waits for this create (and then counts the new site). Plan before
+        // hosts and server, the order `update_plan` and `change_with_job` use.
+        let plan_memory_mb: i64 = i64::from(
+            sqlx::query_scalar::<_, i32>("SELECT memory_mb FROM plans WHERE id = $1 FOR SHARE")
+                .bind(&new.plan_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?
+                .ok_or_else(|| AppError::not_found("plan not found"))?,
+        );
         crate::repo::aliases::lock_hosts(&mut tx).await?;
 
         let taken: Option<String> =
@@ -247,6 +261,27 @@ impl<'a> Sites<'a> {
         if www_aliased.is_some() {
             return Err(CreateError::DomainTaken);
         }
+        // ... and not another site's domain (S-L4).
+        let www_site: Option<String> = sqlx::query_scalar("SELECT id FROM sites WHERE domain = $1")
+            .bind(format!("www.{}", new.domain))
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db_err)?;
+        if www_site.is_some() {
+            return Err(CreateError::DomainTaken);
+        }
+        // A `www.<x>` domain is taken while site `<x>` redirects it.
+        if let Some(apex) = new.domain.strip_prefix("www.") {
+            let redirected: Option<String> =
+                sqlx::query_scalar("SELECT id FROM sites WHERE domain = $1 AND www_redirect")
+                    .bind(apex)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
+            if redirected.is_some() {
+                return Err(CreateError::DomainTaken);
+            }
+        }
 
         let server_id = match &new.server_id {
             Some(id) => id.clone(),
@@ -255,8 +290,9 @@ impl<'a> Sites<'a> {
                 // locked and re-checked below.
                 let candidates = sqlx::query!(
                     "SELECT s.id, s.memory_mb, s.is_control_plane,
-                            COALESCE((SELECT SUM(p.memory_mb) FROM sites x
+                            COALESCE((SELECT SUM(COALESCE(l.memory_mb, p.memory_mb)) FROM sites x
                                       JOIN plans p ON p.id = x.plan_id
+                                      LEFT JOIN site_limits l ON l.site_id = x.id
                                       WHERE x.server_id = s.id), 0)::BIGINT AS \"used!\"
                      FROM servers s
                      WHERE s.joined_at IS NOT NULL AND NOT s.cordoned
@@ -272,7 +308,7 @@ impl<'a> Sites<'a> {
                 }
                 candidates
                     .into_iter()
-                    .filter(|c| fits(c.memory_mb, c.used, new.plan_memory_mb, c.is_control_plane))
+                    .filter(|c| fits(c.memory_mb, c.used, plan_memory_mb, c.is_control_plane))
                     .max_by_key(|c| free_mb(c.memory_mb, c.used, c.is_control_plane))
                     .map(|c| c.id)
                     .ok_or(CreateError::NoCapacity)?
@@ -298,19 +334,16 @@ impl<'a> Sites<'a> {
         if !server.online {
             return Err(CreateError::ServerOffline);
         }
-        let used: i64 = sqlx::query_scalar!(
-            "SELECT COALESCE(SUM(p.memory_mb), 0)::BIGINT AS \"used!\"
-             FROM sites s JOIN plans p ON p.id = s.plan_id
-             WHERE s.server_id = $1",
-            server.id,
-        )
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(db_err)?;
+        let used: i64 = sqlx::query_scalar(crate::repo::limits::USED_MB_SQL)
+            .bind(&server.id)
+            .bind(None::<String>)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db_err)?;
         if !fits(
             server.memory_mb,
             used,
-            new.plan_memory_mb,
+            plan_memory_mb,
             server.is_control_plane,
         ) {
             return Err(CreateError::NoCapacity);
@@ -429,7 +462,8 @@ impl<'a> Sites<'a> {
 
     /// Store the `www.` redirect setting and queue the [`ROUTE_JOB`] that
     /// applies it, in one transaction (`conflict` when the site has an
-    /// active job: nothing changes then).
+    /// active job, or when turning it on and `www.<domain>` is another
+    /// site's alias or domain: nothing changes then).
     pub async fn set_www_redirect_with_route_job(
         &self,
         id: &str,
@@ -451,6 +485,21 @@ impl<'a> Sites<'a> {
             if let Some(host) = clash {
                 return Err(AppError::conflict(format!(
                     "{host} is an alias of another site"
+                )));
+            }
+            // ... nor another site's domain (S-L4): Caddy routes are
+            // first-match, so a second route would shadow that site.
+            let site_clash: Option<String> = sqlx::query_scalar(
+                "SELECT o.domain FROM sites o JOIN sites s ON s.id = $1
+                 WHERE o.domain = 'www.' || s.domain AND o.id <> $1",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_db_error)?;
+            if let Some(host) = site_clash {
+                return Err(AppError::conflict(format!(
+                    "{host} is the domain of another site"
                 )));
             }
         }

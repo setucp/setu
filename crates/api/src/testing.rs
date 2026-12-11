@@ -35,6 +35,10 @@ pub struct TestOptions {
     pub public_url: Option<url::Url>,
     /// Per-server agent poll ceiling (default 600/min).
     pub agent_poll_limit: Option<usize>,
+    /// Per-server heartbeat ceiling (default 30/min).
+    pub agent_heartbeat_limit: Option<usize>,
+    /// Per-server command-result ceiling (default 600/min).
+    pub agent_result_limit: Option<usize>,
     /// `trusted_proxies` (default `127.0.0.1/32`).
     pub trusted_proxies: Option<Vec<ipnet::IpNet>>,
     /// The `listen` the config reports (the server itself always serves
@@ -45,6 +49,8 @@ pub struct TestOptions {
     pub fetcher: Option<Arc<dyn crate::follow::ManifestFetcher>>,
     /// The DNS resolver (default: the system's).
     pub resolver: Option<Arc<dyn crate::dns::DomainResolver>>,
+    /// `alert_webhook` (default: none).
+    pub alert_webhook: Option<setu_common::AlertWebhook>,
 }
 
 /// A running control plane for integration tests.
@@ -149,6 +155,7 @@ impl TestServer {
                 .trusted_proxies
                 .unwrap_or_else(|| vec!["127.0.0.1/32".parse().expect("loopback net")]),
             data_dir: data_dir.path().to_path_buf(),
+            alert_webhook: opts.alert_webhook,
         };
         let sealer = Sealer::new(&secret);
         let mut state = crate::AppState::new(
@@ -160,6 +167,12 @@ impl TestServer {
         );
         if let Some(limit) = opts.agent_poll_limit {
             state = state.with_agent_poll_limit(limit);
+        }
+        if let Some(limit) = opts.agent_heartbeat_limit {
+            state = state.with_agent_heartbeat_limit(limit);
+        }
+        if let Some(limit) = opts.agent_result_limit {
+            state = state.with_agent_result_limit(limit);
         }
         if let Some(fetcher) = opts.fetcher {
             state = state.with_fetcher(fetcher);

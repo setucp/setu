@@ -220,7 +220,7 @@ pnpm -C ui lint && pnpm -C ui typecheck && pnpm -C ui test
 bash scripts/build-ui.sh    # production bundle for `cargo build`
 
 # end-to-end proofs (see docs/E2E.md)
-SETU_E2E_DIR=/tmp/setu-e2e bash scripts/e2e.sh                  # 14 assertions in a systemd container
+SETU_E2E_DIR=/tmp/setu-e2e bash scripts/e2e.sh                  # 15 assertions in a systemd container
 SETU_INSTALL_DIR=/tmp/setu-install bash scripts/test-install.sh  # the installer, 9 assertions
 
 bash scripts/check-links.sh # relative links in the docs

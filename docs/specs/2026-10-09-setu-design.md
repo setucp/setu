@@ -338,6 +338,7 @@ and recording ownership (R67). Verbs:
 | `backup` | `{ dirs: [name] }` | streams a `tar.zst` (tar + zstd crates, R31) of `data/<dir>`… to **stdout** as root, walking `data/` through file descriptors without following links (symlinks and special files are skipped; a missing dir is skipped); the agent writes the stream into `/var/lib/setu/backups/<short>/<backup_id>/dirs.tar.zst` |
 | `restore` | `{ dirs: [name] }` + `tar.zst` on **stdin** | requires the unit inactive; extracts into a root-owned staging dir with the same entry rules as `install`, accepting only the requested dirs, `chown -R` to the site user (dirs 0750, files 0640 or 0750), then per dir renames the old `data/<dir>` into staging and the new one into `data/` (two `renameat`s, not an exchange: `renameat2` is glibc-only in nix and the release is musl, R60), then removes staging |
 | `site-remove` | `{}` | `disable --now` the unit, remove the drop-in directory, `daemon-reload`, `userdel`, `rm -rf` the site tree; idempotent |
+| `own-port` | `{port}` | add the `site_own` firewall lines to a drop-in written before them, `daemon-reload`; add the element when the unit is active (S-M2) |
 
 Not a helper verb: `install-system` (writes the template unit, the
 agent unit, sudoers, Caddy config and firewall unit) runs only as real
@@ -369,7 +370,7 @@ rejects `requiretty` (R70):
 
 ```
 setu ALL=(root) NOPASSWD: /opt/setu/setu helper *
-setu ALL=(postgres) NOPASSWD: /usr/bin/psql, /usr/bin/pg_dump, /usr/bin/pg_restore
+setu ALL=(postgres) NOPASSWD: /usr/bin/psql, /usr/bin/pg_dump
 ```
 
 `helper *` is safe because every verb's only arguments are `--site
@@ -598,8 +599,12 @@ do not survive: psql `DROP DATABASE … WITH (FORCE)`, then
 create-role-if-absent / create-database-if-absent / `REVOKE` without a
 `\set pw` (the role and its password survive the drop; a missing role
 is created `LOGIN` without a password until the next
-`create_database`), then `pg_restore --no-owner --role=<site role> -d
-<db>` from stdin (R81). Dirs are restored by the helper (fresh staging,
+`create_database`), then `pg_restore --no-owner --no-privileges
+--role=<site role>` from stdin (R81), run as `setu` (not through sudo)
+and logged in over TCP as `setu_restore_<short>`, a role made for that
+restore (one connection, a day's validity, membership in the site role
+only), locked and dropped after (S-H1: a dump is site code and must not
+run in a superuser session). Dirs are restored by the helper (fresh staging,
 swap), with the unit stopped.
 
 ## 5. Agent protocol
@@ -1016,7 +1021,8 @@ separator `_`, nested `__`, R5): `listen` (`unix:<abs path>` or
 `bind_addr`, R48), `database_url`, `secret_key` (64 hex), `public_url`,
 `trusted_proxies` (CIDRs or bare IPs; env form comma-separated; default
 `["127.0.0.1/32"]`, R50), `data_dir` (default `/var/lib/setu`, R47).
-`setu backup --out <file>` runs `pg_dump -Fc -w -f <file>` with
+`setu backup --out <file>` runs `pg_dump -Fc -w` into `<file>.partial`
+(created `O_EXCL`, given as stdout, renamed on success; S-M4) with
 `PGHOST/PGPORT/PGUSER/PGDATABASE/PGPASSWORD` (and `PGSSLMODE`) from the
 configured URL in the child's environment, never argv (R113). `setu
 setting set` accepts only `tls_internal` with `true`/`false`; the setup

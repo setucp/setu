@@ -134,7 +134,7 @@ impl Ctx {
 }
 
 fn unique(suffix: &str) -> String {
-    format!("{suffix}-{}", setu_common::new_id()[..8].to_lowercase())
+    format!("{suffix}-{}", setu_common::new_id()[18..].to_lowercase())
 }
 
 #[tokio::test]
@@ -378,10 +378,11 @@ async fn route_matrix() {
         401,
         403,
         201,
-        201,
+        200,
     )
     .await;
-    // NOTE: operator and owner publish the same version; upsert makes both 201.
+    // NOTE: operator and owner publish the same manifest: the operator's
+    // publish creates it (201), the owner's is the S-L3 no-op (200).
     ctx.row(
         "GET",
         "/api/v1/apps/hello/versions",

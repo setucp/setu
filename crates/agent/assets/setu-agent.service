@@ -10,6 +10,10 @@ Group=setu
 ExecStart=/opt/setu/setu agent run
 Restart=always
 RestartSec=2
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
 
 [Install]
 WantedBy=multi-user.target

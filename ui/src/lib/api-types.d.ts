@@ -19,7 +19,9 @@ export interface paths {
          *     fallback tick) and checks again, so an enqueue racing the check is
          *     never missed. Delivery marks the command delivered; a new agent
          *     `boot_id` requeues delivered commands (spec §5). More than 600 polls
-         *     per server per minute is 429.
+         *     per server per minute is 429; a poll that delivers a command is taken
+         *     back, so the limit binds only an agent spinning on an empty queue and
+         *     a backlog of read-only commands cannot shut out a job step (S-M3).
          */
         get: operations["commands"];
         put?: never;
@@ -65,7 +67,7 @@ export interface paths {
         put?: never;
         /**
          * Heartbeat: marks the server `online` and stores the metrics batch
-         *     (the repo upserts both atomically).
+         *     (the repo upserts both atomically), then the OOM kills it reports.
          */
         post: operations["heartbeat"];
         delete?: never;
@@ -217,7 +219,10 @@ export interface paths {
         };
         /**
          * Recent audit rows, newest first (viewer and above — the authz matrix
-         *     grants viewers every GET).
+         *     grants viewers every GET). Below owner the rows are masked (S-L5):
+         *     no client `ip`, and no `target` on operator, login and setup rows,
+         *     whose target is an operator's email or id (`GET /operators` is
+         *     owner-only).
          */
         get: operations["audit_list"];
         put?: never;
@@ -241,7 +246,10 @@ export interface paths {
          * Log in: verify the argon2id hash, start a fresh session (a new random
          *     cookie, never the one the request carried: fixation guard) and return
          *     the operator. Failures count per client IP (spec §7, behind Caddy or a
-         *     trusted proxy the forwarded address): 10 within 15 minutes → 429.
+         *     trusted proxy the forwarded address; an IPv6 client by its /64): 10
+         *     within 15 minutes → 429; and per account from any address: 50 within
+         *     an hour → 429 (S-M5), except from an address (an IPv6 /64) the account
+         *     logged in from in the last 30 days.
          */
         post: operations["login"];
         delete?: never;
@@ -533,7 +541,12 @@ export interface paths {
         };
         /** One plan (viewer and above). */
         get: operations["get"];
-        /** Update a plan (owner only). */
+        /**
+         * Update a plan (owner only). A memory or CPU change queues a
+         *     `limits_update` for every running or stopped site that follows the
+         *     plan; a memory raise that would overfill one of their servers, or a
+         *     following site with an active job, is a 409 and nothing is stored.
+         */
         put: operations["update"];
         post?: never;
         delete?: never;
@@ -935,6 +948,34 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/sites/{id}/limits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * A site's limits (viewer and above), its server's room and its 24 h
+         *     memory peak.
+         */
+        get: operations["get"];
+        /**
+         * Change a site's plan and overrides (operator and above); queues a
+         *     `limits_update` that applies them without a restart. 409 when the site
+         *     is not running or stopped, has an active job, or the new memory does
+         *     not fit its server; 404 for an unknown plan; 400 when the plan does not
+         *     allow the site's app or an override is out of range (memory
+         *     64..=server memory, CPU 1..=100 per core).
+         */
+        put: operations["put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/sites/{id}/logs": {
         parameters: {
             query?: never;
@@ -950,7 +991,8 @@ export interface paths {
          *     fails, or the channel reports closed) and the agent is no longer
          *     called. The stream ends on disconnect, after an `error` event with a
          *     fixed message when the agent call fails (details are logged), or
-         *     with a `reconnect` event after 30 minutes.
+         *     with a `reconnect` event after 30 minutes. Open streams are capped
+         *     at 4 per operator and 8 per server (429 past either, S-M3).
          */
         get: operations["logs"];
         put?: never;
@@ -1107,8 +1149,9 @@ export interface paths {
         get?: never;
         /**
          * Turn the `www.` redirect on or off (operator and above); queues a route
-         *     update. 409 (and nothing stored) when the site has an active job or is
-         *     not running or stopped.
+         *     update. 409 (and nothing stored) when the site has an active job, is
+         *     not running or stopped, or `www.<domain>` is another site's alias or
+         *     domain; 400 when that name is reserved (the panel, a server).
          */
         put: operations["set"];
         post?: never;
@@ -1635,6 +1678,11 @@ export interface components {
             /** Format: int64 */
             mem_free_mb: number;
             metrics: components["schemas"]["SiteMetric"][];
+            /**
+             * @description OOM kills seen in the journal since shortly before the last
+             *     delivered heartbeat (absent from agents before 0.1.11).
+             */
+            oom_kills?: components["schemas"]["OomKill"][];
             units: components["schemas"]["UnitState"][];
         };
         JobListOut: {
@@ -1713,6 +1761,55 @@ export interface components {
             /** Format: int32 */
             memory_mb: number;
         };
+        /** @description `GET /sites/{id}/limits`: the limits, and what the change form needs. */
+        LimitsDetailOut: components["schemas"]["LimitsOut"] & {
+            /**
+             * Format: int32
+             * @description The highest CPU override the server allows (100 per core).
+             */
+            max_cpu_percent: number;
+            /**
+             * Format: int64
+             * @description The site's highest sampled memory in the last 24 hours, in MB.
+             */
+            peak_memory_mb_24h?: number | null;
+            /**
+             * Format: int64
+             * @description The most memory the site could have on its server (its own current
+             *     memory counted as free), in MB.
+             */
+            room_mb: number;
+        };
+        /**
+         * @description A site's limits as applied, and which of them are its own overrides
+         *     (`null`: the plan's value).
+         */
+        LimitsOut: {
+            /** Format: int32 */
+            cpu_override?: number | null;
+            /** Format: int32 */
+            cpu_percent: number;
+            /** Format: int32 */
+            disk_mb: number;
+            /** Format: int32 */
+            memory_mb: number;
+            /** Format: int32 */
+            memory_override?: number | null;
+            plan_id: string;
+        };
+        /** @description `PUT /sites/{id}/limits` body; a `null` override follows the plan. */
+        LimitsPutRequest: {
+            /** Format: int32 */
+            cpu_percent?: number | null;
+            /** Format: int32 */
+            memory_mb?: number | null;
+            plan_id: string;
+        };
+        /** @description The stored limits and the job that applies them. */
+        LimitsPutResponse: {
+            job: components["schemas"]["JobOut"];
+            limits: components["schemas"]["LimitsOut"];
+        };
         LocalServerRequest: {
             /** @description Explicit server name; defaults to the machine's hostname. */
             name?: string | null;
@@ -1749,6 +1846,23 @@ export interface components {
             enabled: boolean;
             job: components["schemas"]["JobOut"];
         };
+        /**
+         * @description One kill of a site's unit by the kernel OOM killer: systemd's
+         *     `Failed with result 'oom-kill'` journal entry for `setu-site@<short>`.
+         *     `at` is the entry's journal time, so the same kill reported twice
+         *     (the agent re-reads an overlapping window) is one row.
+         */
+        OomKill: {
+            /** Format: date-time */
+            at: string;
+            /**
+             * Format: int64
+             * @description The unit's memory peak for that run (systemd's `MEMORY_PEAK`),
+             *     when systemd logged one.
+             */
+            memory_peak_bytes?: number | null;
+            short_id: string;
+        };
         OperatorListOut: {
             operators: components["schemas"]["OperatorOut"][];
         };
@@ -1779,6 +1893,13 @@ export interface components {
             name: string;
             /** Format: date-time */
             updated_at: string;
+        };
+        /**
+         * @description `PUT /plans/{id}` result: the plan and how many sites that follow it
+         *     had a `limits_update` queued (0 when memory and CPU did not change).
+         */
+        PlanUpdateOut: components["schemas"]["PlanOut"] & {
+            sites_updated: number;
         };
         PromptListOut: {
             prompts: components["schemas"]["PromptOut"][];
@@ -1946,7 +2067,10 @@ export interface components {
              *     names no usable path (or the version row is missing).
              */
             admin_url?: string | null;
+            /** @description The limits the site runs with (plan values, overrides on top). */
+            limits: components["schemas"]["LimitsOut"];
             metrics?: null | components["schemas"]["SiteMetricOut"];
+            oom?: null | components["schemas"]["SiteOomOut"];
         };
         SiteJobResponse: {
             job: components["schemas"]["JobOut"];
@@ -1984,6 +2108,24 @@ export interface components {
             disk_bytes: number;
             /** Format: int64 */
             memory_bytes: number;
+        };
+        /** @description A site killed by the kernel OOM killer at its memory limit. */
+        SiteOomOut: {
+            /**
+             * Format: int64
+             * @description Kills in the last 24 hours.
+             */
+            count_24h: number;
+            /**
+             * Format: date-time
+             * @description The newest kill.
+             */
+            last_at: string;
+            /**
+             * Format: int64
+             * @description The memory peak of that run, when systemd logged it.
+             */
+            memory_peak_bytes?: number | null;
         };
         /** @description One site row (the sealed `env` is never included; see `./env`). */
         SiteOut: {
@@ -2198,6 +2340,14 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorBody"];
                 };
             };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
         };
     };
     heartbeat: {
@@ -2229,6 +2379,14 @@ export interface operations {
                 };
             };
             401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2317,6 +2475,16 @@ export interface operations {
             };
         };
         responses: {
+            /** @description the same manifest was already published */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublishResponse"];
+                };
+            };
+            /** @description a new version */
             201: {
                 headers: {
                     [name: string]: unknown;
@@ -2342,6 +2510,15 @@ export interface operations {
                 };
             };
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            /** @description the version is published with another manifest */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -2935,6 +3112,14 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorBody"];
                 };
             };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
         };
     };
     openapi_json: {
@@ -3329,7 +3514,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["PlanOut"];
+                    "application/json": components["schemas"]["PlanUpdateOut"];
                 };
             };
             400: {
@@ -4728,6 +4913,110 @@ export interface operations {
             };
         };
     };
+    get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Site id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LimitsDetailOut"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
+    put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Site id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LimitsPutRequest"];
+            };
+        };
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LimitsPutResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+        };
+    };
     logs: {
         parameters: {
             query?: never;
@@ -4756,6 +5045,14 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorBody"];
+                };
+            };
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };

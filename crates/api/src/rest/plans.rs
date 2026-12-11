@@ -58,6 +58,15 @@ pub struct PlanLimitsIn {
     pub disk_mb: u32,
 }
 
+/// `PUT /plans/{id}` result: the plan and how many sites that follow it
+/// had a `limits_update` queued (0 when memory and CPU did not change).
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PlanUpdateOut {
+    #[serde(flatten)]
+    pub plan: PlanOut,
+    pub sites_updated: usize,
+}
+
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CreatePlanRequest {
     pub name: String,
@@ -172,14 +181,17 @@ pub async fn get(
     Ok(Json(PlanOut::from_row(&plan)))
 }
 
-/// Update a plan (owner only).
+/// Update a plan (owner only). A memory or CPU change queues a
+/// `limits_update` for every running or stopped site that follows the
+/// plan; a memory raise that would overfill one of their servers, or a
+/// following site with an active job, is a 409 and nothing is stored.
 #[utoipa::path(
     put,
     path = "/api/v1/plans/{id}",
     params(("id" = String, Path, description = "Plan id")),
     request_body = UpdatePlanRequest,
     responses(
-        (status = 200, body = PlanOut),
+        (status = 200, body = PlanUpdateOut),
         (status = 400, body = super::ErrorBody),
         (status = 401, body = super::ErrorBody),
         (status = 403, body = super::ErrorBody),
@@ -199,14 +211,17 @@ pub async fn update(
         return Err(AppError::validation("plan name must not be empty"));
     }
     let plan = new_plan(body.name.trim(), &body.limits, body.allowed_app_ids)?;
-    let plan = state.db.plans().update(&id, &plan).await?;
+    let done = state.db.limits().update_plan(&id, &plan).await?;
     audit(
         &state.db,
         Some(&caller.id),
         "plan.update",
-        Some(&plan.id),
+        Some(&done.plan.id),
         ip.as_deref(),
     )
     .await;
-    Ok(Json(PlanOut::from_row(&plan)))
+    Ok(Json(PlanUpdateOut {
+        plan: PlanOut::from_row(&done.plan),
+        sites_updated: done.jobs.len(),
+    }))
 }

@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use setu_api::testing::TestServer;
 use setu_jobs::testing::FakeAgent;
 use setu_jobs::AgentClient;
+use setu_proto::Command;
 use setu_testkit::TestDb;
 use sqlx::Row;
 
@@ -26,7 +27,7 @@ fn agent_client() -> reqwest::Client {
 #[allow(clippy::unreadable_literal)] // reviewed: kept as-is (R150)
 async fn joined(srv: &TestServer, name: &str) -> (String, String) {
     let owner = srv.login_as_owner().await;
-    let unique = format!("{name}-{}", setu_common::new_id()[..8].to_lowercase());
+    let unique = format!("{name}-{}", setu_common::new_id()[18..].to_lowercase());
     let resp = owner
         .post(srv.url("/api/v1/servers"))
         .json(&json!({"name": unique}))
@@ -381,7 +382,7 @@ async fn heartbeat_updates_last_seen_and_metrics() {
     // Metrics reference sites (FK), so create the app + site rows first.
     srv.db
         .apps()
-        .upsert_version(&json!({"app": {"id": "hello", "name": "Hello", "version": "0.1.0"}}))
+        .publish_version(&json!({"app": {"id": "hello", "name": "Hello", "version": "0.1.0"}}))
         .await
         .expect("upsert app");
     let plan = srv.db.plans().seed_default().await.expect("seed plan");
@@ -397,7 +398,6 @@ async fn heartbeat_updates_last_seen_and_metrics() {
             domain: "hello-1.example.com".to_string(),
             owner_email: "owner@example.com".to_string(),
             env_sealed: json!([]),
-            plan_memory_mb: 64,
         })
         .await
         .expect("create site");
@@ -670,7 +670,7 @@ async fn heartbeat_ignores_foreign_site_metrics() {
 
     srv.db
         .apps()
-        .upsert_version(&json!({"app": {"id": "hello", "name": "Hello", "version": "0.1.0"}}))
+        .publish_version(&json!({"app": {"id": "hello", "name": "Hello", "version": "0.1.0"}}))
         .await
         .expect("upsert app");
     let plan = srv.db.plans().seed_default().await.expect("seed plan");
@@ -686,12 +686,11 @@ async fn heartbeat_ignores_foreign_site_metrics() {
                 domain: domain.to_string(),
                 owner_email: "owner@example.com".to_string(),
                 env_sealed: json!([]),
-                plan_memory_mb: 64,
             })
             .await
             .expect("create site")
     };
-    let unique = setu_common::new_id()[..8].to_lowercase();
+    let unique = setu_common::new_id()[18..].to_lowercase();
     let site_own = mk_site(
         &server_a,
         &format!("own-{unique}"),
@@ -822,6 +821,69 @@ async fn agent_poll_rate_limit_429() {
     assert_eq!(err["error"]["code"], json!("rate_limited"));
 }
 
+/// Review 75d1ba4, 1: polls that deliver commands are not counted, so a
+/// backlog of read-only commands larger than the limit does not shut the
+/// server's queue; the job step queued after it is delivered at once.
+#[tokio::test]
+async fn polls_that_deliver_do_not_use_up_the_poll_limit() {
+    let tdb = TestDb::new().await;
+    let srv = TestServer::spawn_with_agent_poll_limit(tdb, FakeAgent::new(), 3).await;
+    let (server_id, server_token) = joined(&srv, "rate-deliver").await;
+    let agent = agent_client();
+    let poll = || async {
+        agent
+            .get(srv.url("/agent/v1/commands?wait=0"))
+            .bearer_auth(&server_token)
+            .send()
+            .await
+            .expect("poll sends")
+    };
+    for i in 0..5 {
+        srv.state
+            .db
+            .commands()
+            .enqueue(
+                &server_id,
+                None,
+                &Command::CertStatus {
+                    site: "abcd1234".to_string(),
+                    domain: format!("c{i}.example.com"),
+                },
+                Duration::from_secs(15),
+            )
+            .await
+            .expect("enqueue");
+    }
+    for _ in 0..5 {
+        assert_eq!(poll().await.status(), reqwest::StatusCode::OK);
+    }
+    srv.state
+        .db
+        .commands()
+        .enqueue(
+            &server_id,
+            Some("abcd1234"),
+            &Command::Stop {
+                site: "abcd1234".to_string(),
+            },
+            Duration::from_mins(2),
+        )
+        .await
+        .expect("enqueue");
+    let resp = poll().await;
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let env: Value = resp.json().await.expect("envelope");
+    assert_eq!(env["command"]["kind"], json!("stop"));
+    // Empty polls still count: three, then 429.
+    for _ in 0..3 {
+        assert_eq!(poll().await.status(), reqwest::StatusCode::NO_CONTENT);
+    }
+    assert_eq!(
+        poll().await.status(),
+        reqwest::StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
 async fn heartbeat_status(srv: &TestServer, token: &str) -> reqwest::StatusCode {
     agent_client()
         .post(srv.url("/agent/v1/heartbeat"))
@@ -917,5 +979,397 @@ async fn rotate_join_command_trusts_caddy_ca_under_tls_internal() {
         json!(
             "setu agent join --ca /var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt"
         )
+    );
+}
+
+/// S-L13: heartbeats are limited per server like the polls.
+#[tokio::test]
+async fn heartbeat_rate_limit_429() {
+    let tdb = TestDb::new().await;
+    let opts = setu_api::testing::TestOptions {
+        agent_heartbeat_limit: Some(2),
+        ..Default::default()
+    };
+    let srv = TestServer::spawn_with(tdb, FakeAgent::new(), opts).await;
+    let (_server_id, token) = joined(&srv, "hb-rate").await;
+    assert_eq!(
+        heartbeat_status(&srv, &token).await,
+        reqwest::StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        heartbeat_status(&srv, &token).await,
+        reqwest::StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        heartbeat_status(&srv, &token).await,
+        reqwest::StatusCode::TOO_MANY_REQUESTS
+    );
+    // Polls keep their own budget.
+    let poll = agent_client()
+        .get(srv.url("/agent/v1/commands?wait=0"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("poll sends");
+    assert_eq!(poll.status(), reqwest::StatusCode::NO_CONTENT);
+}
+
+/// S-L13: command results are limited per server, apart from the
+/// heartbeats (an unknown id still counts: the limit runs before the
+/// lookup).
+#[tokio::test]
+async fn result_rate_limit_429() {
+    let tdb = TestDb::new().await;
+    let opts = setu_api::testing::TestOptions {
+        agent_result_limit: Some(2),
+        ..Default::default()
+    };
+    let srv = TestServer::spawn_with(tdb, FakeAgent::new(), opts).await;
+    let (_server_id, token) = joined(&srv, "result-rate").await;
+    let post = async || {
+        agent_client()
+            .post(srv.url("/agent/v1/commands/does-not-exist/result"))
+            .bearer_auth(&token)
+            .json(&json!({"id": "does-not-exist", "ok": true, "output": {}, "log": "ok", "error": null}))
+            .send()
+            .await
+            .expect("result sends")
+            .status()
+    };
+    assert_eq!(post().await, reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(post().await, reqwest::StatusCode::NOT_FOUND);
+    assert_eq!(post().await, reqwest::StatusCode::TOO_MANY_REQUESTS);
+    // Heartbeats keep their own budget.
+    assert_eq!(
+        heartbeat_status(&srv, &token).await,
+        reqwest::StatusCode::NO_CONTENT
+    );
+}
+
+/// S-L13: the token is checked before the body is parsed (axum still
+/// reads it, up to the 2 MiB limit), so an anonymous
+/// caller gets 401 whatever it sends; with a token, a body that is not
+/// JSON is still the `validation` envelope.
+#[tokio::test]
+async fn agent_posts_check_the_token_before_the_body() {
+    let tdb = TestDb::new().await;
+    let srv = TestServer::spawn(tdb, FakeAgent::new()).await;
+    let (_server_id, token) = joined(&srv, "hb-auth-first").await;
+    let agent = agent_client();
+    for path in ["/agent/v1/heartbeat", "/agent/v1/commands/c1/result"] {
+        let anon = agent
+            .post(srv.url(path))
+            .header("content-type", "application/json")
+            .body("{not json")
+            .send()
+            .await
+            .expect("anonymous post sends");
+        assert_eq!(anon.status(), reqwest::StatusCode::UNAUTHORIZED, "{path}");
+
+        let bad = agent
+            .post(srv.url(path))
+            .bearer_auth(&token)
+            .header("content-type", "application/json")
+            .body("{not json")
+            .send()
+            .await
+            .expect("bad body sends");
+        assert_eq!(bad.status(), reqwest::StatusCode::BAD_REQUEST, "{path}");
+        let err: Value = bad.json().await.expect("error body is json");
+        assert_eq!(err["error"]["code"], json!("validation"), "{path}");
+
+        let no_type = agent
+            .post(srv.url(path))
+            .bearer_auth(&token)
+            .body("{}")
+            .send()
+            .await
+            .expect("untyped body sends");
+        assert_eq!(no_type.status(), reqwest::StatusCode::BAD_REQUEST, "{path}");
+    }
+}
+
+/// S-L13: rows past what the server's sites allow are skipped but the
+/// heartbeat itself still lands (last seen, boot id), and rows dated too
+/// far ahead or behind the control plane's clock are skipped (a future row
+/// would never be pruned).
+#[tokio::test]
+async fn heartbeat_metrics_are_bounded() {
+    let tdb = TestDb::new().await;
+    let srv = TestServer::spawn(tdb, FakeAgent::new()).await;
+    let (server_id, token) = joined(&srv, "hb-bounds").await;
+    srv.db
+        .apps()
+        .publish_version(&json!({"app": {"id": "hello", "name": "Hello", "version": "0.1.0"}}))
+        .await
+        .expect("upsert app");
+    let plan = srv.db.plans().seed_default().await.expect("seed plan");
+    let unique = setu_common::new_id()[18..].to_lowercase();
+    let site = srv
+        .db
+        .sites()
+        .create(&setu_db::NewSite {
+            name: format!("bounds-{unique}"),
+            app_id: "hello".to_string(),
+            app_version: "0.1.0".to_string(),
+            server_id: Some(server_id.clone()),
+            plan_id: plan.id.clone(),
+            domain: format!("bounds-{unique}.example.com"),
+            owner_email: "owner@example.com".to_string(),
+            env_sealed: json!([]),
+        })
+        .await
+        .expect("create site");
+    let row = |at: chrono::DateTime<chrono::Utc>| {
+        json!({"short_id": site.short_id, "at": at.to_rfc3339(), "cpu_seconds": 1.0,
+               "memory_bytes": 1, "disk_bytes": 1})
+    };
+    let beat = async |boot_id: &str, metrics: Vec<Value>| {
+        agent_client()
+            .post(srv.url("/agent/v1/heartbeat"))
+            .bearer_auth(&token)
+            .json(
+                &json!({"agent_version": "0.1.0", "boot_id": boot_id, "load1": 0.0,
+                          "mem_free_mb": 1, "disk_free_mb": 1, "units": [], "metrics": metrics}),
+            )
+            .send()
+            .await
+            .expect("heartbeat sends")
+            .status()
+    };
+    let count = async || -> i64 {
+        sqlx::query("SELECT COUNT(*) AS c FROM site_metrics WHERE site_id = $1")
+            .bind(&site.id)
+            .fetch_one(srv.db.pool())
+            .await
+            .expect("count metrics")
+            .try_get("c")
+            .expect("count column")
+    };
+    let now = chrono::Utc::now();
+
+    let in_window = now - chrono::TimeDelta::minutes(30);
+    let rows = vec![
+        row(now + chrono::TimeDelta::days(365)),
+        row(now + chrono::TimeDelta::minutes(10)),
+        row(now - chrono::TimeDelta::hours(2)),
+        row(in_window),
+        row(now),
+    ];
+    assert_eq!(beat("b1", rows).await, reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(
+        count().await,
+        2,
+        "only the two rows inside the window are stored"
+    );
+    let future: i64 =
+        sqlx::query("SELECT COUNT(*) AS c FROM site_metrics WHERE site_id = $1 AND at > now()")
+            .bind(&site.id)
+            .fetch_one(srv.db.pool())
+            .await
+            .expect("count future")
+            .try_get("c")
+            .expect("count column");
+    assert_eq!(future, 0, "no row is dated in the future");
+
+    // One site: at most 1 × 2 + 8 = 10 rows are stored; the beat is not
+    // refused, so the server's new boot id still lands.
+    let too_many: Vec<Value> = (0..11)
+        .map(|i| row(now - chrono::TimeDelta::seconds(100 + i)))
+        .collect();
+    assert_eq!(beat("b2", too_many).await, reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(count().await, 2 + 10, "ten of the eleven rows are stored");
+    let boot: Option<String> = sqlx::query("SELECT boot_id FROM servers WHERE id = $1")
+        .bind(&server_id)
+        .fetch_one(srv.db.pool())
+        .await
+        .expect("server row")
+        .try_get("boot_id")
+        .expect("boot_id column");
+    assert_eq!(
+        boot.as_deref(),
+        Some("b2"),
+        "the over-cap heartbeat committed"
+    );
+}
+
+/// A local webhook receiver: records each request; answers `status`.
+async fn receiver(
+    status: u16,
+) -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<Vec<(axum::http::HeaderMap, Vec<u8>)>>>,
+) {
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let store = seen.clone();
+    let app = axum::Router::new().route(
+        "/hook",
+        axum::routing::post(
+            move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                let store = store.clone();
+                async move {
+                    store.lock().unwrap().push((headers, body.to_vec()));
+                    axum::http::StatusCode::from_u16(status).unwrap()
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (format!("http://{addr}/hook"), seen)
+}
+
+#[tokio::test]
+async fn heartbeat_oom_kills_show_on_the_site_and_alert_the_webhook_once() {
+    let tdb = TestDb::new().await;
+    let srv = TestServer::spawn(tdb, FakeAgent::new()).await;
+    let (server_a, token_a) = joined(&srv, "oom-own").await;
+    let (server_b, _) = joined(&srv, "oom-foreign").await;
+    srv.db
+        .apps()
+        .publish_version(&json!({"app": {"id": "hello", "name": "Hello", "version": "0.1.0"}}))
+        .await
+        .expect("upsert app");
+    let plan = srv.db.plans().seed_default().await.expect("seed plan");
+    let unique = setu_common::new_id()[18..].to_lowercase();
+    let mk_site = async |server_id: &str, name: String| {
+        srv.db
+            .sites()
+            .create(&setu_db::NewSite {
+                name: name.clone(),
+                app_id: "hello".to_string(),
+                app_version: "0.1.0".to_string(),
+                server_id: Some(server_id.to_string()),
+                plan_id: plan.id.clone(),
+                domain: format!("{name}.example.com"),
+                owner_email: "owner@example.com".to_string(),
+                env_sealed: json!([]),
+            })
+            .await
+            .expect("create site")
+    };
+    let own = mk_site(&server_a, format!("own-{unique}")).await;
+    let foreign = mk_site(&server_b, format!("foreign-{unique}")).await;
+
+    let at = chrono::Utc::now() - chrono::Duration::minutes(2);
+    let beat = async |kills: Value| {
+        let resp = agent_client()
+            .post(srv.url("/agent/v1/heartbeat"))
+            .bearer_auth(&token_a)
+            .json(&json!({
+                "agent_version": "0.1.10", "boot_id": "boot-1", "load1": 0.5,
+                "mem_free_mb": 1024, "disk_free_mb": 2048, "units": [], "metrics": [],
+                "oom_kills": kills,
+            }))
+            .send()
+            .await
+            .expect("heartbeat sends");
+        assert_eq!(resp.status(), reqwest::StatusCode::NO_CONTENT);
+    };
+    let kills = json!([
+        {"short_id": own.short_id, "at": at, "memory_peak_bytes": 67_108_864u64},
+        {"short_id": foreign.short_id, "at": at, "memory_peak_bytes": 1},
+    ]);
+    // The same kill twice in one beat is one row (not a failed upsert), and
+    // a kill an hour ahead of the control plane's clock is dropped.
+    let future = chrono::Utc::now() + chrono::Duration::hours(1);
+    beat(json!([
+        {"short_id": own.short_id, "at": at, "memory_peak_bytes": null},
+        {"short_id": own.short_id, "at": at, "memory_peak_bytes": 67_108_864u64},
+        {"short_id": own.short_id, "at": future, "memory_peak_bytes": 1},
+    ]))
+    .await;
+    // Reported again (the agent's overlapping window): one kill.
+    beat(kills.clone()).await;
+    beat(kills).await;
+
+    let owner = srv.login_as_owner().await;
+    let get = async |id: &str| -> Value {
+        owner
+            .get(srv.url(&format!("/api/v1/sites/{id}")))
+            .send()
+            .await
+            .expect("get site")
+            .json()
+            .await
+            .expect("site json")
+    };
+    let body = get(&own.id).await;
+    assert_eq!(body["oom"]["count_24h"], json!(1), "{body}");
+    assert_eq!(body["oom"]["memory_peak_bytes"], json!(67_108_864));
+    assert_eq!(
+        get(&foreign.id).await["oom"],
+        Value::Null,
+        "foreign site untouched"
+    );
+
+    alerts_are_delivered_once(&srv, &own.id, plan.memory_mb).await;
+}
+
+/// `site_id`'s pending kill: kept when the webhook fails, then delivered
+/// once, signed.
+async fn alerts_are_delivered_once(srv: &TestServer, site_id: &str, memory_mb: i32) {
+    // A failing webhook keeps the alert for the next tick.
+    let later = chrono::Utc::now() + chrono::Duration::minutes(1);
+    let public = url::Url::parse("https://panel.example.com/").expect("url");
+    let (bad_url, bad_seen) = receiver(500).await;
+    let bad = setu_common::AlertWebhook {
+        url: url::Url::parse(&bad_url).expect("url"),
+        secret: None,
+    };
+    let client = setu_api::alerts::client();
+    let sent = setu_api::alerts::send_pending(&srv.db, &client, &bad, &public, later)
+        .await
+        .expect("send");
+    assert_eq!((sent, bad_seen.lock().unwrap().len()), (0, 1));
+    assert!(bad_seen.lock().unwrap()[0]
+        .0
+        .get("x-setu-signature")
+        .is_none());
+
+    // Delivered once, signed; the next tick has nothing to send.
+    let (url, seen) = receiver(204).await;
+    let hook = setu_common::AlertWebhook {
+        url: url::Url::parse(&url).expect("url"),
+        secret: Some("s3cret".to_string()),
+    };
+    let sent = setu_api::alerts::send_pending(&srv.db, &client, &hook, &public, later)
+        .await
+        .expect("send");
+    assert_eq!(sent, 1);
+    let again = setu_api::alerts::send_pending(&srv.db, &client, &hook, &public, later)
+        .await
+        .expect("send again");
+    assert_eq!(again, 0);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let (headers, raw) = &seen[0];
+    let sig = headers["x-setu-signature"].to_str().expect("ascii");
+    let ts = headers["x-setu-timestamp"].to_str().expect("ascii");
+    assert_eq!(ts, later.timestamp().to_string());
+    let mut signed = format!("{ts}.").into_bytes();
+    signed.extend_from_slice(raw);
+    assert_eq!(
+        sig,
+        format!(
+            "sha256={}",
+            hex::encode(setu_api::alerts::hmac_sha256(b"s3cret", &signed))
+        )
+    );
+    assert_eq!(headers["x-setu-event"], "site.oom_kill");
+    let v: Value = serde_json::from_slice(raw).expect("json body");
+    assert_eq!(v["site"]["id"], json!(site_id));
+    assert_eq!(
+        v["site"]["url"],
+        json!(format!("https://panel.example.com/sites/{site_id}"))
+    );
+    assert_eq!(v["memory_limit_mb"], json!(memory_mb));
+    assert!(
+        v["text"]
+            .as_str()
+            .expect("text")
+            .contains("killed: out of memory (peak 64 MiB"),
+        "{v}"
     );
 }

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO agent_commands (id, server_id, site_short_id, command, expires_at)\n             VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5))\n             RETURNING id, created_at, expires_at",
+  "query": "INSERT INTO agent_commands\n                 (id, server_id, site_short_id, command, expires_at, read_only)\n             VALUES ($1, $2, $3, $4, now() + make_interval(secs => $5), $6)\n             RETURNING id, created_at, expires_at",
   "describe": {
     "columns": [
       {
@@ -43,7 +43,8 @@
         "Text",
         "Text",
         "Jsonb",
-        "Float8"
+        "Float8",
+        "Bool"
       ]
     },
     "nullable": [
@@ -52,5 +53,5 @@
       false
     ]
   },
-  "hash": "f05a616a9e70245b4993578ff1417ee6726aeaa6cb4085be3933e2e5ff94f4fb"
+  "hash": "43e1ec7ccddd4e6cdca88de630f1076df2537e198e1799b9f13986de1c7ca99f"
 }

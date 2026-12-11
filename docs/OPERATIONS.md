@@ -2,7 +2,9 @@
 
 Day-two tasks for a Setu install. Commands run as root unless shown
 otherwise. The control plane reads `setu.toml` from its working
-directory, so its own commands run as `setu` from `/etc/setu`.
+directory when one is there, else `/etc/setu/setu.toml`; as root it
+reads only `/etc/setu/setu.toml`. Its own commands run as `setu` from
+`/etc/setu`.
 
 ## What runs where
 
@@ -11,7 +13,7 @@ directory, so its own commands run as `setu` from `/etc/setu`.
 | `setu.service` | control plane | `setu serve`: API, UI, job runner, scheduler; socket `/run/setu/http.sock` |
 | `setu-agent.service` | every server | `setu agent run` |
 | `caddy-api.service` | every server | Caddy with `/etc/caddy/setu.json`, admin socket `/run/caddy/admin.sock` |
-| `setu-nftables.service` | every server | loads `table inet setu` |
+| `setu-nftables.service` | every server | loads `table inet setu`: inbound site ports only on loopback, and no loopback connection from one site to another's port (`nft list set inet setu site_own` lists each running site's `uid . port`) |
 | `postgresql.service` | every server | site databases; the control plane's `setu` database on its box |
 | `setu-site@<short>.service` | every server | one per site |
 
@@ -36,7 +38,7 @@ caddy-api`. Health: `setu agent doctor` on a server; `/healthz` and
   7 per site, and for `pre_update`, `pre_restore` and `pre_delete`
   backups older than 30 days. Manual backups are never deleted
   automatically;
-- prunes site metrics older than 30 days, finished agent commands older
+- prunes site metrics and OOM kills older than 30 days, finished agent commands older
   than 24 hours (redacting any secrets first) and expired sessions.
 
 If the control plane is down from 03:00 until after the two-hour
@@ -69,13 +71,58 @@ backup, stops the site, replaces its database (drop, recreate,
 health. Only backups of the same, still existing site can be restored
 from the UI. The backups of a deleted site stay listed under
 **Backups** (`GET /api/v1/backups`, `site_id` null) and can be deleted
-there; restoring one into a new site is manual:
+there; restoring one into a new site is manual (below).
+
+A restore logs in as a member of the site role, not as a superuser (S-H1),
+so a dump with an object only a superuser can create (an extension that is
+not trusted, installed on the site's database by hand; an event trigger; a
+subscription) does not restore: `pg_restore` fails after the database was
+replaced and before the dirs are restored, and the restore job fails,
+also the automatic one after a failed update. The way out, with a dump
+you trust: stop the site; as
+`postgres`, drop `site_<short>` and create it again owned by `site_<short>`,
+create the extension in it, then restore by hand as below without
+`--clean --if-exists`, and start the site.
+
 
 ```sh
 # on the server, after provisioning a new site of the same app (short id NEW)
 systemctl stop setu-site@NEW
-sudo -u postgres pg_restore --clean --if-exists --no-owner --role=site_NEW -d site_NEW \
+# Never pg_restore a site's dump as postgres: it is site code (S-H1). Log in
+# as a throwaway member of the site role instead, made exactly as the agent
+# makes it. The password never reaches a command line (sudo logs commands,
+# and every local user reads /proc/<pid>/cmdline): psql reads it on stdin,
+# pg_restore from a 0600 password file.
+umask 077
+pw=$(openssl rand -hex 24)
+# Every superuser session starts like the agent's: the timeouts are off from
+# the connection's start (startup options outrank what a site set on its
+# database; transaction_timeout exists from Postgres 17), names resolve in
+# the system catalog, and the role a site set is reset.
+opts='-c statement_timeout=0 -c lock_timeout=0 -c idle_session_timeout=0 -c idle_in_transaction_session_timeout=0'
+[ "$(sudo -u postgres psql -X -At -c 'SHOW server_version_num')" -ge 170000 ] &&
+  opts="$opts -c transaction_timeout=0"
+sudo -u postgres psql -X -q -v ON_ERROR_STOP=1 -d "dbname=postgres options='$opts'" <<SQL
+SET search_path = pg_catalog, pg_temp; SET ROLE NONE;
+\set pw '$pw'
+CREATE ROLE setu_restore_NEW LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
+  CONNECTION LIMIT 1 PASSWORD :'pw';
+SELECT format('ALTER ROLE %I VALID UNTIL %L', 'setu_restore_NEW', now() + interval '1 day') \gexec
+GRANT site_NEW TO setu_restore_NEW;
+SQL
+pf=$(mktemp)
+printf '127.0.0.1:5432:site_NEW:setu_restore_NEW:%s\n' "$pw" > "$pf"
+PGPASSFILE=$pf pg_restore -h 127.0.0.1 -U setu_restore_NEW --clean --if-exists \
+  --no-owner --no-privileges --role=site_NEW -d site_NEW \
   < /var/lib/setu/backups/OLD/<backup_id>/db.dump
+# Run the rest whether or not pg_restore succeeded: the role goes.
+rm -f "$pf"; unset pw
+sudo -u postgres psql -X -q -c 'ALTER ROLE setu_restore_NEW NOLOGIN PASSWORD NULL'
+sudo -u postgres psql -X -q -v ON_ERROR_STOP=1 -d "dbname=site_NEW options='$opts'" \
+  -c 'SET search_path = pg_catalog, pg_temp; SET ROLE NONE' \
+  -c 'SET default_transaction_read_only = off' \
+  -c 'REASSIGN OWNED BY setu_restore_NEW TO site_NEW' \
+  -c 'DROP OWNED BY setu_restore_NEW' -c 'DROP ROLE setu_restore_NEW'
 # dirs: unpack into /srv/setu/sites/NEW/data/ and give them to the site user
 zstd -dc /var/lib/setu/backups/OLD/<backup_id>/dirs.tar.zst | tar -x -C /srv/setu/sites/NEW/data
 chown -R setu-site-NEW:setu-site-NEW /srv/setu/sites/NEW/data
@@ -100,7 +147,10 @@ sudo -u setu setu backup --out /var/lib/setu/setu-$(date +%F).dump
 
 `setu` reads `setu.toml` from the current directory, else
 `/etc/setu/setu.toml` when the user running it can read it (root or
-`setu`; since 0.1.5, so no `cd /etc/setu` is needed).
+`setu`; since 0.1.5, so no `cd /etc/setu` is needed). Run as root
+(`sudo setu upgrade`, `sudo setu backup`) it reads only
+`/etc/setu/setu.toml`, never a `setu.toml` in the current directory;
+`SETU_*` environment variables still override it.
 
 `setu backup --out <file>` runs `pg_dump -Fc` against the configured
 `database_url`, passing the password in `pg_dump`'s environment, never
@@ -177,6 +227,23 @@ tab. **Check now** on the Apps page checks at once. Sites are never
 updated on their own, and a version already published is never
 replaced by a check (publish by hand to replace it).
 
+## Locked out of the panel login
+
+Past 50 failed logins for one account in an hour (from two or more
+addresses together) the login answers 429 for that account from every
+address it has not logged in from in the last 30 days; the operator's
+usual address (an IPv6 /64) still logs in. The counter is in memory, so on
+the panel host:
+
+```sh
+sudo systemctl restart setu          # empties the login limiter
+```
+
+If the attack goes on, block its addresses at the proxy or firewall, or log
+in from an address the account used recently. `setu operator create
+--email <new>` (password from `SETU_OPERATOR_PASSWORD` or stdin) makes
+another operator; Setu has no CLI password reset.
+
 ## Aliases and noindex
 
 `PUT /api/v1/sites/{id}/aliases` with `{"aliases":[{"host":"old.example.com","mode":"redirect"}]}`
@@ -186,6 +253,35 @@ Caddy gets its certificate once the name is in a route. `PUT .../noindex` with
 `{"enabled":true}` adds `X-Robots-Tag: noindex, nofollow` and a disallow-all
 `/robots.txt` (use it on staging). Both queue a route update; both are
 rebuilt from the agent's state on reconcile.
+
+## OOM kills and the alert webhook
+
+A site that reaches its memory limit (its override, else its plan's) is killed
+by the kernel OOM killer and restarted by systemd 2 s later. The agent reports
+each kill with its memory peak; the site's Overview shows **Killed: out of
+memory** with the count of the last 24 hours, the time of the newest and its
+peak.
+
+To be told, set a webhook in `/etc/setu/setu.toml` and restart `setu serve`:
+
+```toml
+alert_webhook_url = "https://ntfy.sh/your-topic"   # or SETU_ALERT_WEBHOOK_URL
+alert_webhook_secret = "…"                          # optional; SETU_ALERT_WEBHOOK_SECRET
+```
+
+Each kill becomes a JSON `POST` (`X-Setu-Event: site.oom_kill`) with `event`,
+`text` (one line, e.g. *Setu: site docs (docs.example.com) on server web1 was
+killed: out of memory (peak 512 MiB of 512 MB).*), `site` (`id`, `name`,
+`domain`, `url` of its panel page), `server`, `at`, `kills`,
+`memory_peak_bytes` and `memory_limit_mb` (the site's memory limit).
+`X-Setu-Timestamp` carries the send time in Unix seconds. With a secret, the
+timestamp and the body are signed: `X-Setu-Signature: sha256=<hex HMAC-SHA256
+of "<X-Setu-Timestamp>.<body>">`; reject a timestamp more than a few minutes
+old to refuse replays. A site gets at most one alert an hour (kills in between
+are counted in the next), a kill is sent 30 s after it arrives, one older than
+24 hours is never sent (so a webhook configured later sends the kills of the
+last 24 hours), and a failed `POST` (no redirects followed, 10 s limit) is
+retried every 30 s.
 
 ## Changing the TLS mode or the panel host
 
@@ -234,6 +330,33 @@ invalid.
 
 The procedure replaces the earlier manual SQL update, which could leave
 the agent with a token the control plane no longer accepted.
+
+## An unreadable agent state file
+
+`/var/lib/setu/state.json` is the agent's record of each site's port,
+domain, aliases and basic auth. When it cannot be read or parsed at a
+start (a disk error, a hand edit, a field whose type changed or a value
+an older agent does not know, such as a new alias mode) the agent moves
+it to `state.json.bad-<unix seconds>`, logs it and starts with an empty
+state. Sites keep running and Caddy keeps their routes: reconcile removes
+no route of a site whose tree is under `/srv/setu/sites` until a domain
+change (`SetRoute` or `RemoveRoute`) records that site's routes again; an
+update or rollback in the meantime keeps them too. The agent no longer
+repairs those routes, and `setu agent doctor` shows `state-set-aside` as
+a warning. Put the file back before changing domains: until then a new
+`www.` redirect or alias is checked only against the sites the agent
+knows, so it may claim a name a kept route of another site still serves.
+
+To put it back:
+
+1. `systemctl stop setu-agent`.
+2. Fix the JSON in the set-aside file (`jq . state.json.bad-<n>` shows
+   where it breaks), then `install -o setu -g setu -m 0600
+   state.json.bad-<n> /var/lib/setu/state.json`. Merge by hand anything
+   the agent recorded since that start (sites created or changed since).
+3. `systemctl start setu-agent`, check that `setu agent doctor` passes
+   `state-file`, then remove the `.bad-*` file (the `state-set-aside`
+   warning stays while it exists).
 
 ## Rebuilding a server
 

@@ -1,12 +1,13 @@
 import * as React from "react";
 import { Layers, Pencil } from "lucide-react";
 import { toast } from "sonner";
-import { useCreatePlan, useUpdatePlan } from "@/lib/api";
+import { useCreatePlan, useSites, useUpdatePlan } from "@/lib/api";
 import type { Plan } from "@/lib/client";
 import { formatMb } from "@/lib/format";
 import { EmptyState } from "./EmptyState";
 import { ErrorText } from "./ErrorText";
 import { ResponsiveTable, type Column } from "./ResponsiveTable";
+import { Alert } from "./ui/alert";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Modal } from "./ui/dialog";
@@ -120,6 +121,9 @@ export function PlanDialog({
   const [appIds, setAppIds] = React.useState((plan?.allowed_app_ids ?? []).join(", "));
   const create = useCreatePlan();
   const update = useUpdatePlan();
+  const sites = useSites();
+  const following =
+    plan === null ? 0 : (sites.data ?? []).filter((s) => s.plan_id === plan.id).length;
   const pending = create.isPending || update.isPending;
   const error = create.error ?? update.error;
   const resetCreate = create.reset;
@@ -142,7 +146,7 @@ export function PlanDialog({
       open={open}
       onClose={onClose}
       title={plan === null ? "New plan" : `Edit ${plan.name}`}
-      description="Limits apply to every site on the plan; changes take effect on each site's next restart."
+      description="Limits apply to every site on the plan that does not override them."
       footer={
         <>
           <Button variant="outline" onClick={onClose}>
@@ -180,8 +184,12 @@ export function PlanDialog({
             update.mutate(
               { id: plan.id, input },
               {
-                onSuccess: () => {
-                  toast.success("Plan updated");
+                onSuccess: (res) => {
+                  toast.success(
+                    res.sites_updated > 0
+                      ? `Plan updated; applying the new limits to ${res.sites_updated} site${res.sites_updated === 1 ? "" : "s"}`
+                      : "Plan updated",
+                  );
                   onClose();
                 },
               },
@@ -203,6 +211,13 @@ export function PlanDialog({
             <Input inputMode="numeric" value={disk} onChange={(e) => setDisk(e.target.value)} required />
           </Field>
         </div>
+        {following > 0 ? (
+          <Alert variant="info">
+            {following} site{following === 1 ? " follows" : "s follow"} this plan; a memory or CPU change
+            applies to {following === 1 ? "it" : "them"} now, without a restart (sites with their own
+            overrides keep them).
+          </Alert>
+        ) : null}
         <Field label="Allowed app ids" hint="Comma-separated; leave blank to allow every app.">
           <Input
             value={appIds}

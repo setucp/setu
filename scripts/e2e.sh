@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Setu end-to-end test (plan Task 11, spec §9). TAP output, 14 assertions,
+# Setu end-to-end test (plan Task 11, spec §9). TAP output, 15 assertions,
 # then `E2E PASS` or `E2E FAIL`.
 #
 #   SETU_E2E_DIR=<dir> bash scripts/e2e.sh > <log> 2>&1
@@ -48,7 +48,7 @@ OWNER_EMAIL=owner@e2e.test
 JAR=$SETU_E2E_DIR/cookies.txt
 ART_DIR=$SETU_E2E_DIR/artefacts
 DATA_DIR=$SETU_E2E_DIR/data
-TOTAL=14
+TOTAL=15
 
 N=0
 FAILED=0
@@ -628,7 +628,8 @@ t_agent_exit_mid_provision_recovers() {
 }
 
 t_delete_site() {
-  local short=$HELLO_SHORT r j st code
+  local short=$HELLO_SHORT r j st code uid
+  uid=$(cx id -u "setu-site-$short") || { why "no user setu-site-$short before the delete"; return 1; }
   r=$(echo '{}' | api DELETE "/sites/$HELLO_ID")
   j=$(echo "$r" | jq -r '.job.id // empty')
   LAST_JOBS=$j
@@ -644,6 +645,13 @@ t_delete_site() {
   if cx test -e "/etc/systemd/system/setu-site@$short.service.d"; then why "unit drop-in remains"; return 1; fi
   if cx systemctl status "setu-site@$short.service" >/dev/null 2>&1; then why "systemctl status still succeeds"; return 1; fi
   if cx id "setu-site-$short" >/dev/null 2>&1; then why "user setu-site-$short remains"; return 1; fi
+  # site-remove deleted the uid's firewall elements itself (nft_del_uid).
+  local own
+  own=$(cx nft -n list set inet setu site_own) || { why "cannot list site_own"; return 1; }
+  if grep -Eq "(^|[^0-9])$uid \. " <<<"$own"; then
+    why "site_own still holds an element of uid $uid"
+    return 1
+  fi
   if cx sudo -u postgres psql -X -lqt | cut -d'|' -f1 | grep -qw "site_$short"; then
     why "database site_$short remains"
     return 1
@@ -720,6 +728,94 @@ t_survives_container_restart() {
   cx nft list table inet setu >/dev/null || { why "nft table inet setu missing after restart"; return 1; }
 }
 
+site_port() { cx cat /var/lib/setu/state.json | jq -r --arg s "$1" '.sites[$s].port'; }
+
+# The unit's own drop-in lines (ExecStartPre=-+ / ExecStopPost=-+ nft)
+# are checked with the agent running and not restarted: systemd's
+# recorded exit status of each line, and the set before and after, so an
+# element the agent's reconcile pass re-adds cannot hide a failing line.
+own_has() { cx nft list set inet setu site_own | grep -q " \. $1"; }
+reaches_own() { docker exec -u "setu-site-$1" "$CTN" curl -s --max-time 3 -o /dev/null "http://127.0.0.1:$2/"; }
+# `code=exited ; status=0` (systemd prints `status=0` or `status=0/SUCCESS` by version).
+line_ok() { cx systemctl show -p "$2" --value "setu-site@$1.service" | grep -Eq 'code=exited ; status=0([^0-9]|$)'; }
+
+# The peer two.test must not reach: vyasa.test, or on aarch64 (no Vyasa
+# release) a second hello site, so the drop is tested on both arches.
+PEER_ID=""
+PEER_NAME=vyasa.test
+PEER_PATH=/readyz
+peer_site() {
+  if vyasa_applies; then
+    PEER_ID=$VYASA_ID
+    return 0
+  fi
+  PEER_NAME=three.test
+  PEER_PATH=/
+  create_site three hello 0.1.0 three.test || return 1
+  PEER_ID=$SITE_ID
+  LAST_JOBS=$JOB_ID
+  local st
+  st=$(wait_job "$JOB_ID" 120)
+  [ "$st" = done ] || { why "three.test provision job $st"; return 1; }
+  wait_site "$PEER_ID" running 10 || { why "three.test not running"; return 1; }
+}
+
+t_sites_cannot_reach_each_other() {
+  local two vy tp vp
+  peer_site || return 1
+  two=$(short_of "$TWO_ID")
+  vy=$(short_of "$PEER_ID")
+  tp=$(site_port "$two")
+  vp=$(site_port "$vy")
+  [ -n "$tp" ] && [ "$tp" != null ] && [ -n "$vp" ] && [ "$vp" != null ] ||
+    { why "no ports in state.json ($tp, $vp)"; return 1; }
+  own_has "$tp" || { why "site_own lacks two.test's port $tp"; return 1; }
+  reaches_own "$two" "$tp" || { why "two.test cannot reach its own port $tp"; return 1; }
+  if docker exec -u "setu-site-$two" "$CTN" curl -s --max-time 3 -o /dev/null "http://127.0.0.1:$vp$PEER_PATH"; then
+    why "two.test reached $PEER_NAME's port $vp"
+    return 1
+  fi
+  # Control: root (as the agent and Caddy are, being outside the site uids) still can.
+  cx curl -sf --max-time 3 -o /dev/null "http://127.0.0.1:$vp$PEER_PATH" ||
+    { why "root cannot reach $PEER_NAME on $vp"; return 1; }
+
+  # Stop: ExecStopPost deletes the element (a stopped unit is never re-added by the agent).
+  cx systemctl stop "setu-site@$two.service" || { why "cannot stop two.test"; return 1; }
+  line_ok "$two" ExecStopPost || { why "ExecStopPost nft line did not succeed: $(cx systemctl show -p ExecStopPost --value "setu-site@$two.service")"; return 1; }
+  if own_has "$tp"; then why "site_own still holds $tp after the unit stopped"; return 1; fi
+  # Start: ExecStartPre adds it back, checked as soon as `start` returns.
+  cx systemctl start "setu-site@$two.service" || { why "cannot start two.test"; return 1; }
+  line_ok "$two" ExecStartPre || { why "ExecStartPre nft line did not succeed: $(cx systemctl show -p ExecStartPre --value "setu-site@$two.service")"; return 1; }
+  own_has "$tp" || { why "site_own lacks $tp after the unit started"; return 1; }
+  wait_for 30 reaches_own "$two" "$tp" || { why "two.test cannot reach its own port $tp after a restart"; return 1; }
+
+  # Reload: the shipped file loaded again keeps every element (8871d8f Opus F1).
+  cx systemctl restart setu-nftables.service || { why "setu-nftables reload failed"; return 1; }
+  own_has "$tp" || { why "site_own lost $tp on a reload of the table"; return 1; }
+  # Upgrade, on a scratch copy (table inet setuup) so the live table is
+  # untouched. The scratch table hooks real traffic, so it goes on every path.
+  local rc=0
+  nft_upgrade_replay || rc=1
+  if ! cx nft delete table inet setuup 2>/dev/null && [ "$rc" = 0 ]; then
+    why "cannot delete the scratch table"
+    rc=1
+  fi
+  return "$rc"
+}
+
+# The pre-0.1.11 table, then the shipped file, then a reload with an element.
+nft_upgrade_replay() {
+  local up
+  up=$(cx sed -E 's/inet setu( |$)/inet setuup\1/' /etc/setu/nftables.conf) || { why "cannot read nftables.conf"; return 1; }
+  printf 'table inet setuup {\n\tchain input {\n\t\ttype filter hook input priority 0; policy accept;\n\t\tiifname != "lo" tcp dport 20000-29999 drop\n\t}\n}\n' |
+    docker exec -i "$CTN" nft -f - || { why "old-format table did not load"; return 1; }
+  echo "$up" | docker exec -i "$CTN" nft -f - || { why "shipped file did not load over the old table"; return 1; }
+  cx nft add element inet setuup site_own '{ 39999 . 29999 }' || { why "cannot add to the upgraded set"; return 1; }
+  echo "$up" | docker exec -i "$CTN" nft -f - || { why "shipped file did not reload"; return 1; }
+  cx nft list set inet setuup site_own | grep -q '39999 \. 29999' || { why "the upgraded set lost its element on a reload"; return 1; }
+  note "  nft $(cx nft --version | awk '{print $2}'), kernel $(cx uname -r)"
+}
+
 t_reconcile_repairs_lost_autosave() {
   local f=/var/lib/caddy/.config/caddy/autosave.json
   cx test -f "$f" || { why "no autosave at $f"; return 1; }
@@ -744,4 +840,5 @@ run_test agent_exit_mid_provision_recovers t_agent_exit_mid_provision_recovers
 run_test delete_site t_delete_site
 run_test vyasa_0_2_0 t_vyasa_0_2_0
 run_test survives_container_restart t_survives_container_restart
+run_test sites_cannot_reach_each_other t_sites_cannot_reach_each_other
 run_test reconcile_repairs_lost_autosave t_reconcile_repairs_lost_autosave

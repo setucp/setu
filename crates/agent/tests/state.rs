@@ -5,7 +5,7 @@
 
 use std::os::unix::fs::PermissionsExt;
 
-use setu_agent::state::{SiteRecord, StateStore, RECENT_CAP};
+use setu_agent::state::{SiteRecord, StateStore, HELD_CAP, RECENT_CAP};
 use setu_agent::{AgentConfig, State};
 use setu_proto::CommandResult;
 
@@ -39,6 +39,7 @@ fn state_round_trips_and_caps_results() {
                 www_redirect: true,
                 aliases: vec![],
                 noindex: false,
+                route_unknown: false,
             }
         })
         .expect("site");
@@ -84,11 +85,41 @@ fn state_round_trips_and_caps_results() {
         store.read(|s| s.recent.iter().filter(|r| r.id == "c1004").count()),
         1
     );
-    // Read-only results leave once posted (a log page is large).
+    // A read-only result is held in memory, never saved, and leaves once
+    // posted (S-L8: a log page is large).
+    let saved = std::fs::read(&path).expect("read");
     store.record_result(&result("ro"), true).expect("ro");
     assert!(store.cached("ro").is_some(), "kept until posted");
+    assert!(store.unposted().contains(&result("ro")), "re-posted");
+    assert_eq!(std::fs::read(&path).expect("read"), saved, "not saved");
+    assert!(StateStore::open(&path).cached("ro").is_none());
     store.mark_posted("ro").expect("posted");
     assert!(store.cached("ro").is_none(), "dropped once posted");
+    assert_eq!(std::fs::read(&path).expect("read"), saved, "not saved");
+    // Held results are capped, the oldest dropped first.
+    for i in 0..=HELD_CAP {
+        store
+            .record_result(&result(&format!("ro{i}")), true)
+            .expect("ro");
+    }
+    assert!(store.cached("ro0").is_none(), "oldest dropped");
+    assert!(store.cached(&format!("ro{HELD_CAP}")).is_some());
+    // Posting the evicted one (its task still posts it) rewrites nothing:
+    // no new file, same bytes (review of 5f05934, finding 1).
+    let ino =
+        |p: &std::path::Path| std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(p).unwrap());
+    let (before, bytes) = (ino(&path), std::fs::read(&path).expect("read"));
+    store.mark_posted("ro0").expect("evicted");
+    store.mark_posted("c10").expect("already posted");
+    store.mark_posted("never-seen").expect("unknown");
+    assert_eq!(ino(&path), before, "state.json not rewritten");
+    assert_eq!(std::fs::read(&path).expect("read"), bytes);
+    // A read-only entry an older agent saved still leaves once posted.
+    store
+        .update(|s| s.push_result(result("old-ro"), true))
+        .expect("old");
+    store.mark_posted("old-ro").expect("posted");
+    assert!(store.cached("old-ro").is_none(), "dropped once posted");
 
     store.remove_site("abcd1234").expect("remove");
     assert!(State::load(&path).expect("load").sites.is_empty());
@@ -256,4 +287,41 @@ fn a_state_record_from_before_aliases_has_none() {
         serde_json::from_str(r#"{"sites":{"aaaaaaaa":{"domain":"example.test","port":1}}}"#)
             .expect("parse");
     assert_eq!(st.sites["aaaaaaaa"].aliases, vec![]);
+}
+
+/// S-L11: a corrupt `state.json` is moved aside, not overwritten by the
+/// next save, and the agent starts empty.
+#[test]
+fn a_corrupt_state_file_is_moved_aside_and_kept() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("state.json");
+    std::fs::write(&path, b"{\"sites\": 7}").expect("write");
+    let store = StateStore::open(&path);
+    assert!(store.snapshot().sites.is_empty());
+    let kept: Vec<_> = std::fs::read_dir(dir.path())
+        .expect("dir")
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().into_string().expect("utf-8"))
+        .filter(|n| n.starts_with("state.json.bad-"))
+        .collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    store.update(|_| ()).expect("save");
+    assert_eq!(
+        std::fs::read(dir.path().join(&kept[0])).expect("kept"),
+        b"{\"sites\": 7}",
+        "the bad file survives the next save"
+    );
+    // A second bad start does not reuse the name.
+    std::fs::write(&path, b"not json").expect("write");
+    drop(StateStore::open(&path));
+    let n = std::fs::read_dir(dir.path())
+        .expect("dir")
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("state.json.bad-")
+        })
+        .count();
+    assert_eq!(n, 2);
 }

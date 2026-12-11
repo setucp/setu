@@ -248,7 +248,8 @@ async fn prepare(ctx: &JobCtx, site: &Site) -> Result<(Prep, Plan, Manifest), Ap
     let manifest = load_manifest(&ctx.db, &site.app_id, &site.app_version).await?;
     let plan = ctx.db.plans().get(&site.plan_id).await?;
     let target = server_target(&ctx.db, &site.server_id).await?;
-    let spec = build_spec(&plan, site, &manifest, target)?;
+    let limits = crate::site_limits(&ctx.db, &site.id).await?;
+    let spec = build_spec(limits, site, &manifest, target)?;
     let binary = binary_ref(&manifest, target)?;
     let vars = site_env(ctx, site)?;
     if let Some(missing) = manifest

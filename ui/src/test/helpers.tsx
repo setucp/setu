@@ -50,6 +50,8 @@ export class MockEventSource {
   onmessage: ((event: { data: string }) => void) | null = null;
   onopen: (() => void) | null = null;
   onerror: (() => void) | null = null;
+  /** 0 CONNECTING, 1 OPEN, 2 CLOSED, as `EventSource.readyState`. */
+  readyState = 0;
   closed = false;
   private listeners: Record<string, Array<(event: { data: string }) => void>> = {};
 
@@ -73,11 +75,25 @@ export class MockEventSource {
 
   /** A browser auto-reconnect on the same instance. */
   reopen() {
+    this.readyState = 1;
     this.onopen?.();
+  }
+
+  /** The server answered non-200 (e.g. 429): the browser closes for good. */
+  refuse() {
+    this.readyState = 2;
+    this.onerror?.();
+  }
+
+  /** A dropped connection: the browser reconnects by itself. */
+  drop() {
+    this.readyState = 0;
+    this.onerror?.();
   }
 
   close() {
     this.closed = true;
+    this.readyState = 2;
   }
 
   static latest(): MockEventSource {
