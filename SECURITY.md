@@ -18,6 +18,9 @@ High or Critical finding, `pnpm audit` for the admin UI, and CodeQL for
 the TypeScript/JavaScript and workflow files. Every GitHub Action is
 pinned by full commit SHA. An accepted exception is written down with
 its reason and an expiry date in `deny.toml` or `osv-scanner.toml`.
+On that date a maintainer renews or drops it by hand: cargo-deny has no
+expiry, and the OSV check fails only at CVSS 7 or higher, so a lower or
+unscored advisory does not fail CI by itself.
 
 ## Supported versions
 
