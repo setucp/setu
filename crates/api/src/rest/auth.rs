@@ -7,11 +7,11 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
-use setu_common::AppError;
+use setu_common::{AppError, ErrorCode};
 use utoipa::ToSchema;
 
 use crate::auth::session::{clear_cookie, secure_cookies, set_cookie};
-use crate::auth::{audit, current_operator, verify_password_blocking, ClientIp, Session};
+use crate::auth::{audit, current_operator, ClientIp, Session};
 use crate::state::AppState;
 
 use super::ApiJson;
@@ -92,7 +92,8 @@ pub async fn login(
     // lookup comes first so a real account is counted where a junk-email
     // flood cannot evict it (review e8ded1a, 1); it runs for every login.
     let found = state.db.operators().by_email(&body.email).await?;
-    if !known_address(&state, &body.email, key).await? {
+    let known = known_address(&state, &body.email, key).await?;
+    if !known {
         if let Err(e) = state
             .begin_account_attempt(&body.email, found.is_some())
             .await
@@ -105,18 +106,30 @@ pub async fn login(
 
     let fail = || AppError::unauthorized("invalid email or password");
 
-    let Some(op) = found else {
-        // Same-cost dummy verify so unknown-email timing matches the
-        // known-user wrong-password path; the message stays identical.
-        let _ = verify_password_blocking(DUMMY_HASH, &body.password).await;
-        return Err(fail());
+    // Same-cost dummy verify when the email is unknown so timing matches a
+    // known-user wrong-password attempt; a full argon2 queue still returns
+    // 429 identically either way. Logins from a known address run in the
+    // reserved lane so an unknown-address flood cannot shut them out.
+    let hash = found
+        .as_ref()
+        .map_or(DUMMY_HASH, |op| op.password_hash.as_str());
+    let verify = if known {
+        state
+            .argon2
+            .verify_password_for_known_address(hash, &body.password)
+            .await
+    } else {
+        state.argon2.verify_password(hash, &body.password).await
     };
-    if verify_password_blocking(&op.password_hash, &body.password)
-        .await
-        .is_err()
-    {
+    if let Err(e) = verify {
+        if e.code == ErrorCode::RateLimited {
+            return Err(e);
+        }
         return Err(fail());
     }
+    let Some(op) = found else {
+        return Err(fail());
+    };
 
     state.clear_login_failures(key, &body.email).await;
     // A session the browser already held ends here.

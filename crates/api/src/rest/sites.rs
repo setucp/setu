@@ -1290,10 +1290,15 @@ pub async fn env_reveal(
     let key = ip.limiter_key();
     // Counted before the verify, under the limiter's lock (I4).
     state.begin_login_attempt(key).await?;
-    if crate::auth::verify_password_blocking(&caller.password_hash, &body.password)
+    if let Err(e) = state
+        .argon2
+        .verify_password(&caller.password_hash, &body.password)
         .await
-        .is_err()
     {
+        if e.code == ErrorCode::RateLimited {
+            state.forgive_login_attempt(key).await;
+            return Err(e);
+        }
         audit(
             &state.db,
             Some(&caller.id),

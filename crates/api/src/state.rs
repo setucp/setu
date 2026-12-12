@@ -72,6 +72,8 @@ pub struct AppState {
     pub log_streams: crate::streams::LogStreams,
     /// Open job-log streams per operator and over the control plane (S-L6).
     pub job_log_streams: crate::streams::LogStreams,
+    /// Bounded argon2 execution pool (general + known-address lanes, S-M5).
+    pub argon2: crate::auth::Argon2Pool,
     login_failures: Arc<tokio::sync::Mutex<HashMap<IpAddr, Vec<Instant>>>>,
     account_failures: Arc<tokio::sync::Mutex<AccountLimiter>>,
     agent_polls: Arc<tokio::sync::Mutex<HashMap<String, Vec<Instant>>>>,
@@ -117,6 +119,7 @@ impl AppState {
             resolver: Arc::new(crate::dns::SystemResolver::default()),
             log_streams: crate::streams::LogStreams::sites(),
             job_log_streams: crate::streams::LogStreams::jobs(),
+            argon2: crate::auth::Argon2Pool::default(),
             login_failures: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             account_failures: Arc::new(tokio::sync::Mutex::new(AccountLimiter::default())),
             agent_polls: Arc::new(tokio::sync::Mutex::new(HashMap::new())),

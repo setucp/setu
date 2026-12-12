@@ -820,3 +820,111 @@ async fn audit_rows_are_masked_below_owner() {
         );
     }
 }
+
+/// With the general argon2 waiting cap full of unknown-address logins, a
+/// returning operator from a known address (/64 in `audit_log`) still logs in
+/// via the reserved permit, while another unknown-address login gets 429.
+#[tokio::test]
+async fn known_address_login_runs_when_argon2_waiting_cap_is_full() {
+    let tdb = TestDb::new().await;
+    let srv = TestServer::spawn(tdb, FakeAgent::new()).await;
+    let op = srv
+        .create_operator("owner", "correct-horse-1", "owner")
+        .await;
+    let login = |ip: String, email: String, password: &'static str| {
+        new_client()
+            .post(srv.url("/api/v1/auth/login"))
+            .header("x-forwarded-for", ip)
+            .json(&json!({"email": email, "password": password}))
+            .send()
+    };
+
+    // Establish 2001:db8:1:2::/64 as a known address for this operator.
+    let home = login(
+        "2001:db8:1:2::5".into(),
+        op.email.clone(),
+        "correct-horse-1",
+    )
+    .await
+    .expect("initial login");
+    assert_eq!(home.status(), reqwest::StatusCode::OK);
+
+    // Hold every general-lane permit, then fill the 32-slot general waiting
+    // queue with logins from 32 distinct unknown addresses.
+    let held = srv.state.argon2.hold_general_permits().await;
+    let mut queued = Vec::with_capacity(setu_api::auth::ARGON2_QUEUE);
+    for i in 1..=setu_api::auth::ARGON2_QUEUE {
+        let url = srv.url("/api/v1/auth/login");
+        let ip = format!("198.51.100.{i}");
+        queued.push(tokio::spawn(async move {
+            new_client()
+                .post(url)
+                .header("x-forwarded-for", ip)
+                .json(&json!({"email": format!("unknown{i}@example.com"), "password": "wrong-password"}))
+                .send()
+                .await
+                .expect("queued login")
+                .status()
+        }));
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while srv.state.argon2.general_waiting() < setu_api::auth::ARGON2_QUEUE {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "general argon2 queue did not fill (got {})",
+            srv.state.argon2.general_waiting()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // Another unknown-address login gets 429 whether the email is an operator or not.
+    for (ip, email) in [
+        ("198.51.100.99", op.email.clone()),
+        ("198.51.100.100", "nobody@example.com".into()),
+    ] {
+        let r = login(ip.into(), email, "correct-horse-1")
+            .await
+            .expect("overflow login");
+        assert_eq!(
+            r.status(),
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            "unknown address {ip} must be 429 when queue is full"
+        );
+        let body: Value = r.json().await.expect("json");
+        assert_eq!(body["error"]["code"], json!("rate_limited"));
+    }
+
+    // While the general queue is still full, the operator's known /64 still runs.
+    let wrong = login(
+        "2001:db8:1:2::77".into(),
+        op.email.clone(),
+        "wrong-password",
+    )
+    .await
+    .expect("known wrong password");
+    assert_eq!(
+        wrong.status(),
+        reqwest::StatusCode::UNAUTHORIZED,
+        "known /64 ran argon2 instead of 429"
+    );
+    let ok = login(
+        "2001:db8:1:2::99".into(),
+        op.email.clone(),
+        "correct-horse-1",
+    )
+    .await
+    .expect("known login");
+    assert_eq!(
+        ok.status(),
+        reqwest::StatusCode::OK,
+        "known /64 logged in while general argon2 queue was full"
+    );
+
+    // Release the held general permits and confirm the 32 queued logins drain cleanly.
+    drop(held);
+    for h in queued {
+        let status = h.await.expect("join");
+        assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(srv.state.argon2.general_waiting(), 0);
+}
