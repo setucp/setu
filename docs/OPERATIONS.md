@@ -105,7 +105,7 @@ extension comment as `postgres` afterwards).
 # Run in a subshell so set -eu stops on failure without closing an interactive shell.
 (
 set -eu
-backup=/var/lib/setu/backups/OLD/<backup_id>
+backup='/var/lib/setu/backups/OLD/<backup_id>'
 # Every directory from the app manifest's [backup] dirs (space-separated; set to ''
 # if the app backs up no directories). Inspect the archive with:
 #   tar --zstd -tf "$backup/dirs.tar.zst" | cut -d/ -f1 | sort -u
