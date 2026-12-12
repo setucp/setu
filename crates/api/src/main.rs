@@ -101,7 +101,7 @@ async fn main() {
         Cmd::Setting {
             cmd: SettingCmd::Set { key, value },
         } => setting_set(&key, &value).await,
-        Cmd::Openapi { out } => openapi(&out).await,
+        Cmd::Openapi { out } => openapi(&out),
         Cmd::Upgrade {
             version,
             allow_downgrade,
@@ -290,8 +290,7 @@ fn backup(out: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-#[allow(clippy::unused_async)] // reviewed: kept as-is (R150)
-async fn openapi(out: &std::path::Path) -> Result<(), String> {
+fn openapi(out: &std::path::Path) -> Result<(), String> {
     let doc = setu_api::rest::docs::openapi_json_string();
     std::fs::write(out, doc).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
     println!("wrote {}", out.display());
