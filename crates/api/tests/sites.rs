@@ -3186,7 +3186,8 @@ async fn the_www_name_is_checked_against_site_domains_and_reserved_names() {
 }
 
 /// R107: an authorized env reveal rejected by a full argon2 queue returns 429,
-/// refunds the IP limiter charge, and still writes `env.reveal_denied`.
+/// writes `env.reveal_denied`, and keeps the IP limiter charge so overload
+/// cannot be used to write unbounded audit rows.
 #[tokio::test]
 async fn env_reveal_audits_denied_when_argon2_queue_is_full() {
     let tdb = TestDb::new().await;
@@ -3229,32 +3230,49 @@ async fn env_reveal_audits_denied_when_argon2_queue_is_full() {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 
-    let resp = owner
+    let expected_target = format!("{site_id}:HELLO_NAME");
+    for _ in 0..10 {
+        let resp = owner
+            .post(srv.url(&format!("/api/v1/sites/{site_id}/env/HELLO_NAME/reveal")))
+            .header("x-forwarded-for", "203.0.113.42")
+            .json(&json!({"password": "correct-horse-1"}))
+            .send()
+            .await
+            .expect("reveal sends");
+        assert_eq!(resp.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+        let body: Value = resp.json().await.expect("json");
+        assert_eq!(body["error"]["code"], json!("rate_limited"));
+    }
+
+    let ip: std::net::IpAddr = "203.0.113.42".parse().expect("ip");
+    assert_eq!(
+        srv.state.login_attempts(ip).await,
+        10,
+        "queue-rejected reveals keep their IP charge"
+    );
+
+    // An 11th request is stopped by the per-IP limiter without writing more audit rows.
+    let capped = owner
         .post(srv.url(&format!("/api/v1/sites/{site_id}/env/HELLO_NAME/reveal")))
         .header("x-forwarded-for", "203.0.113.42")
         .json(&json!({"password": "correct-horse-1"}))
         .send()
         .await
-        .expect("reveal sends");
-    assert_eq!(resp.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
-    let body: Value = resp.json().await.expect("json");
-    assert_eq!(body["error"]["code"], json!("rate_limited"));
+        .expect("capped reveal");
+    assert_eq!(capped.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
 
-    let ip: std::net::IpAddr = "203.0.113.42".parse().expect("ip");
+    let denied: Vec<_> = audit_actions(&srv, "env.reveal_denied")
+        .await
+        .into_iter()
+        .filter(|a| {
+            a.target_id.as_deref() == Some(expected_target.as_str())
+                && a.ip.as_deref() == Some("203.0.113.42")
+        })
+        .collect();
     assert_eq!(
-        srv.state.login_attempts(ip).await,
-        0,
-        "queue-rejected reveal refunds its IP charge"
-    );
-
-    let denied = audit_actions(&srv, "env.reveal_denied").await;
-    let expected_target = format!("{site_id}:HELLO_NAME");
-    assert!(
-        denied
-            .iter()
-            .any(|a| a.target_id.as_deref() == Some(expected_target.as_str())
-                && a.ip.as_deref() == Some("203.0.113.42")),
-        "expected env.reveal_denied audit row for {expected_target}, got {denied:?}"
+        denied.len(),
+        10,
+        "audit rows capped at 10 per IP window: {denied:?}"
     );
 
     drop(held);

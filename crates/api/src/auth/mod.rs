@@ -51,6 +51,18 @@ impl Role {
     }
 }
 
+/// Validate an operator email on creation: no leading, trailing, or
+/// embedded whitespace, at least 3 bytes, and contains `@`.
+pub fn validate_email(email: &str) -> Result<(), AppError> {
+    if email.chars().any(char::is_whitespace) {
+        return Err(AppError::validation("email must not contain whitespace"));
+    }
+    if !email.contains('@') || email.len() < 3 {
+        return Err(AppError::validation("email must contain @"));
+    }
+    Ok(())
+}
+
 /// Hash a password with argon2id default params. The plaintext is never
 /// logged; errors map to `internal` without detail.
 pub fn hash_password(password: &str) -> Result<String, AppError> {

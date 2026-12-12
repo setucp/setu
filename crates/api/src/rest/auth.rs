@@ -12,7 +12,7 @@ use utoipa::ToSchema;
 
 use crate::auth::session::{clear_cookie, secure_cookies, set_cookie};
 use crate::auth::{audit, current_operator, ClientIp, Session};
-use crate::state::AppState;
+use crate::state::{AccountTarget, AppState};
 
 use super::ApiJson;
 
@@ -83,25 +83,39 @@ pub async fn login(
 ) -> Result<impl IntoResponse, AppError> {
     let key = ip.limiter_key();
     // Counted before the verify, under the limiter's lock (I4).
-    state.begin_login_attempt(key).await?;
-    // And per account, from any address (S-M5). A refusal here takes the
-    // address's count back: the password was not tried. An address the
-    // account logged in from in the last 30 days is not counted per
-    // account (it keeps its own 10 per 15 minutes), so others guessing at
-    // the account cannot lock its operator out (review 0adf3f9, 5). The
-    // lookup comes first so a real account is counted where a junk-email
-    // flood cannot evict it (review e8ded1a, 1); it runs for every login.
+    let ip_token = state.begin_login_attempt(key).await?;
+    // And per account, from any address (S-M5). A refusal here takes this
+    // request's IP charge back: the password was not tried. An address the
+    // resolved operator logged in from in the last 30 days is not counted
+    // per account (it keeps its own 10 per 15 minutes), so others guessing
+    // at the account cannot lock its operator out. Both the known-address
+    // lookup and the per-account bucket bind to the resolved `operator.id`,
+    // never to the raw email string, so whitespace differences cannot cross
+    // between two operators.
     let found = state.db.operators().by_email(&body.email).await?;
-    let known = known_address(&state, &body.email, &ip).await?;
-    if !known {
-        if let Err(e) = state
-            .begin_account_attempt(&body.email, found.is_some())
-            .await
-        {
-            state.forgive_login_attempt(key).await;
-            return Err(e);
+    let known = known_address(
+        &state,
+        found.as_ref().map(|op| op.id.as_str()),
+        &body.email,
+        &ip,
+    )
+    .await?;
+    let account_target = found
+        .as_ref()
+        .map_or(AccountTarget::Unknown(&body.email), |op| {
+            AccountTarget::Operator(&op.id)
+        });
+    let account_token = if known {
+        None
+    } else {
+        match state.begin_account_attempt(account_target).await {
+            Ok(tok) => Some(tok),
+            Err(e) => {
+                state.forgive_login_attempt(key, ip_token).await;
+                return Err(e);
+            }
         }
-    }
+    };
     tracing::debug!("login attempt for {:?}", body.email);
 
     let fail = || AppError::unauthorized("invalid email or password");
@@ -109,7 +123,8 @@ pub async fn login(
     // Same-cost dummy verify when the email is unknown so timing matches a
     // known-user wrong-password attempt; an unknown email never uses the
     // reserved known-address lane. A full argon2 queue returns 429 and
-    // refunds the limiter charges because no password was checked.
+    // refunds this request's charges (with a per-IP refund cap so one
+    // address cannot repeat DB lookups without bound during overload).
     let verify = match (&found, known) {
         (Some(op), true) => {
             state
@@ -132,11 +147,9 @@ pub async fn login(
     };
     if let Err(e) = verify {
         if e.code == ErrorCode::RateLimited {
-            state.forgive_login_attempt(key).await;
-            if !known {
-                state
-                    .forgive_account_attempt(&body.email, found.is_some())
-                    .await;
+            state.forgive_queue_rejected_login(key, ip_token).await;
+            if let Some(tok) = account_token {
+                state.forgive_account_attempt(account_target, tok).await;
             }
             return Err(e);
         }
@@ -146,7 +159,7 @@ pub async fn login(
         return Err(fail());
     };
 
-    state.clear_login_failures(key, &body.email).await;
+    state.clear_login_failures(key, &op.id).await;
     // A session the browser already held ends here.
     if let Some(old) = session.cookie() {
         state.db.sessions().destroy(old).await?;
@@ -223,13 +236,17 @@ const KNOWN_ADDRESS_DAYS: i64 = 30;
 /// is never looked up as a known address.
 const MAX_EMAIL_BYTES: usize = 320;
 
-/// The account logged in from `ip` (its IPv4 address or IPv6 /64) in
-/// the last [`KNOWN_ADDRESS_DAYS`] days, as `audit_log` records it. Asked
-/// for every login with a known client IP, operator email or not, so its
-/// cost does not tell which emails are operators.
-async fn known_address(state: &AppState, email: &str, ip: &ClientIp) -> Result<bool, AppError> {
-    let email = email.trim();
-    if email.len() > MAX_EMAIL_BYTES || ip.ip().is_none() {
+/// The resolved operator logged in from `ip` (its IPv4 address or IPv6 /64)
+/// in the last [`KNOWN_ADDRESS_DAYS`] days, as `audit_log` records it.
+/// Still issues the same `EXISTS` lookup with an empty operator id when no
+/// operator matched, so DB lookup cost does not tell which emails exist.
+async fn known_address(
+    state: &AppState,
+    operator_id: Option<&str>,
+    email: &str,
+    ip: &ClientIp,
+) -> Result<bool, AppError> {
+    if email.trim().len() > MAX_EMAIL_BYTES || ip.ip().is_none() {
         return Ok(false);
     }
     let (network, alt_network) = match ip.limiter_key() {
@@ -243,6 +260,11 @@ async fn known_address(state: &AppState, email: &str, ip: &ClientIp) -> Result<b
     state
         .db
         .audit()
-        .has_login_from_since(email, since, &network, alt_network.as_deref())
+        .has_login_from_since(
+            operator_id.unwrap_or(""),
+            since,
+            &network,
+            alt_network.as_deref(),
+        )
         .await
 }
