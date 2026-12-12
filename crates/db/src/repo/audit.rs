@@ -51,28 +51,38 @@ impl<'a> Audit<'a> {
         .map_err(map_db_error)
     }
 
-    /// Addresses (`audit_log.ip`) of the account's logins since `since`,
-    /// each once, most recently used first, at most `limit`: the login
-    /// limiter's known addresses (one busy address cannot push the usual
-    /// one out of the list).
-    pub async fn login_ips_since(
+    /// Whether the account has an `auth.login` row since `since` whose
+    /// recorded IP falls inside `network` (an IPv4 `/32` or IPv6 `/64`
+    /// CIDR string) — or `alt_network` (the IPv4-mapped IPv6 `/128` form
+    /// when `network` is IPv4). Checks the full window directly via
+    /// `EXISTS` rather than capping the number of distinct addresses read.
+    pub async fn has_login_from_since(
         &self,
         email: &str,
         since: DateTime<Utc>,
-        limit: i64,
-    ) -> Result<Vec<String>, AppError> {
+        network: &str,
+        alt_network: Option<&str>,
+    ) -> Result<bool, AppError> {
         sqlx::query_scalar!(
-            r#"SELECT a.ip AS "ip!"
-             FROM audit_log a JOIN operators o ON o.id = a.operator_id
-             WHERE o.email = $1 AND a.action = 'auth.login' AND a.at > $2
-               AND a.ip IS NOT NULL
-             GROUP BY a.ip
-             ORDER BY max(a.at) DESC LIMIT $3"#,
+            r#"SELECT EXISTS (
+                SELECT 1
+                FROM audit_log a
+                JOIN operators o ON o.id = a.operator_id
+                WHERE o.email = $1
+                  AND a.action = 'auth.login'
+                  AND a.at > $2
+                  AND a.ip IS NOT NULL
+                  AND (
+                      a.ip::inet <<= $3::text::inet
+                      OR ($4::text IS NOT NULL AND a.ip::inet <<= $4::text::inet)
+                  )
+            ) AS "known!""#,
             email.to_lowercase(),
             since,
-            limit,
+            network,
+            alt_network,
         )
-        .fetch_all(self.pool)
+        .fetch_one(self.pool)
         .await
         .map_err(map_db_error)
     }

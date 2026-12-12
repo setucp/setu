@@ -167,6 +167,14 @@ impl AppState {
         self
     }
 
+    /// Replace the argon2 pool (tests set small queue caps to exercise
+    /// full-queue 429s deterministically).
+    #[must_use]
+    pub fn with_argon2(mut self, argon2: crate::auth::Argon2Pool) -> Self {
+        self.argon2 = argon2;
+        self
+    }
+
     /// Count one password attempt for the IP *before* the password is
     /// verified, in the same critical section as the check: at
     /// [`MAX_LOGIN_FAILURES`] attempts inside the window the attempt is
@@ -213,8 +221,8 @@ impl AppState {
     }
 
     /// Take back the newest counted attempt after a successful re-auth
-    /// (env reveal, own password change): the right password is not a
-    /// failure, but unlike a login it does not wipe earlier failures.
+    /// (env reveal, own password change) or a refusal where no password
+    /// was checked: unlike a login it does not wipe earlier failures.
     pub async fn forgive_login_attempt(&self, ip: IpAddr) {
         let mut table = self.login_failures.lock().await;
         if let Some(hits) = table.get_mut(&ip) {
@@ -223,6 +231,15 @@ impl AppState {
                 table.remove(&ip);
             }
         }
+    }
+
+    /// Take back the newest counted per-account attempt when the argon2
+    /// queue rejected the request before any password was checked.
+    pub async fn forgive_account_attempt(&self, email: &str, is_operator: bool) {
+        self.account_failures
+            .lock()
+            .await
+            .forgive(email, is_operator);
     }
 
     /// Attempts currently counted for the IP (tests, diagnostics).
@@ -410,6 +427,21 @@ impl AccountLimiter {
             MAX_ACCOUNT_FAILURES,
             cap,
         )
+    }
+
+    fn forgive(&mut self, email: &str, is_operator: bool) {
+        let key = account_key(email);
+        let table = if is_operator {
+            &mut self.operators
+        } else {
+            &mut self.unknown
+        };
+        if let Some(hits) = table.get_mut(&key) {
+            hits.pop();
+            if hits.is_empty() {
+                table.remove(&key);
+            }
+        }
     }
 
     fn forget(&mut self, email: &str) {

@@ -1295,10 +1295,6 @@ pub async fn env_reveal(
         .verify_password(&caller.password_hash, &body.password)
         .await
     {
-        if e.code == ErrorCode::RateLimited {
-            state.forgive_login_attempt(key).await;
-            return Err(e);
-        }
         audit(
             &state.db,
             Some(&caller.id),
@@ -1307,6 +1303,10 @@ pub async fn env_reveal(
             ip.as_deref(),
         )
         .await;
+        if e.code == ErrorCode::RateLimited {
+            state.forgive_login_attempt(key).await;
+            return Err(e);
+        }
         return Err(AppError::forbidden("password is incorrect"));
     }
     state.forgive_login_attempt(key).await;

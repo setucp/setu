@@ -92,7 +92,7 @@ pub async fn login(
     // lookup comes first so a real account is counted where a junk-email
     // flood cannot evict it (review e8ded1a, 1); it runs for every login.
     let found = state.db.operators().by_email(&body.email).await?;
-    let known = known_address(&state, &body.email, key).await?;
+    let known = known_address(&state, &body.email, &ip).await?;
     if !known {
         if let Err(e) = state
             .begin_account_attempt(&body.email, found.is_some())
@@ -107,22 +107,37 @@ pub async fn login(
     let fail = || AppError::unauthorized("invalid email or password");
 
     // Same-cost dummy verify when the email is unknown so timing matches a
-    // known-user wrong-password attempt; a full argon2 queue still returns
-    // 429 identically either way. Logins from a known address run in the
-    // reserved lane so an unknown-address flood cannot shut them out.
-    let hash = found
-        .as_ref()
-        .map_or(DUMMY_HASH, |op| op.password_hash.as_str());
-    let verify = if known {
-        state
-            .argon2
-            .verify_password_for_known_address(hash, &body.password)
-            .await
-    } else {
-        state.argon2.verify_password(hash, &body.password).await
+    // known-user wrong-password attempt; an unknown email never uses the
+    // reserved known-address lane. A full argon2 queue returns 429 and
+    // refunds the limiter charges because no password was checked.
+    let verify = match (&found, known) {
+        (Some(op), true) => {
+            state
+                .argon2
+                .verify_password_for_known_address(&op.password_hash, &body.password)
+                .await
+        }
+        (Some(op), false) => {
+            state
+                .argon2
+                .verify_password(&op.password_hash, &body.password)
+                .await
+        }
+        (None, _) => {
+            state
+                .argon2
+                .verify_password(DUMMY_HASH, &body.password)
+                .await
+        }
     };
     if let Err(e) = verify {
         if e.code == ErrorCode::RateLimited {
+            state.forgive_login_attempt(key).await;
+            if !known {
+                state
+                    .forgive_account_attempt(&body.email, found.is_some())
+                    .await;
+            }
             return Err(e);
         }
         return Err(fail());
@@ -208,23 +223,26 @@ const KNOWN_ADDRESS_DAYS: i64 = 30;
 /// is never looked up as a known address.
 const MAX_EMAIL_BYTES: usize = 320;
 
-/// The account logged in from `key` (an IPv4 address or an IPv6 /64) in
+/// The account logged in from `ip` (its IPv4 address or IPv6 /64) in
 /// the last [`KNOWN_ADDRESS_DAYS`] days, as `audit_log` records it. Asked
-/// for every login, known email or not, so its cost does not tell which
-/// emails are operators.
-async fn known_address(
-    state: &AppState,
-    email: &str,
-    key: std::net::IpAddr,
-) -> Result<bool, AppError> {
+/// for every login with a known client IP, operator email or not, so its
+/// cost does not tell which emails are operators.
+async fn known_address(state: &AppState, email: &str, ip: &ClientIp) -> Result<bool, AppError> {
     let email = email.trim();
-    if email.len() > MAX_EMAIL_BYTES {
+    if email.len() > MAX_EMAIL_BYTES || ip.ip().is_none() {
         return Ok(false);
     }
+    let (network, alt_network) = match ip.limiter_key() {
+        std::net::IpAddr::V4(v4) => (
+            format!("{v4}/32"),
+            Some(format!("{}/128", v4.to_ipv6_mapped())),
+        ),
+        std::net::IpAddr::V6(v6) => (format!("{v6}/64"), None),
+    };
     let since = chrono::Utc::now() - chrono::Duration::days(KNOWN_ADDRESS_DAYS);
-    let ips = state.db.audit().login_ips_since(email, since, 100).await?;
-    Ok(ips.iter().any(|ip| {
-        ip.parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| crate::auth::client_ip::limiter_key_of(Some(ip)) == key)
-    }))
+    state
+        .db
+        .audit()
+        .has_login_from_since(email, since, &network, alt_network.as_deref())
+        .await
 }

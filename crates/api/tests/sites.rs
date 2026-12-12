@@ -3184,3 +3184,82 @@ async fn the_www_name_is_checked_against_site_domains_and_reserved_names() {
         "create whose www name is a server's hostname"
     );
 }
+
+/// R107: an authorized env reveal rejected by a full argon2 queue returns 429,
+/// refunds the IP limiter charge, and still writes `env.reveal_denied`.
+#[tokio::test]
+async fn env_reveal_audits_denied_when_argon2_queue_is_full() {
+    let tdb = TestDb::new().await;
+    let opts = setu_api::testing::TestOptions {
+        argon2: Some(setu_api::auth::Argon2Pool::with_caps(1, 1, 1, 1)),
+        ..setu_api::testing::TestOptions::default()
+    };
+    let srv = TestServer::spawn_with(tdb, FakeAgent::new(), opts).await;
+    let owner = srv.login_as_owner().await;
+    let (site_id, _server_id) = running_site(&srv, &owner, "revealq").await;
+
+    // Hold the general permit and fill its 1-slot waiting queue.
+    let held = srv.state.argon2.hold_general_permits().await;
+    let url = srv.url("/api/v1/auth/login");
+    let waiter = tokio::spawn(async move {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            "sec-fetch-site",
+            reqwest::header::HeaderValue::from_static("same-origin"),
+        );
+        reqwest::Client::builder()
+            .default_headers(headers)
+            .timeout(std::time::Duration::from_secs(60))
+            .build()
+            .expect("client")
+            .post(url)
+            .header("x-forwarded-for", "192.0.2.10")
+            .json(&json!({"email": "blocker@example.com", "password": "wrong-password"}))
+            .send()
+            .await
+            .expect("waiter")
+            .status()
+    });
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while srv.state.argon2.general_waiting() < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "waiter did not queue"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let resp = owner
+        .post(srv.url(&format!("/api/v1/sites/{site_id}/env/HELLO_NAME/reveal")))
+        .header("x-forwarded-for", "203.0.113.42")
+        .json(&json!({"password": "correct-horse-1"}))
+        .send()
+        .await
+        .expect("reveal sends");
+    assert_eq!(resp.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+    let body: Value = resp.json().await.expect("json");
+    assert_eq!(body["error"]["code"], json!("rate_limited"));
+
+    let ip: std::net::IpAddr = "203.0.113.42".parse().expect("ip");
+    assert_eq!(
+        srv.state.login_attempts(ip).await,
+        0,
+        "queue-rejected reveal refunds its IP charge"
+    );
+
+    let denied = audit_actions(&srv, "env.reveal_denied").await;
+    let expected_target = format!("{site_id}:HELLO_NAME");
+    assert!(
+        denied
+            .iter()
+            .any(|a| a.target_id.as_deref() == Some(expected_target.as_str())
+                && a.ip.as_deref() == Some("203.0.113.42")),
+        "expected env.reveal_denied audit row for {expected_target}, got {denied:?}"
+    );
+
+    drop(held);
+    assert_eq!(
+        waiter.await.expect("join"),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+}

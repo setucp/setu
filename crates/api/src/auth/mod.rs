@@ -463,4 +463,41 @@ mod tests {
         assert_eq!(pool.general_waiting(), 0);
         assert_eq!(pool.known.waiting.load(Ordering::Acquire), 0);
     }
+
+    #[tokio::test]
+    async fn default_pool_enforces_production_caps() {
+        use setu_common::ErrorCode;
+
+        let pool = Argon2Pool::default();
+        let held_general = pool.hold_general_permits().await;
+        assert_eq!(held_general.len(), ARGON2_GENERAL_PERMITS);
+
+        let mut waiters = Vec::with_capacity(ARGON2_QUEUE);
+        for _ in 0..ARGON2_QUEUE {
+            let p = pool.clone();
+            waiters.push(tokio::spawn(async move {
+                p.general.run("test", || Ok(())).await
+            }));
+        }
+        wait_for(|| pool.general_waiting() == ARGON2_QUEUE).await;
+
+        let err = pool
+            .general
+            .run("test", || Ok(()))
+            .await
+            .expect_err("33rd general waiter rejected");
+        assert_eq!(err.code, ErrorCode::RateLimited);
+
+        // Known-address lane runs while the full 32-slot general queue is saturated.
+        pool.known
+            .run("test", || Ok(()))
+            .await
+            .expect("known lane runs");
+
+        drop(held_general);
+        for w in waiters {
+            w.await.expect("join").expect("drained");
+        }
+        assert_eq!(pool.general_waiting(), 0);
+    }
 }
