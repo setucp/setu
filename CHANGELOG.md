@@ -3,6 +3,12 @@
 All notable changes to Setu. Release notes are cut from the section
 matching the tag.
 
+## Unreleased
+
+### Fixed
+
+- **Helper `site-remove` no longer frees a site's uid when `units` or `sites` cannot be opened:** only a missing directory (`ENOENT`) is ignored; any other I/O or refusal error returns before removing the user.
+
 ## 0.1.10 — 2026-12-11
 
 ### Added
