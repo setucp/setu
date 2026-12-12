@@ -26,7 +26,7 @@ use utoipa::ToSchema;
 use super::auth::OperatorOut;
 use super::servers::{control_plane_url, ServerOut};
 use super::ApiJson;
-use crate::auth::{audit, hash_password_blocking, require_role, ClientIp, Role, Session};
+use crate::auth::{audit, require_role, validate_email, ClientIp, Role, Session};
 use crate::state::AppState;
 
 /// File name of the setup token under `data_dir`.
@@ -193,15 +193,13 @@ pub async fn create_owner(
     if !state.db.settings().setup_token_matches(&token_hash).await? {
         return Err(AppError::unauthorized("invalid setup token"));
     }
-    if !body.email.contains('@') || body.email.len() < 3 {
-        return Err(AppError::validation("email must contain @"));
-    }
+    validate_email(&body.email)?;
     if body.password.len() < 8 {
         return Err(AppError::validation(
             "password must be at least 8 characters",
         ));
     }
-    let hash = hash_password_blocking(&body.password).await?;
+    let hash = state.argon2.hash_password(&body.password).await?;
     // Count, token check, insert and hash removal run in one transaction
     // under the setup advisory lock: two concurrent POSTs make one owner.
     let op = state

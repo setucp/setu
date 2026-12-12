@@ -52,7 +52,6 @@ pub struct Site {
     pub updated_at: DateTime<Utc>,
 }
 
-#[allow(clippy::missing_fields_in_debug)] // reviewed: kept as-is (R150)
 impl std::fmt::Debug for Site {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Site")
@@ -70,7 +69,7 @@ impl std::fmt::Debug for Site {
             .field("db_name", &self.db_name)
             .field("env", &"[redacted]")
             .field("owner_email", &self.owner_email)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

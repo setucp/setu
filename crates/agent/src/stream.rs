@@ -24,8 +24,7 @@ pub struct Streamed {
 }
 
 /// Create `path` (0600, truncating) for a streamed stdout.
-#[allow(clippy::unused_async)] // reviewed: kept as-is (R150)
-pub async fn create_private(path: &Path) -> std::io::Result<tokio::fs::File> {
+pub fn create_private(path: &Path) -> std::io::Result<tokio::fs::File> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let file = std::fs::OpenOptions::new()
         .write(true)
@@ -41,14 +40,13 @@ pub async fn create_private(path: &Path) -> std::io::Result<tokio::fs::File> {
 /// the file `stdout_to` (synced) or capture it. Input and output run
 /// concurrently, so neither pipe can deadlock the other. A missing
 /// `stdin_from` fails before the process starts.
-#[allow(clippy::similar_names)] // reviewed: kept as-is (R150)
 pub async fn run(
     argv: &[String],
     stdin_prefix: Vec<u8>,
     stdin_from: Option<&Path>,
     stdout_to: Option<&Path>,
 ) -> anyhow::Result<Streamed> {
-    let (prog, args) = argv
+    let (prog, rest) = argv
         .split_first()
         .ok_or_else(|| anyhow::anyhow!("empty argv"))?;
     let input = match stdin_from {
@@ -62,13 +60,12 @@ pub async fn run(
     let output = match stdout_to {
         Some(path) => Some(
             create_private(path)
-                .await
                 .map_err(|e| anyhow::anyhow!("cannot create {}: {e}", path.display()))?,
         ),
         None => None,
     };
     let mut child = tokio::process::Command::new(prog)
-        .args(args)
+        .args(rest)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

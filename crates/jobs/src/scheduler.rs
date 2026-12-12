@@ -241,7 +241,6 @@ async fn enqueue_due_resets(
 /// Today's (local) due time of `site_id`'s nightly backup:
 /// `backup_hour:00` plus a jitter in `[-jitter_min, +jitter_min]`
 /// minutes derived from the site id (stable across restarts).
-#[allow(clippy::cast_sign_loss)] // reviewed: kept as-is (R150)
 pub fn due_at(now: DateTime<Utc>, site_id: &str, config: &SchedulerConfig) -> DateTime<Utc> {
     let offset = config.utc_offset.unwrap_or_else(|| {
         chrono::Local
@@ -254,11 +253,11 @@ pub fn due_at(now: DateTime<Utc>, site_id: &str, config: &SchedulerConfig) -> Da
         .from_local_datetime(&local_day.and_time(at))
         .single()
         .map_or(now, |d| d.with_timezone(&Utc));
-    let span = i64::from(config.jitter_min) * 2 + 1;
+    let span = u64::from(config.jitter_min) * 2 + 1;
     let hash = site_id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
         (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     });
-    let jitter = i64::try_from(hash % span as u64).unwrap_or(0) - i64::from(config.jitter_min);
+    let jitter = i64::try_from(hash % span).unwrap_or(0) - i64::from(config.jitter_min);
     base + chrono::Duration::minutes(jitter)
 }
 
