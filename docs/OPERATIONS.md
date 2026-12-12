@@ -84,9 +84,20 @@ you trust: stop the site; as
 revoke `CONNECT` on it from `PUBLIC`, and create the extension in it; then
 run the manual restore script below from the top (`backup`, `dirs`, `umask`,
 and `opts` setup included), skipping only the `DROP DATABASE`/`CREATE DATABASE`
-block so the extension stays and adding `--no-comments` to `pg_restore` so
-comments on the `postgres`-owned extension do not fail the site-role restore
-(re-apply any needed extension comment as `postgres` afterwards).
+block so the extension stays, and filter the archive's TOC to omit only
+`COMMENT - EXTENSION` entries before calling `pg_restore` with `-L "$list"`
+(removing `"$raw"` and `"$list"` afterwards):
+
+```sh
+raw=$(mktemp)
+list=$(mktemp)
+pg_restore -l "$backup/db.dump" > "$raw"
+grep -Ev '^[0-9]+; [0-9]+ [0-9]+ COMMENT - EXTENSION ' "$raw" > "$list"
+```
+
+That preserves comments on tables, columns, and other site-owned objects while
+skipping comments on the `postgres`-owned extension (re-apply any custom
+extension comment as `postgres` afterwards).
 
 
 ```sh
