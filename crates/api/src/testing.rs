@@ -51,6 +51,8 @@ pub struct TestOptions {
     pub resolver: Option<Arc<dyn crate::dns::DomainResolver>>,
     /// `alert_webhook` (default: none).
     pub alert_webhook: Option<setu_common::AlertWebhook>,
+    /// Argon2 concurrency and queue caps (default: production limits).
+    pub argon2: Option<crate::auth::Argon2Pool>,
 }
 
 /// A running control plane for integration tests.
@@ -179,6 +181,9 @@ impl TestServer {
         }
         if let Some(resolver) = opts.resolver {
             state = state.with_resolver(resolver);
+        }
+        if let Some(argon2) = opts.argon2 {
+            state = state.with_argon2(argon2);
         }
         let app = crate::rest::router(state.clone());
         let serve_app = app.clone();

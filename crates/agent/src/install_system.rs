@@ -114,7 +114,7 @@ impl RecordingCommands {
         Self::default()
     }
 
-    #[allow(clippy::return_self_not_must_use)] // reviewed: kept as-is (R150)
+    #[must_use]
     pub fn starting_caddy(mut self, admin: FakeAdmin) -> Self {
         self.caddy = Some(admin);
         self
@@ -122,14 +122,14 @@ impl RecordingCommands {
 
     /// Every command whose line contains `needle` fails (after being
     /// recorded).
-    #[allow(clippy::return_self_not_must_use)] // reviewed: kept as-is (R150)
+    #[must_use]
     pub fn failing_on(mut self, needle: &str) -> Self {
         self.fail_on = Some(needle.to_string());
         self
     }
 
     /// Every command whose line contains `needle` prints `stdout`.
-    #[allow(clippy::return_self_not_must_use)] // reviewed: kept as-is (R150)
+    #[must_use]
     pub fn answering(mut self, needle: &str, stdout: &str) -> Self {
         self.answers.push((needle.to_string(), stdout.to_string()));
         self

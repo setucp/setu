@@ -48,7 +48,6 @@ pub struct Job {
     pub finished_at: Option<DateTime<Utc>>,
 }
 
-#[allow(clippy::missing_fields_in_debug)] // reviewed: kept as-is (R150)
 impl std::fmt::Debug for Job {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Job")
@@ -62,7 +61,7 @@ impl std::fmt::Debug for Job {
             .field("locked_by", &self.locked_by)
             .field("locked_until", &self.locked_until)
             .field("error", &self.error)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

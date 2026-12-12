@@ -274,8 +274,8 @@ struct Level {
     fd: Option<OwnedFd>,
     /// Entries not yet removed, popped from the end.
     pending: Vec<OsString>,
-    /// `(st_dev, st_ino)` when first opened: a `..` reopened on the way
-    /// up must be this directory.
+    /// `(st_dev, st_ino)` when first opened: every reopen (via `..` or
+    /// by name in [`reopen_last`]) must still be this directory.
     id: (u64, u64),
 }
 
@@ -315,7 +315,8 @@ fn reopen_parent(child: BorrowedFd<'_>, parent: &mut Level) -> Result<(), Helper
 }
 
 /// Open the last level of `stack` again by walking names down from its
-/// nearest open ancestor (or from `dir`), keeping the fds of the last
+/// nearest open ancestor (or from `dir`), checking every reopened level
+/// against its recorded `id` and keeping the fds of the last
 /// [`REMOVE_MAX_OPEN_DIRS`] levels so the next pops need no walk.
 fn reopen_last(dir: BorrowedFd<'_>, stack: &mut [Level]) -> Result<(), HelperError> {
     let Some(last) = stack.len().checked_sub(1) else {
@@ -346,6 +347,12 @@ fn reopen_last(dir: BorrowedFd<'_>, stack: &mut [Level]) -> Result<(), HelperErr
             };
             open_dir_nofollow(parent, &stack[k].name)?
         };
+        if dir_id(fd.as_fd())? != stack[k].id {
+            return Err(HelperError::Refused(format!(
+                "{} moved while removing",
+                stack[k].name.to_string_lossy()
+            )));
+        }
         if k >= keep_from {
             stack[k].fd = Some(fd);
             walking = None;
@@ -583,5 +590,75 @@ mod tests {
             let err = res.expect_err("EACCES");
             assert!(matches!(err, HelperError::Io(..)), "{err:?}");
         }
+    }
+
+    #[test]
+    fn reopen_last_refuses_swapped_intermediate_level() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("a/b/c")).expect("mkdir tree");
+        std::fs::create_dir_all(dir.path().join("decoy/c")).expect("mkdir decoy");
+        let root = open_root(dir.path()).expect("root");
+
+        let fd_a = open_dir_nofollow(root.as_fd(), OsStr::new("a")).expect("open a");
+        let fd_b = open_dir_nofollow(fd_a.as_fd(), OsStr::new("b")).expect("open b");
+        let fd_c = open_dir_nofollow(fd_b.as_fd(), OsStr::new("c")).expect("open c");
+        let mut stack = vec![
+            Level::open(fd_a, OsString::from("a")).expect("level a"),
+            Level::open(fd_b, OsString::from("b")).expect("level b"),
+            Level::open(fd_c, OsString::from("c")).expect("level c"),
+        ];
+
+        // Drop every fd so `reopen_last` walks down from `root` by name.
+        for level in &mut stack {
+            level.fd = None;
+        }
+        // Unchanged tree reopens cleanly.
+        reopen_last(root.as_fd(), &mut stack).expect("unchanged tree");
+        assert!(stack[2].fd.is_some());
+
+        // Drop fds again, then swap `a/b` for a different directory that also contains `c`.
+        for level in &mut stack {
+            level.fd = None;
+        }
+        std::fs::rename(dir.path().join("a/b"), dir.path().join("orig_b")).expect("move orig b");
+        std::fs::rename(dir.path().join("decoy"), dir.path().join("a/b")).expect("swap decoy");
+
+        let err = reopen_last(root.as_fd(), &mut stack).expect_err("swapped intermediate dir");
+        assert!(
+            matches!(&err, HelperError::Refused(msg) if msg.contains("moved while removing")),
+            "{err:?}"
+        );
+        assert!(stack[1].fd.is_none(), "swapped level not stored");
+        assert!(stack[2].fd.is_none(), "leaf below swapped level not opened");
+    }
+
+    #[test]
+    fn reopen_last_refuses_swapped_leaf_level() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("a/b/c")).expect("mkdir tree");
+        std::fs::create_dir_all(dir.path().join("decoy_c")).expect("mkdir decoy");
+        let root = open_root(dir.path()).expect("root");
+
+        let fd_a = open_dir_nofollow(root.as_fd(), OsStr::new("a")).expect("open a");
+        let fd_b = open_dir_nofollow(fd_a.as_fd(), OsStr::new("b")).expect("open b");
+        let fd_c = open_dir_nofollow(fd_b.as_fd(), OsStr::new("c")).expect("open c");
+        let mut stack = vec![
+            Level::open(fd_a, OsString::from("a")).expect("level a"),
+            Level::open(fd_b, OsString::from("b")).expect("level b"),
+            Level::open(fd_c, OsString::from("c")).expect("level c"),
+        ];
+
+        // Keep `a` open so `reopen_last` walks from an open ancestor (`first > 0`).
+        stack[1].fd = None;
+        stack[2].fd = None;
+        std::fs::rename(dir.path().join("a/b/c"), dir.path().join("orig_c")).expect("move orig c");
+        std::fs::rename(dir.path().join("decoy_c"), dir.path().join("a/b/c")).expect("swap decoy");
+
+        let err = reopen_last(root.as_fd(), &mut stack).expect_err("swapped leaf dir");
+        assert!(
+            matches!(&err, HelperError::Refused(msg) if msg.contains("moved while removing")),
+            "{err:?}"
+        );
+        assert!(stack[2].fd.is_none(), "swapped leaf not stored");
     }
 }

@@ -7,12 +7,12 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
-use setu_common::AppError;
+use setu_common::{AppError, ErrorCode};
 use utoipa::ToSchema;
 
 use crate::auth::session::{clear_cookie, secure_cookies, set_cookie};
-use crate::auth::{audit, current_operator, verify_password_blocking, ClientIp, Session};
-use crate::state::AppState;
+use crate::auth::{audit, current_operator, ClientIp, Session};
+use crate::state::{AccountTarget, AppState};
 
 use super::ApiJson;
 
@@ -83,42 +83,83 @@ pub async fn login(
 ) -> Result<impl IntoResponse, AppError> {
     let key = ip.limiter_key();
     // Counted before the verify, under the limiter's lock (I4).
-    state.begin_login_attempt(key).await?;
-    // And per account, from any address (S-M5). A refusal here takes the
-    // address's count back: the password was not tried. An address the
-    // account logged in from in the last 30 days is not counted per
-    // account (it keeps its own 10 per 15 minutes), so others guessing at
-    // the account cannot lock its operator out (review 0adf3f9, 5). The
-    // lookup comes first so a real account is counted where a junk-email
-    // flood cannot evict it (review e8ded1a, 1); it runs for every login.
+    let ip_token = state.begin_login_attempt(key).await?;
+    // And per account, from any address (S-M5). A refusal here takes this
+    // request's IP charge back: the password was not tried. An address the
+    // resolved operator logged in from in the last 30 days is not counted
+    // per account (it keeps its own 10 per 15 minutes), so others guessing
+    // at the account cannot lock its operator out. Both the known-address
+    // lookup and the per-account bucket bind to the resolved `operator.id`,
+    // never to the raw email string, so whitespace differences cannot cross
+    // between two operators.
     let found = state.db.operators().by_email(&body.email).await?;
-    if !known_address(&state, &body.email, key).await? {
-        if let Err(e) = state
-            .begin_account_attempt(&body.email, found.is_some())
-            .await
-        {
-            state.forgive_login_attempt(key).await;
-            return Err(e);
+    let known = known_address(
+        &state,
+        found.as_ref().map(|op| op.id.as_str()),
+        &body.email,
+        &ip,
+    )
+    .await?;
+    let account_target = found
+        .as_ref()
+        .map_or(AccountTarget::Unknown(&body.email), |op| {
+            AccountTarget::Operator(&op.id)
+        });
+    let account_token = if known {
+        None
+    } else {
+        match state.begin_account_attempt(account_target).await {
+            Ok(tok) => Some(tok),
+            Err(e) => {
+                state.forgive_login_attempt(key, ip_token).await;
+                return Err(e);
+            }
         }
-    }
+    };
     tracing::debug!("login attempt for {:?}", body.email);
 
     let fail = || AppError::unauthorized("invalid email or password");
 
-    let Some(op) = found else {
-        // Same-cost dummy verify so unknown-email timing matches the
-        // known-user wrong-password path; the message stays identical.
-        let _ = verify_password_blocking(DUMMY_HASH, &body.password).await;
-        return Err(fail());
+    // Same-cost dummy verify when the email is unknown so timing matches a
+    // known-user wrong-password attempt; an unknown email never uses the
+    // reserved known-address lane. A full argon2 queue returns 429 and
+    // refunds this request's charges (with a per-IP refund cap so one
+    // address cannot repeat DB lookups without bound during overload).
+    let verify = match (&found, known) {
+        (Some(op), true) => {
+            state
+                .argon2
+                .verify_password_for_known_address(&op.password_hash, &body.password)
+                .await
+        }
+        (Some(op), false) => {
+            state
+                .argon2
+                .verify_password(&op.password_hash, &body.password)
+                .await
+        }
+        (None, _) => {
+            state
+                .argon2
+                .verify_password(DUMMY_HASH, &body.password)
+                .await
+        }
     };
-    if verify_password_blocking(&op.password_hash, &body.password)
-        .await
-        .is_err()
-    {
+    if let Err(e) = verify {
+        if e.code == ErrorCode::RateLimited {
+            state.forgive_queue_rejected_login(key, ip_token).await;
+            if let Some(tok) = account_token {
+                state.forgive_account_attempt(account_target, tok).await;
+            }
+            return Err(e);
+        }
         return Err(fail());
     }
+    let Some(op) = found else {
+        return Err(fail());
+    };
 
-    state.clear_login_failures(key, &body.email).await;
+    state.clear_login_failures(key, &op.id).await;
     // A session the browser already held ends here.
     if let Some(old) = session.cookie() {
         state.db.sessions().destroy(old).await?;
@@ -195,23 +236,35 @@ const KNOWN_ADDRESS_DAYS: i64 = 30;
 /// is never looked up as a known address.
 const MAX_EMAIL_BYTES: usize = 320;
 
-/// The account logged in from `key` (an IPv4 address or an IPv6 /64) in
-/// the last [`KNOWN_ADDRESS_DAYS`] days, as `audit_log` records it. Asked
-/// for every login, known email or not, so its cost does not tell which
-/// emails are operators.
+/// The resolved operator logged in from `ip` (its IPv4 address or IPv6 /64)
+/// in the last [`KNOWN_ADDRESS_DAYS`] days, as `audit_log` records it.
+/// Still issues the same `EXISTS` lookup with an empty operator id when no
+/// operator matched, so DB lookup cost does not tell which emails exist.
 async fn known_address(
     state: &AppState,
+    operator_id: Option<&str>,
     email: &str,
-    key: std::net::IpAddr,
+    ip: &ClientIp,
 ) -> Result<bool, AppError> {
-    let email = email.trim();
-    if email.len() > MAX_EMAIL_BYTES {
+    if email.trim().len() > MAX_EMAIL_BYTES || ip.ip().is_none() {
         return Ok(false);
     }
+    let (network, alt_network) = match ip.limiter_key() {
+        std::net::IpAddr::V4(v4) => (
+            format!("{v4}/32"),
+            Some(format!("{}/128", v4.to_ipv6_mapped())),
+        ),
+        std::net::IpAddr::V6(v6) => (format!("{v6}/64"), None),
+    };
     let since = chrono::Utc::now() - chrono::Duration::days(KNOWN_ADDRESS_DAYS);
-    let ips = state.db.audit().login_ips_since(email, since, 100).await?;
-    Ok(ips.iter().any(|ip| {
-        ip.parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| crate::auth::client_ip::limiter_key_of(Some(ip)) == key)
-    }))
+    state
+        .db
+        .audit()
+        .has_login_from_since(
+            operator_id.unwrap_or(""),
+            since,
+            &network,
+            alt_network.as_deref(),
+        )
+        .await
 }

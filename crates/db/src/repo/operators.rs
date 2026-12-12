@@ -10,8 +10,7 @@ use crate::{map_db_error, AppError};
 /// 64-bit advisory-lock key for first-owner setup: first 8 bytes of
 /// `sha256("setu-setup")` as big-endian i64. Serialises the check+insert
 /// in `create_first_owner` across concurrently booting control planes.
-#[allow(clippy::unreadable_literal)] // reviewed: kept as-is (R150)
-const SETUP_LOCK_KEY: i64 = -8640242326146119732;
+const SETUP_LOCK_KEY: i64 = -8_640_242_326_146_119_732;
 
 /// Advisory-lock key serialising operator deletions, so the last-owner
 /// check and the delete are one atomic decision (R149). Distinct from

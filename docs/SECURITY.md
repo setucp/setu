@@ -192,8 +192,10 @@ certificate checks expire after 15 s.
   email that finds an operator is counted in a table that is never
   evicted (one key per operator); other emails share a table of at most
   10,000 keys where the one with the fewest live failures goes first, so
-  no junk-email flood resets an operator's count. At most 4 argon2
-  runs at once; past 32 waiting, a password check answers 429.
+  no junk-email flood resets an operator's count. At most 4 argon2 runs
+  at once (3 general, 1 reserved for logins from a known address); past
+  32 waiting in the general queue (or 16 in the known-address queue), a
+  password check answers 429.
 - Sessions live in the `sessions` table: the cookie `setu_session`
   carries 32 random bytes, only their SHA-256 is stored; `HttpOnly`,
   `SameSite=Lax`, `Secure` when `public_url` is https; 7 days, sliding.
