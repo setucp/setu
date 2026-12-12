@@ -1289,10 +1289,11 @@ pub async fn env_reveal(
     let target = format!("{}:{}", site.id, var.name);
     let key = ip.limiter_key();
     // Counted before the verify, under the limiter's lock (I4).
-    state.begin_login_attempt(key).await?;
-    if crate::auth::verify_password_blocking(&caller.password_hash, &body.password)
+    let ip_token = state.begin_login_attempt(key).await?;
+    if let Err(e) = state
+        .argon2
+        .verify_password(&caller.password_hash, &body.password)
         .await
-        .is_err()
     {
         audit(
             &state.db,
@@ -1302,9 +1303,14 @@ pub async fn env_reveal(
             ip.as_deref(),
         )
         .await;
+        if e.code == ErrorCode::RateLimited {
+            // Keep the IP charge so general-lane overload cannot be used
+            // to write unbounded `env.reveal_denied` audit rows.
+            return Err(e);
+        }
         return Err(AppError::forbidden("password is incorrect"));
     }
-    state.forgive_login_attempt(key).await;
+    state.forgive_login_attempt(key, ip_token).await;
     let value = open_stored(&state.sealer, &var.value)?;
     audit(
         &state.db,

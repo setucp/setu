@@ -243,6 +243,7 @@ async fn migrate() -> Result<(), String> {
 }
 
 async fn operator_create(email: &str, role: &str) -> Result<(), String> {
+    setu_api::auth::validate_email(email).map_err(|e| e.message)?;
     if !matches!(role, "owner" | "operator" | "viewer") {
         return Err(format!("unknown role {role}"));
     }
