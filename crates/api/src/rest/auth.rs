@@ -88,9 +88,9 @@ pub async fn login(
     // address's count back: the password was not tried. An address the
     // account logged in from in the last 30 days is not counted per
     // account (it keeps its own 10 per 15 minutes), so others guessing at
-    // the account cannot lock its operator out (review 0adf3f9, 5). The
-    // lookup comes first so a real account is counted where a junk-email
-    // flood cannot evict it (review e8ded1a, 1); it runs for every login.
+    // the account cannot lock its operator out. The lookup comes first so
+    // a real account is counted where a junk-email flood cannot evict it;
+    // it runs for every login.
     let found = state.db.operators().by_email(&body.email).await?;
     if !known_address(&state, &body.email, key).await? {
         if let Err(e) = state

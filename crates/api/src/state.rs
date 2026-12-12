@@ -28,9 +28,8 @@ const MAX_LOGIN_IPS: usize = 10_000;
 const MAX_ACCOUNT_FAILURES: usize = 50;
 const ACCOUNT_RATE_WINDOW: Duration = Duration::from_hours(1);
 /// Hard cap on tracked accounts, same eviction policy as the IP table: junk
-/// emails with one hit each go before an account near its limit (review
-/// 0adf3f9, 4). Keys are SHA-256 digests, 32 bytes whatever was sent
-/// (review 0adf3f9, 3).
+/// emails with one hit each go before an account near its limit. Keys are
+/// SHA-256 digests, 32 bytes whatever was sent.
 const MAX_LOGIN_ACCOUNTS: usize = 10_000;
 /// Long-poll ceiling per server on `GET /agent/v1/commands` (spec §7).
 /// A well-behaved agent holds one `?wait=30` request open at a time
@@ -245,7 +244,7 @@ impl AppState {
     }
 
     /// Take back the server's newest counted poll: it delivered a command
-    /// (S-M3, review 75d1ba4, 1).
+    /// (S-M3).
     pub async fn forgive_agent_poll(&self, server_id: &str) {
         let mut table = self.agent_polls.lock().await;
         if let Some(hits) = table.get_mut(server_id) {
@@ -342,8 +341,8 @@ fn prune_table<K>(table: &mut HashMap<K, Vec<Instant>>, now: Instant, window: Du
 /// The check-and-record step of the login limiters: prune, refuse at
 /// `limit` hits inside `window` (not counted), else record `now`; past
 /// `cap` keys evict, among the other keys, the one with the fewest live
-/// hits (ties: whose newest hit is oldest). Evicting by age alone let a
-/// flood of one-hit keys push out a key near its limit (review 0adf3f9, 4);
+/// hits (ties: whose newest hit is oldest). Evicting by age alone lets a
+/// flood of one-hit keys push out a key near its limit;
 /// the key just counted is never the one evicted, or a full table would
 /// stop counting newcomers at all.
 fn count_attempt<K: std::hash::Hash + Eq + Clone>(
@@ -383,9 +382,8 @@ fn count_attempt<K: std::hash::Hash + Eq + Clone>(
 /// get a key there, so it holds at most one per operator. Any other email
 /// is counted in `unknown`, capped at [`MAX_LOGIN_ACCOUNTS`] with
 /// [`count_attempt`]'s eviction, where losing a key costs nothing. One
-/// shared, capped table let a flood of junk keys with more hits than the
-/// owner's push the owner's key out and reset its count (review e8ded1a,
-/// 1).
+/// shared, capped table lets a flood of junk keys with more hits than the
+/// owner's push the owner's key out and reset its count.
 #[derive(Default)]
 struct AccountLimiter {
     operators: HashMap<AccountKey, Vec<Instant>>,
@@ -545,8 +543,8 @@ mod tests {
         assert!(table.contains_key(&newcomer), "the newcomer is kept");
     }
 
-    /// Review 0adf3f9, 4: an account at its limit survives a flood of
-    /// one-shot junk emails, and is still refused after it.
+    /// An account at its limit survives a flood of one-shot junk emails,
+    /// and is still refused after it.
     #[test]
     fn junk_emails_do_not_evict_an_account_at_its_limit() {
         let mut table: HashMap<AccountKey, Vec<Instant>> = HashMap::new();
@@ -574,9 +572,9 @@ mod tests {
         );
     }
 
-    /// Review e8ded1a, 1: a table full of two-hit junk keys, then the
-    /// owner's guesses alternating with new junk emails: the owner's key is
-    /// never evicted, so its last attempt is refused.
+    /// A table full of two-hit junk keys, then the owner's guesses
+    /// alternating with new junk emails: the owner's key is never evicted,
+    /// so its last attempt is refused.
     #[test]
     fn alternating_junk_emails_do_not_reset_an_operators_count() {
         let mut limiter = AccountLimiter::default();
@@ -607,7 +605,7 @@ mod tests {
         );
     }
 
-    /// Review 0adf3f9, 3: the key is 32 bytes whatever the email's length.
+    /// The key is 32 bytes whatever the email's length.
     #[test]
     fn a_long_email_is_a_fixed_size_key() {
         let long = "a".repeat(2 << 20);
