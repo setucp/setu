@@ -1649,7 +1649,7 @@ fn unit_show_skips_du_when_data_bytes_is_false() {
     );
 }
 
-/// Fable 8871d8f F3: site-remove deletes the user's `site_own` elements
+/// S-M2: site-remove deletes the user's `site_own` elements
 /// itself, before `userdel`, also when the stop fails (the drop-in's
 /// `ExecStopPost` never runs then, or runs without the drop-in).
 #[test]
@@ -1705,8 +1705,8 @@ fn own_ports_of_reads_the_uid_elements_of_the_listed_set() {
     }
 }
 
-/// Fable 8871d8f nit: an old drop-in whose app argument holds the word
-/// `site_own` is still brought up to the template.
+/// An old drop-in whose app argument holds the word `site_own` is still
+/// brought up to the template.
 #[test]
 fn own_port_backfills_a_dropin_whose_argument_says_site_own() {
     let t = setup();
@@ -1729,8 +1729,8 @@ fn own_port_backfills_a_dropin_whose_argument_says_site_own() {
     );
 }
 
-/// 59a1a68 Opus 1 / Fable 4: a unit left `deactivating` after the add
-/// (its ExecStopPost may have run) is not running: the element goes.
+/// S-M2: a unit left `deactivating` after the add (its ExecStopPost may
+/// have run) is not running: the element goes.
 #[test]
 fn own_port_deletes_the_element_when_the_unit_is_deactivating() {
     let t = setup();
@@ -1750,8 +1750,8 @@ fn own_port_deletes_the_element_when_the_unit_is_deactivating() {
     assert!(add.is_some() && del > add, "{calls:?}");
 }
 
-/// 7cb1663 Opus nit 1: a unit already `deactivating` gets no add (and so
-/// no add-then-delete round trip).
+/// A unit already `deactivating` gets no add (and so no add-then-delete
+/// round trip).
 #[test]
 fn own_port_skips_the_add_for_a_deactivating_unit() {
     let t = setup();
@@ -1768,8 +1768,8 @@ fn own_port_skips_the_add_for_a_deactivating_unit() {
     assert!(!calls.iter().any(|c| c.starts_with("nft ")), "{calls:?}");
 }
 
-/// 59a1a68 Opus 5: an own `nft` line that is not the template's is
-/// refused, not taken as "already up to date" with the input port added.
+/// S-M2: an own `nft` line that is not the template's is refused, not
+/// taken as "already up to date" with the input port added.
 #[test]
 fn own_port_refuses_an_unparsable_own_line() {
     let t = setup();

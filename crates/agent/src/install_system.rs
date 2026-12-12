@@ -325,11 +325,12 @@ pub async fn install_system_with(
         .await
         .context("apply the Caddy base config")?;
     if !opts.caddy_only {
-        // The firewall reload above emptied `site_own`; a running agent
-        // re-adds every running site's element as it starts, so no site
-        // waits for the next reconcile pass to reach its own port
-        // (S-M2). `try-restart`: an agent not running (first install,
-        // not joined yet) stays stopped.
+        // Reloading `nftables.conf` keeps existing `site_own` elements
+        // (`add set`, no `delete table`), so this restart only matters on
+        // the first upgrade from 0.1.9 when the set did not exist yet and
+        // a running agent populates every running site's element on start
+        // (S-M2). `try-restart`: an agent not running (first install, not
+        // joined yet) stays stopped.
         sys.run("systemctl", &["try-restart", "setu-agent.service"])
             .await?;
     }

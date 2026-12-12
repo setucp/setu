@@ -34,9 +34,8 @@ const MAX_LOGIN_IPS: usize = 10_000;
 const MAX_ACCOUNT_FAILURES: usize = 50;
 const ACCOUNT_RATE_WINDOW: Duration = Duration::from_hours(1);
 /// Hard cap on tracked accounts, same eviction policy as the IP table: junk
-/// emails with one hit each go before an account near its limit (review
-/// 0adf3f9, 4). Keys are SHA-256 digests, 32 bytes whatever was sent
-/// (review 0adf3f9, 3).
+/// emails with one hit each go before an account near its limit. Keys are
+/// SHA-256 digests, 32 bytes whatever was sent.
 const MAX_LOGIN_ACCOUNTS: usize = 10_000;
 /// Long-poll ceiling per server on `GET /agent/v1/commands` (spec §7).
 /// A well-behaved agent holds one `?wait=30` request open at a time
@@ -337,7 +336,7 @@ impl AppState {
     }
 
     /// Take back the server's newest counted poll: it delivered a command
-    /// (S-M3, review 75d1ba4, 1).
+    /// (S-M3).
     pub async fn forgive_agent_poll(&self, server_id: &str) {
         let mut table = self.agent_polls.lock().await;
         if let Some(hits) = table.get_mut(server_id) {

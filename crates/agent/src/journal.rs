@@ -409,7 +409,7 @@ mod tests {
     }
 
     /// Without `--all` journalctl writes a long field as `null`: the line
-    /// is marked, not dropped (review of 5f05934, Opus finding 1).
+    /// is marked, not dropped.
     #[test]
     fn a_message_journalctl_left_out_is_marked() {
         let text = "{\"__CURSOR\":\"c1\",\"MESSAGE\":null}\n\

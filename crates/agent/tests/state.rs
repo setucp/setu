@@ -105,7 +105,7 @@ fn state_round_trips_and_caps_results() {
     assert!(store.cached("ro0").is_none(), "oldest dropped");
     assert!(store.cached(&format!("ro{HELD_CAP}")).is_some());
     // Posting the evicted one (its task still posts it) rewrites nothing:
-    // no new file, same bytes (review of 5f05934, finding 1).
+    // no new file, same bytes.
     let ino =
         |p: &std::path::Path| std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(p).unwrap());
     let (before, bytes) = (ino(&path), std::fs::read(&path).expect("read"));

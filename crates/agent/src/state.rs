@@ -522,7 +522,7 @@ mod tests {
     }
 
     /// Another site's alias is a name taken: the automatic `www.` redirect
-    /// does not shadow it (review of #30, finding 1).
+    /// does not shadow it.
     #[test]
     fn www_redirect_yields_to_another_sites_alias() {
         let mut st = State::default();
@@ -536,7 +536,7 @@ mod tests {
 
     /// Moving an alias between sites: while both list it nobody routes it;
     /// `host_neighbours` names the other holder so its route is re-applied
-    /// once the first lets go (review of #30, finding 3).
+    /// once the first lets go.
     #[test]
     fn a_moved_alias_ends_with_the_site_that_still_lists_it() {
         let mut st = State::default();

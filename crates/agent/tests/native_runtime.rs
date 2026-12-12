@@ -400,9 +400,9 @@ async fn own_ports_asks_the_helper_for_every_site_with_a_port() {
     );
 }
 
-/// Fable 8871d8f F1: `install-system` after `setu upgrade` loads the set
-/// after the agent started, so the first `own-port` fails; the next
-/// reconcile pass asks again and succeeds without an agent restart.
+/// S-M2: `install-system` after `setu upgrade` loads the set after the
+/// agent started, so the first `own-port` fails; the next reconcile pass
+/// asks again and succeeds without an agent restart.
 #[tokio::test]
 async fn a_failed_own_port_is_retried_on_the_next_reconcile_pass() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -424,9 +424,9 @@ async fn a_failed_own_port_is_retried_on_the_next_reconcile_pass() {
         .all(|c| c.short == "aaaaaaaa" && c.input == json!({"port": 20001})));
 }
 
-/// Fable 988fe6b F1: a reconcile pass's `own-port` waits for a running
-/// `site-remove` and then skips the removed site, so its add can never
-/// land after the remove deleted the uid's elements.
+/// S-M2: a reconcile pass's `own-port` waits for a running `site-remove`
+/// and then skips the removed site, so its add can never land after the
+/// remove deleted the uid's elements.
 #[tokio::test]
 async fn own_port_waits_for_a_site_remove_and_skips_the_removed_site() {
     let dir = tempfile::tempdir().expect("tempdir");

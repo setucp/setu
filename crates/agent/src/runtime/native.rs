@@ -38,7 +38,7 @@ pub struct NativeRuntime<H, P, C> {
     /// Serialises the reconcile pass's `own-port` against `site-remove`
     /// and unit start/stop/restart: an `own-port` add that lands after a
     /// stop's ExecStopPost (and a remove's own delete) would leave a
-    /// `uid . port` element nothing deletes (988fe6b review F1).
+    /// `uid . port` element nothing deletes (S-M2).
     site_ops: Arc<tokio::sync::Mutex<()>>,
     journalctl: PathBuf,
 }

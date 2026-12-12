@@ -1412,7 +1412,7 @@ pub async fn logs(
                 return;
             }
             // A gone client ends the stream (and frees its slot) within
-            // 250 ms, not after the whole 2 s wait (review 75d1ba4).
+            // 250 ms, not after the whole 2 s wait.
             for _ in 0..8 {
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 if tx.is_closed() {

@@ -821,9 +821,9 @@ async fn agent_poll_rate_limit_429() {
     assert_eq!(err["error"]["code"], json!("rate_limited"));
 }
 
-/// Review 75d1ba4, 1: polls that deliver commands are not counted, so a
-/// backlog of read-only commands larger than the limit does not shut the
-/// server's queue; the job step queued after it is delivered at once.
+/// S-M3: polls that deliver commands are not counted, so a backlog of
+/// read-only commands larger than the limit does not shut the server's
+/// queue; the job step queued after it is delivered at once.
 #[tokio::test]
 async fn polls_that_deliver_do_not_use_up_the_poll_limit() {
     let tdb = TestDb::new().await;
