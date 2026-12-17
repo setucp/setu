@@ -393,7 +393,7 @@ async fn reconcile_from_a_lost_state_keeps_the_routes_of_sites_on_disk() {
     }
 
     // An update job (WriteUnit, SwitchVersion) records `aaaaaaaa`'s port
-    // and version but not its routes: they still stay (cb52937 F1).
+    // and version but not its routes: they still stay.
     store
         .update_site("aaaaaaaa", |r| r.port = 20001)
         .expect("port");

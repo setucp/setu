@@ -71,10 +71,10 @@ async fn running_site_gets_a_new_unit_only() {
     assert_eq!(site.status, "running");
 }
 
-/// Review of #40 (P2): a change while the site is stopped must hold on
-/// the next start. With a runtime `set-property` from an earlier change,
-/// systemd's `50-*.conf` override beat the rewritten drop-in. Now every
-/// change only rewrites the drop-in, so the start runs on the last one.
+/// A change while the site is stopped must hold on the next start. With a
+/// runtime `set-property` from an earlier change, systemd's `50-*.conf`
+/// override beat the rewritten drop-in. Now every change only rewrites the
+/// drop-in, so the start runs on the last one.
 #[tokio::test]
 async fn stop_change_start_runs_on_the_last_limits() {
     let (_test_db, fx) = setup(&manifest_toml("0.1.0")).await;

@@ -19,7 +19,7 @@ const PSQL_BASE: [&str; 9] = [
 ];
 
 /// The superuser argv for a script in `db`: every timeout off in the
-/// startup options (review 75d1ba4, 3).
+/// startup options.
 fn psql_in(db: &str) -> Vec<String> {
     let mut v: Vec<String> = PSQL_BASE.iter().map(ToString::to_string).collect();
     v.extend(["-d".to_string(), superuser_conninfo(db, true)]);
@@ -46,8 +46,8 @@ fn stdin(call: &(Vec<String>, Vec<u8>)) -> String {
     String::from_utf8(call.1.clone()).expect("utf8 stdin")
 }
 
-/// Every superuser script starts with this (review b6a23a6, 1; review
-/// 363518fa6: the role and timeouts a site set on its database are reset).
+/// Every superuser script starts with this: the role and timeouts a site
+/// set on its database are reset (S-H1).
 const PIN: &str = setu_agent::postgres::SUPERUSER_PREAMBLE;
 
 #[test]
@@ -151,9 +151,9 @@ fn version(num: &str) -> RunOutput {
     }
 }
 
-/// Review 0642593, 1: the version is read once, never inferred from an
-/// error (the server translates those). Below 170000 no superuser script
-/// sends `transaction_timeout`; the query is not repeated for a clone.
+/// The version is read once, never inferred from an error (the server
+/// translates those). Below 170000 no superuser script sends
+/// `transaction_timeout`; the query is not repeated for a clone.
 #[tokio::test]
 async fn a_server_before_17_never_gets_transaction_timeout() {
     let runner = FakeRunner::new();

@@ -112,10 +112,9 @@ pub enum LockError {
 /// they run in one process or in two (#15).
 ///
 /// The directory is reached from `data_dir` one level at a time, each
-/// opened `O_DIRECTORY | O_NOFOLLOW` in the one above (review 0adf3f9, 1:
-/// `<data_dir>` and `<data_dir>/backups` belong to `setu`, and root
-/// resolving `backups/setu` by path followed a symlink swapped in at
-/// `backups`). A level this call makes is handed to the owner of the level
+/// opened `O_DIRECTORY | O_NOFOLLOW` in the one above (`<data_dir>` and
+/// `<data_dir>/backups` belong to `setu`, so resolving `backups/setu` by
+/// path as root would follow a symlink swapped in at `backups`). A level this call makes is handed to the owner of the level
 /// above with `fchown` on its handle; the mode is set on the handle. The
 /// dump, the prune and the cleanup all work in [`Self::dir`], so nothing
 /// opens the directory by path again.
@@ -550,8 +549,8 @@ mod tests {
         assert!(lock.dir().metadata().unwrap().is_dir());
     }
 
-    /// Review 0adf3f9, 1: a symlink at either level below `data_dir` is
-    /// refused, and the directory it points at is left as it was.
+    /// A symlink at either level below `data_dir` is refused, and the
+    /// directory it points at is left as it was.
     #[test]
     fn a_symlinked_level_is_refused_and_its_target_untouched() {
         use std::os::unix::fs::PermissionsExt as _;

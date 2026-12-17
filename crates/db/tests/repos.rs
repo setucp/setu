@@ -1870,7 +1870,7 @@ async fn capacity_counts_overrides_not_plan_memory() {
 
 /// A plan raise that commits while a limits change moving a site onto the
 /// plan is under way: the change waits for the plan's lock and checks
-/// capacity against the raised value (Fable review of #40, P2).
+/// capacity against the raised value.
 #[tokio::test]
 async fn limits_change_checks_a_plan_raise_that_holds_the_plan() {
     let (test, db) = test_db().await;
@@ -1939,7 +1939,7 @@ async fn limits_change_checks_a_plan_raise_that_holds_the_plan() {
 
 /// A plan raise that commits while a site is being created on that plan:
 /// the create waits for the plan's lock and admits the site against the
-/// raised value (the create half of the Fable P2 on #40).
+/// raised value.
 #[tokio::test]
 async fn create_site_checks_a_plan_raise_that_holds_the_plan() {
     let (test, db) = test_db().await;
@@ -2147,9 +2147,9 @@ async fn update_plan_refuses_active_jobs_capacity_and_unknown_plans() {
         &ids[0],
     )
     .await;
-    // Review of #40 (P2): a site in `provisioning` with an active job
-    // (which already read the old plan) refuses the edit too, though it
-    // would get no limits_update itself.
+    // A site in `provisioning` with an active job (which already read the
+    // old plan) refuses the edit too, though it would get no
+    // limits_update itself.
     let site_d = db.sites().get(&ids[3]).await.expect("d");
     db.jobs()
         .enqueue(

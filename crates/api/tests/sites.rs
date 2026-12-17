@@ -1064,9 +1064,8 @@ async fn audit_rows_written_for_mutations() {
     assert_eq!(created["target"], json!(site_id));
 }
 
-/// Review-Focus #4 at API level: health passes but the app crashes
-/// before the route check — the site ends `failed` (step
-/// `verify_status`) and the route is removed again.
+/// Health passes but the app crashes before the route check — the site
+/// ends `failed` (step `verify_status`) and the route is removed again.
 #[tokio::test]
 async fn crash_after_health_before_route_is_failed() {
     let tdb = TestDb::new().await;
@@ -1112,9 +1111,8 @@ async fn crash_after_health_before_route_is_failed() {
     );
 }
 
-/// Review-Focus #5 at API level: an update whose binary checksum
-/// mismatches fails before stopping the old site — no downtime, the
-/// site stays `running` on the old version.
+/// An update whose binary checksum mismatches fails before stopping the
+/// old site — no downtime, the site stays `running` on the old version.
 #[tokio::test]
 async fn bad_checksum_update_never_stops_the_site() {
     let tdb = TestDb::new().await;
@@ -2781,10 +2779,10 @@ async fn aliases_put_get_validate_and_conflict() {
     );
 }
 
-/// A hostname belongs to one site, in every direction (review of #30,
-/// finding 1): a new site cannot take a name that is an alias, an alias
-/// cannot be another site's automatic `www.` name, and `www_redirect` cannot
-/// be turned on over another site's alias of that name.
+/// A hostname belongs to one site, in every direction: a new site cannot
+/// take a name that is an alias, an alias cannot be another site's
+/// automatic `www.` name, and `www_redirect` cannot be turned on over
+/// another site's alias of that name.
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // reviewed: one scenario, three directions (R150)
 async fn a_hostname_belongs_to_one_site_in_every_direction() {
@@ -2935,7 +2933,7 @@ async fn a_hostname_belongs_to_one_site_in_every_direction() {
 }
 
 /// A viewer reads aliases but cannot change aliases or noindex; an operator
-/// can set noindex through the API (review of #30, finding 5).
+/// can set noindex through the API.
 #[tokio::test]
 async fn aliases_and_noindex_roles_and_noindex_put() {
     let tdb = TestDb::new().await;
@@ -2994,8 +2992,8 @@ async fn aliases_and_noindex_roles_and_noindex_put() {
 }
 
 /// An agent older than 0.1.7 would accept the route command and ignore the
-/// new fields (review of #30, finding 2): the `PUT`s refuse it, and a job
-/// whose agent does not echo what was sent fails instead of ending `done`.
+/// new fields: the `PUT`s refuse it, and a job whose agent does not echo
+/// what was sent fails instead of ending `done`.
 #[tokio::test]
 async fn an_agent_older_than_0_1_7_is_refused_and_a_silent_one_fails_the_job() {
     let tdb = TestDb::new().await;
