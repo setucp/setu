@@ -11,6 +11,12 @@ Group=setu-site-%i
 # toward its MemoryMax. The site's env file can override it (EnvironmentFile wins over Environment).
 Environment=MALLOC_ARENA_MAX=2
 EnvironmentFile=/srv/setu/sites/%i/env
+# Placeholder so systemd can load the template (for example when the heartbeat
+# runs `systemctl show` before `write-unit` writes 10-setu.conf) without logging
+# a "no ExecStart=" error into the site's journal. Each site's drop-in resets
+# `ExecStart=` before setting the app binary; `/usr/bin/false` ensures an
+# unconfigured instance fails rather than pretending to succeed.
+ExecStart=/usr/bin/false
 Restart=on-failure
 RestartSec=2
 ProtectSystem=strict

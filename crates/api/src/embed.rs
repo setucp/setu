@@ -27,28 +27,21 @@ struct UiDist;
 #[folder = "ui-placeholder/"]
 struct UiDist;
 
-#[allow(clippy::case_sensitive_file_extension_comparisons)] // reviewed: kept as-is (R150)
 fn content_type(path: &str) -> &'static str {
-    if path.ends_with(".html") {
-        "text/html; charset=utf-8"
-    } else if path.ends_with(".js") {
-        "text/javascript; charset=utf-8"
-    } else if path.ends_with(".css") {
-        "text/css; charset=utf-8"
-    } else if path.ends_with(".svg") {
-        "image/svg+xml"
-    } else if path.ends_with(".webmanifest") {
-        "application/manifest+json"
-    } else if path.ends_with(".json") {
-        "application/json"
-    } else if path.ends_with(".png") {
-        "image/png"
-    } else if path.ends_with(".ico") {
-        "image/x-icon"
-    } else if path.ends_with(".woff2") {
-        "font/woff2"
-    } else {
-        "application/octet-stream"
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(std::ffi::OsStr::to_str);
+    match ext {
+        Some(e) if e.eq_ignore_ascii_case("html") => "text/html; charset=utf-8",
+        Some(e) if e.eq_ignore_ascii_case("js") => "text/javascript; charset=utf-8",
+        Some(e) if e.eq_ignore_ascii_case("css") => "text/css; charset=utf-8",
+        Some(e) if e.eq_ignore_ascii_case("svg") => "image/svg+xml",
+        Some(e) if e.eq_ignore_ascii_case("webmanifest") => "application/manifest+json",
+        Some(e) if e.eq_ignore_ascii_case("json") => "application/json",
+        Some(e) if e.eq_ignore_ascii_case("png") => "image/png",
+        Some(e) if e.eq_ignore_ascii_case("ico") => "image/x-icon",
+        Some(e) if e.eq_ignore_ascii_case("woff2") => "font/woff2",
+        _ => "application/octet-stream",
     }
 }
 

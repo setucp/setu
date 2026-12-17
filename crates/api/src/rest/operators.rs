@@ -11,16 +11,13 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
-use setu_common::AppError;
+use setu_common::{AppError, ErrorCode};
 use utoipa::ToSchema;
 
 use super::auth::OperatorOut;
 use super::ApiJson;
 use crate::auth::session::{secure_cookies, set_cookie};
-use crate::auth::{
-    audit, current_operator, hash_password_blocking, require_role, verify_password_blocking,
-    ClientIp, Role, Session,
-};
+use crate::auth::{audit, current_operator, require_role, validate_email, ClientIp, Role, Session};
 use crate::state::AppState;
 
 #[derive(Deserialize, ToSchema)]
@@ -89,16 +86,14 @@ pub async fn create(
 ) -> Result<impl IntoResponse, AppError> {
     let caller = require_role(&session, Role::Owner).await?;
     tracing::debug!("operator create {body:?}");
-    if !body.email.contains('@') || body.email.len() < 3 {
-        return Err(AppError::validation("email must contain @"));
-    }
+    validate_email(&body.email)?;
     if body.password.len() < 8 {
         return Err(AppError::validation(
             "password must be at least 8 characters",
         ));
     }
     Role::parse(&body.role)?;
-    let hash = hash_password_blocking(&body.password).await?;
+    let hash = state.argon2.hash_password(&body.password).await?;
     let op = state
         .db
         .operators()
@@ -159,11 +154,19 @@ pub async fn set_password(
         let current = body.current_password.as_deref().unwrap_or_default();
         // Same per-IP limiter as login, counted before the verify (M12).
         let key = ip.limiter_key();
-        state.begin_login_attempt(key).await?;
-        verify_password_blocking(&caller.password_hash, current)
+        let ip_token = state.begin_login_attempt(key).await?;
+        if let Err(e) = state
+            .argon2
+            .verify_password(&caller.password_hash, current)
             .await
-            .map_err(|_| AppError::forbidden("current password is incorrect"))?;
-        state.forgive_login_attempt(key).await;
+        {
+            if e.code == ErrorCode::RateLimited {
+                state.forgive_queue_rejected_login(key, ip_token).await;
+                return Err(e);
+            }
+            return Err(AppError::forbidden("current password is incorrect"));
+        }
+        state.forgive_login_attempt(key, ip_token).await;
     } else {
         require_role(&session, Role::Owner).await?;
         if state.db.operators().by_id(&id).await?.is_none() {
@@ -175,7 +178,7 @@ pub async fn set_password(
             "password must be at least 8 characters",
         ));
     }
-    let hash = hash_password_blocking(&body.password).await?;
+    let hash = state.argon2.hash_password(&body.password).await?;
     state.db.operators().set_password_hash(&id, &hash).await?;
     audit(
         &state.db,

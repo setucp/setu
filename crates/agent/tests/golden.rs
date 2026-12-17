@@ -42,6 +42,12 @@ Group=setu-site-%i
 # toward its MemoryMax. The site's env file can override it (EnvironmentFile wins over Environment).
 Environment=MALLOC_ARENA_MAX=2
 EnvironmentFile=/srv/setu/sites/%i/env
+# Placeholder so systemd can load the template (for example when the heartbeat
+# runs `systemctl show` before `write-unit` writes 10-setu.conf) without logging
+# a \"no ExecStart=\" error into the site's journal. Each site's drop-in resets
+# `ExecStart=` before setting the app binary; `/usr/bin/false` ensures an
+# unconfigured instance fails rather than pretending to succeed.
+ExecStart=/usr/bin/false
 Restart=on-failure
 RestartSec=2
 ProtectSystem=strict
@@ -91,6 +97,94 @@ MemoryMax={memory_mb}M
 CPUQuota={cpu_percent}%
 "
     );
+}
+
+#[test]
+fn site_template_has_placeholder_execstart_reset_by_dropin() {
+    let template_exec: Vec<&str> = SITE_UNIT
+        .lines()
+        .filter(|l| l.starts_with("ExecStart="))
+        .collect();
+    assert_eq!(
+        template_exec,
+        vec!["ExecStart=/usr/bin/false"],
+        "template must carry a placeholder ExecStart= so systemd does not log a missing-ExecStart error before 10-setu.conf exists"
+    );
+
+    let dropin_exec: Vec<&str> = DROPIN
+        .lines()
+        .filter(|l| l.starts_with("ExecStart="))
+        .collect();
+    assert_eq!(
+        dropin_exec.first().copied(),
+        Some("ExecStart="),
+        "drop-in must reset ExecStart= before setting the site's executable"
+    );
+    assert_eq!(dropin_exec.len(), 2);
+    assert!(DROPIN.lines().any(|l| l.starts_with("ExecStartPre=")));
+    assert!(DROPIN.lines().any(|l| l.starts_with("ExecStopPost=")));
+
+    // When systemd-analyze is installed (Linux CI / hosts), verify the bare
+    // template, an instance without a drop-in, and an instance with 10-setu.conf.
+    let Ok(check) = std::process::Command::new("systemd-analyze")
+        .arg("--version")
+        .output()
+    else {
+        return;
+    };
+    if !check.status.success() {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmpl_path = tmp.path().join("setu-site@.service");
+    std::fs::write(&tmpl_path, SITE_UNIT).expect("write template");
+
+    let run_verify = |unit: &std::path::Path| {
+        let out = std::process::Command::new("systemd-analyze")
+            .arg("verify")
+            .arg(unit)
+            .output()
+            .expect("run systemd-analyze verify");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !combined.contains("has no ExecStart="),
+            "systemd-analyze verify reported missing ExecStart for {}: {combined}",
+            unit.display()
+        );
+    };
+
+    run_verify(&tmpl_path);
+    let inst = tmp.path().join("setu-site@abcd1234.service");
+    run_verify(&inst);
+
+    let dropin_dir = tmp.path().join("setu-site@abcd1234.service.d");
+    std::fs::create_dir_all(&dropin_dir).expect("mkdir dropin");
+    let dropin = setu_agent::helper::unit::render_dropin(
+        &setu_agent::helper::UnitInput {
+            short_id: "abcd1234".into(),
+            version: "0.1.0".into(),
+            exec: "app".into(),
+            args: vec!["serve".into()],
+            workdir: setu_agent::helper::Workdir::Bin,
+            memory_mb: 256,
+            cpu_percent: 50,
+            port: 20001,
+        },
+        30001,
+    )
+    .expect("render drop-in");
+    // Point ExecStart at an existing executable so systemd-analyze checks the unit wiring.
+    let runnable_dropin = dropin.replace(
+        "ExecStart=/srv/setu/sites/abcd1234/bin/current/app serve",
+        "ExecStart=/usr/bin/true",
+    );
+    std::fs::write(dropin_dir.join("10-setu.conf"), runnable_dropin).expect("write drop-in");
+    run_verify(&inst);
 }
 
 #[test]

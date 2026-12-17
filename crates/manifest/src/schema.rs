@@ -234,6 +234,10 @@ impl<'de> Deserialize<'de> for EnvSpec {
     {
         use serde::de::Error as _;
 
+        fn table(map: std::collections::BTreeMap<String, serde_json::Value>) -> serde_json::Value {
+            serde_json::Value::Object(map.into_iter().collect())
+        }
+
         // Discriminate on the entry's keys so errors can name the closest
         // variant and the offending field instead of the generic
         // "data did not match any variant of untagged enum" message.
@@ -265,11 +269,6 @@ impl<'de> Deserialize<'de> for EnvSpec {
             return Err(D::Error::custom(
                 "env entry must have only one of \"generate\", \"from\", \"value\", \"label\"/\"prompt\"",
             ));
-        }
-
-        #[allow(clippy::items_after_statements)] // reviewed: kept as-is (R150)
-        fn table(map: std::collections::BTreeMap<String, serde_json::Value>) -> serde_json::Value {
-            serde_json::Value::Object(map.into_iter().collect())
         }
 
         if has_generate {

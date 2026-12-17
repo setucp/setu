@@ -1,0 +1,17 @@
+# osv-scanner exceptions (CI job `osv-scanner`, scripts/check-osv.sh). Every entry needs a reason
+# and an expiry date (`effectiveUntil`). When the date passes the finding is reported again, but it
+# fails CI only at CVSS >= 7 (scripts/check-osv.sh): an unscored or lower one, such as chrono's, must
+# be renewed or dropped by hand on that date, in deny.toml too. Keep the
+# Rust entries in step with deny.toml where cargo-deny sees the advisory too: RUSTSEC-2026-0543
+# is in both; RUSTSEC-2026-0459 is here only, because cargo-deny skips the uncompiled
+# sqlx-sqlite crate and never reports it.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+effectiveUntil = 2027-02-28
+reason = "chrono is flagged unmaintained, not vulnerable; no replacement is released and it is a direct dependency (API timestamps, sqlx, utoipa). Same exception as deny.toml."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0459"
+effectiveUntil = 2027-02-28
+reason = "libsqlite3-sys 0.37.0 is in Cargo.lock only through sqlx-sqlite, which is not compiled (Setu uses PostgreSQL; `cargo tree -i libsqlite3-sys` is empty), so no SQLite C code is built or shipped. Remove when sqlx's lockfile entry moves to libsqlite3-sys >= 0.39."

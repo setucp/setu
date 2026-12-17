@@ -614,11 +614,11 @@ fn hostname() -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-#[allow(clippy::cast_possible_truncation)] // reviewed: kept as-is (R150)
 fn cpu_cores() -> u32 {
     std::fs::read_to_string("/proc/cpuinfo")
         .map_or(1, |t| {
-            t.lines().filter(|l| l.starts_with("processor")).count() as u32
+            u32::try_from(t.lines().filter(|l| l.starts_with("processor")).count())
+                .unwrap_or(u32::MAX)
         })
         .max(1)
 }

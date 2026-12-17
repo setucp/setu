@@ -17,7 +17,7 @@ pub const ONLINE_WINDOW_SECS: i64 = 60;
 /// Join tokens are valid this long after `create_pending`.
 pub const JOIN_TOKEN_TTL_SECS: f64 = 3600.0;
 /// The sealed server token is kept this long after the first join.
-pub const JOIN_RETRY_WINDOW_SECS: i64 = 60;
+pub const JOIN_RETRY_WINDOW_SECS: f64 = 60.0;
 
 /// Computed status (never stored).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,7 +91,6 @@ impl Server {
     }
 }
 
-#[allow(clippy::missing_fields_in_debug)] // reviewed: kept as-is (R150)
 impl std::fmt::Debug for Server {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let redact = |o: &Option<String>| o.as_ref().map(|_| "[redacted]");
@@ -112,7 +111,7 @@ impl std::fmt::Debug for Server {
             .field("last_seen_at", &self.last_seen_at)
             .field("cordoned", &self.cordoned)
             .field("is_control_plane", &self.is_control_plane)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -130,7 +129,6 @@ pub struct JoinInput {
     pub disk_mb: i64,
 }
 
-#[allow(clippy::missing_fields_in_debug)] // reviewed: kept as-is (R150)
 impl std::fmt::Debug for JoinInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("JoinInput")
@@ -141,7 +139,7 @@ impl std::fmt::Debug for JoinInput {
             .field("cpu_cores", &self.cpu_cores)
             .field("memory_mb", &self.memory_mb)
             .field("disk_mb", &self.disk_mb)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -209,7 +207,6 @@ impl<'a> Servers<'a> {
     /// Register a pending server and mint its single-use join token
     /// (valid 1 hour). Returns the row plus the plaintext token: the
     /// only time the plaintext exists.
-    #[allow(clippy::needless_continue)] // reviewed: kept as-is (R150)
     pub async fn create_pending(
         &self,
         name: &str,
@@ -238,7 +235,6 @@ impl<'a> Servers<'a> {
             match res {
                 Ok(server) => return Ok((server, plain)),
                 Err(sqlx::Error::Database(e)) if e.constraint() == Some("servers_short_id_key") => {
-                    continue
                 }
                 Err(e) => return Err(map_db_error(e)),
             }
@@ -248,7 +244,6 @@ impl<'a> Servers<'a> {
 
     /// Redeem a join token (see the module docs for the nonce rules).
     /// Returns the server and the plaintext server token.
-    #[allow(clippy::cast_precision_loss, clippy::similar_names)] // reviewed: kept as-is (R150)
     pub async fn join(
         &self,
         join_token_plain: &str,
@@ -263,7 +258,7 @@ impl<'a> Servers<'a> {
                     (join_expires_at IS NOT NULL AND join_expires_at > now()) AS \"valid!\"
              FROM servers WHERE join_token_hash = $1 FOR UPDATE",
             hash_token(join_token_plain),
-            JOIN_RETRY_WINDOW_SECS as f64,
+            JOIN_RETRY_WINDOW_SECS,
         )
         .fetch_optional(&mut *tx)
         .await
@@ -310,10 +305,10 @@ impl<'a> Servers<'a> {
         if stored_nonce != input.nonce {
             return Err(JoinError::NonceMismatch);
         }
-        let sealed = match (row.in_window, row.join_token_sealed) {
-            (true, Some(sealed)) => sealed,
-            (_, sealed) => {
-                if sealed.is_some() {
+        let sealed_token = match (row.in_window, row.join_token_sealed) {
+            (true, Some(sealed_token)) => sealed_token,
+            (_, sealed_token) => {
+                if sealed_token.is_some() {
                     sqlx::query!(
                         "UPDATE servers SET join_token_sealed = NULL WHERE id = $1",
                         row.id
@@ -326,7 +321,7 @@ impl<'a> Servers<'a> {
                 return Err(JoinError::Expired);
             }
         };
-        let server_token = sealer.open(&sealed).map_err(|e| {
+        let server_token = sealer.open(&sealed_token).map_err(|e| {
             tracing::error!(error = %e, "sealed join token failed to open");
             JoinError::Db(AppError::internal())
         })?;
@@ -428,7 +423,6 @@ impl<'a> Servers<'a> {
     /// on this server are ignored, so a compromised agent cannot inject
     /// another server's metrics. The sealed join token is dropped once
     /// its retry window has passed.
-    #[allow(clippy::cast_precision_loss)] // reviewed: kept as-is (R150)
     pub async fn heartbeat(
         &self,
         id: &str,
@@ -452,7 +446,7 @@ impl<'a> Servers<'a> {
             id,
             hb.agent_version,
             hb.boot_id,
-            JOIN_RETRY_WINDOW_SECS as f64,
+            JOIN_RETRY_WINDOW_SECS,
             hb.load1,
             hb.mem_free_mb,
             hb.disk_free_mb,

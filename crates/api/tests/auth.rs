@@ -8,6 +8,7 @@
 mod common;
 
 use serde_json::{json, Value};
+use setu_api::state::{AccountTarget, MAX_QUEUE_REFUNDS_PER_IP};
 use setu_api::testing::{bare_client, new_client, TestOptions, TestServer};
 use setu_jobs::testing::FakeAgent;
 use setu_testkit::TestDb;
@@ -359,7 +360,12 @@ async fn an_account_is_limited_across_addresses() {
             assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED, "{a}/{i}");
         }
     }
-    assert_eq!(srv.state.account_attempts(&op.email).await, 50);
+    assert_eq!(
+        srv.state
+            .account_attempts(AccountTarget::Operator(&op.id))
+            .await,
+        50
+    );
     let limited = login(
         "198.51.100.9".into(),
         op.email.to_uppercase(),
@@ -422,7 +428,12 @@ async fn others_cannot_lock_an_operator_out_of_a_known_address() {
             assert_eq!(r.status(), reqwest::StatusCode::UNAUTHORIZED, "{ip}/{i}");
         }
     }
-    assert_eq!(srv.state.account_attempts(&op.email).await, 50);
+    assert_eq!(
+        srv.state
+            .account_attempts(AccountTarget::Operator(&op.id))
+            .await,
+        50
+    );
     let fresh = login("192.0.2.44", "correct-horse-1").await.expect("login");
     assert_eq!(fresh.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
     let again = login("2001:db8:1:2::99", "correct-horse-1")
@@ -818,5 +829,461 @@ async fn audit_rows_are_masked_below_owner() {
                 .any(|r| r["action"] == json!("site.create") && r["target"] == json!("site-kept-1")),
             "{role} sees the site.create target"
         );
+    }
+}
+
+/// Client with a generous timeout for requests intentionally held in a
+/// saturated argon2 queue during tests (debug-mode argon2 can take >1 s on
+/// busy 2-CPU runners).
+fn patient_client() -> reqwest::Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        "sec-fetch-site",
+        reqwest::header::HeaderValue::from_static("same-origin"),
+    );
+    reqwest::Client::builder()
+        .cookie_store(true)
+        .default_headers(headers)
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .expect("patient client builds")
+}
+
+/// Hold every general-lane permit and spawn `count` unknown-address logins
+/// until all `count` are waiting in the general argon2 queue.
+async fn fill_general_argon2_queue(
+    srv: &TestServer,
+    count: usize,
+) -> (
+    Vec<tokio::sync::OwnedSemaphorePermit>,
+    Vec<tokio::task::JoinHandle<reqwest::StatusCode>>,
+) {
+    let held = srv.state.argon2.hold_general_permits().await;
+    let mut queued = Vec::with_capacity(count);
+    for i in 1..=count {
+        let url = srv.url("/api/v1/auth/login");
+        let ip = format!("198.51.100.{i}");
+        queued.push(tokio::spawn(async move {
+            patient_client()
+                .post(url)
+                .header("x-forwarded-for", ip)
+                .json(&json!({
+                    "email": format!("unknown{i}@example.com"),
+                    "password": "wrong-password"
+                }))
+                .send()
+                .await
+                .expect("queued login")
+                .status()
+        }));
+    }
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while srv.state.argon2.general_waiting() < count {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "general argon2 queue did not fill (got {})",
+            srv.state.argon2.general_waiting()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    (held, queued)
+}
+
+/// With the general argon2 waiting cap full of unknown-address logins:
+/// - another unknown-address login gets 429 and has its IP and account
+///   limiter charges refunded so retries are not blocked once the queue clears;
+/// - a returning operator from a known address (/64 in `audit_log`) still
+///   runs via the reserved permit.
+#[tokio::test]
+async fn known_address_login_runs_when_argon2_waiting_cap_is_full() {
+    const GENERAL_QUEUE: usize = 2;
+    let tdb = TestDb::new().await;
+    let opts = TestOptions {
+        argon2: Some(setu_api::auth::Argon2Pool::with_caps(
+            1,
+            GENERAL_QUEUE,
+            1,
+            2,
+        )),
+        ..TestOptions::default()
+    };
+    let srv = TestServer::spawn_with(tdb, FakeAgent::new(), opts).await;
+    let op = srv
+        .create_operator("owner", "correct-horse-1", "owner")
+        .await;
+    let login = |ip: &str, email: &str, password: &'static str| {
+        new_client()
+            .post(srv.url("/api/v1/auth/login"))
+            .header("x-forwarded-for", ip.to_string())
+            .json(&json!({"email": email, "password": password}))
+            .send()
+    };
+
+    // Establish 2001:db8:1:2::/64 as a known address for this operator.
+    let home = login("2001:db8:1:2::5", &op.email, "correct-horse-1")
+        .await
+        .expect("initial login");
+    assert_eq!(home.status(), reqwest::StatusCode::OK);
+
+    let (held, queued) = fill_general_argon2_queue(&srv, GENERAL_QUEUE).await;
+
+    // Up to MAX_QUEUE_REFUNDS_PER_IP overflow attempts from one unknown
+    // address get 429 from the argon2 queue without consuming the per-IP or
+    // per-account failure budget.
+    for attempt in 0..MAX_QUEUE_REFUNDS_PER_IP {
+        let r = login("198.51.100.99", &op.email, "correct-horse-1")
+            .await
+            .expect("overflow login");
+        assert_eq!(
+            r.status(),
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            "unknown address attempt {attempt} must be 429 when queue is full"
+        );
+        let body: Value = r.json().await.expect("json");
+        assert_eq!(body["error"]["code"], json!("rate_limited"));
+    }
+    let unknown_email = login("198.51.100.100", "nobody@example.com", "correct-horse-1")
+        .await
+        .expect("overflow unknown email");
+    assert_eq!(
+        unknown_email.status(),
+        reqwest::StatusCode::TOO_MANY_REQUESTS
+    );
+    let ip99: std::net::IpAddr = "198.51.100.99".parse().expect("ip");
+    let ip100: std::net::IpAddr = "198.51.100.100".parse().expect("ip");
+    assert_eq!(srv.state.login_attempts(ip99).await, 0);
+    assert_eq!(srv.state.login_attempts(ip100).await, 0);
+    assert_eq!(
+        srv.state
+            .account_attempts(AccountTarget::Operator(&op.id))
+            .await,
+        0
+    );
+
+    // Past MAX_QUEUE_REFUNDS_PER_IP queue-429s, further overload requests
+    // from one IP keep their IP charge so it cannot repeat DB lookups for free.
+    for _ in 0..(MAX_QUEUE_REFUNDS_PER_IP + 10) {
+        let r = login("198.51.100.98", &op.email, "correct-horse-1")
+            .await
+            .expect("flood login");
+        assert_eq!(r.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+    }
+    let ip98: std::net::IpAddr = "198.51.100.98".parse().expect("ip");
+    assert_eq!(srv.state.login_attempts(ip98).await, 10);
+
+    // While the general queue is still full, the operator's known /64 still runs.
+    let wrong = login("2001:db8:1:2::77", &op.email, "wrong-password")
+        .await
+        .expect("known wrong password");
+    assert_eq!(wrong.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let ok = login("2001:db8:1:2::99", &op.email, "correct-horse-1")
+        .await
+        .expect("known login");
+    assert_eq!(ok.status(), reqwest::StatusCode::OK);
+
+    // Release the held general permit and confirm the queued logins drain cleanly.
+    drop(held);
+    for h in queued {
+        assert_eq!(h.await.expect("join"), reqwest::StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(srv.state.argon2.general_waiting(), 0);
+
+    // The address within the refund cap succeeds on retry; the address that
+    // exhausted its refund budget and filled the IP cap is still rate-limited.
+    let retry = login("198.51.100.99", &op.email, "correct-horse-1")
+        .await
+        .expect("retry after queue clears");
+    assert_eq!(retry.status(), reqwest::StatusCode::OK);
+    let blocked = login("198.51.100.98", &op.email, "correct-horse-1")
+        .await
+        .expect("blocked after exhausting refund budget");
+    assert_eq!(blocked.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// Known-address lookup checks the full 30-day window directly (not capped
+/// at the 100 newest distinct addresses), and excludes logins older than 30 days.
+#[tokio::test]
+async fn known_address_checks_full_30_day_window_past_100_rows() {
+    let tdb = TestDb::new().await;
+    let pool = tdb.pool.clone();
+    let opts = TestOptions {
+        argon2: Some(setu_api::auth::Argon2Pool::with_caps(1, 1, 1, 1)),
+        ..TestOptions::default()
+    };
+    let srv = TestServer::spawn_with(tdb, FakeAgent::new(), opts).await;
+    let op = srv
+        .create_operator("owner", "correct-horse-1", "owner")
+        .await;
+
+    // Record a login from 2001:db8:1:2::5 inside the 30-day window (10 days ago),
+    // one from 203.0.113.55 outside the window (31 days ago), and 120 newer
+    // distinct login addresses inside the window.
+    sqlx::query(
+        "INSERT INTO audit_log (id, operator_id, action, target_kind, target_id, ip, at)
+         VALUES ($1, $2, 'auth.login', 'auth', $3, $4, now() - interval '10 days')",
+    )
+    .bind(setu_common::new_id())
+    .bind(&op.id)
+    .bind(&op.email)
+    .bind("2001:db8:1:2::5")
+    .execute(&pool)
+    .await
+    .expect("insert older in-window login");
+
+    sqlx::query(
+        "INSERT INTO audit_log (id, operator_id, action, target_kind, target_id, ip, at)
+         VALUES ($1, $2, 'auth.login', 'auth', $3, $4, now() - interval '31 days')",
+    )
+    .bind(setu_common::new_id())
+    .bind(&op.id)
+    .bind(&op.email)
+    .bind("203.0.113.55")
+    .execute(&pool)
+    .await
+    .expect("insert expired login");
+
+    for i in 1..=120u16 {
+        let ip = format!("198.51.{}.{}", 100 + (i / 200), (i % 200) + 1);
+        srv.db
+            .audit()
+            .record(
+                Some(&op.id),
+                "auth.login",
+                Some("auth"),
+                Some(&op.email),
+                Some(&ip),
+            )
+            .await
+            .expect("insert newer login");
+    }
+
+    // Saturate the general lane so only genuinely known addresses succeed.
+    let held = srv.state.argon2.hold_general_permits().await;
+    let url = srv.url("/api/v1/auth/login");
+    let waiter = tokio::spawn(async move {
+        patient_client()
+            .post(url)
+            .header("x-forwarded-for", "192.0.2.1")
+            .json(&json!({"email": "blocker@example.com", "password": "wrong-password"}))
+            .send()
+            .await
+            .expect("waiter login")
+            .status()
+    });
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while srv.state.argon2.general_waiting() < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "waiter did not queue"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    // The 10-day-old /64 (behind 120 newer addresses) is still recognized as known.
+    let old_known = new_client()
+        .post(srv.url("/api/v1/auth/login"))
+        .header("x-forwarded-for", "2001:db8:1:2::99")
+        .json(&json!({"email": op.email.clone(), "password": "correct-horse-1"}))
+        .send()
+        .await
+        .expect("in-window known login");
+    assert_eq!(
+        old_known.status(),
+        reqwest::StatusCode::OK,
+        "address behind >100 newer rows inside 30 days is still known"
+    );
+
+    // The 31-day-old address is outside the 30-day window and goes to the full general lane.
+    let expired = new_client()
+        .post(srv.url("/api/v1/auth/login"))
+        .header("x-forwarded-for", "203.0.113.55")
+        .json(&json!({"email": op.email.clone(), "password": "correct-horse-1"}))
+        .send()
+        .await
+        .expect("expired login");
+    assert_eq!(
+        expired.status(),
+        reqwest::StatusCode::TOO_MANY_REQUESTS,
+        "address older than 30 days is not treated as known"
+    );
+
+    drop(held);
+    assert_eq!(
+        waiter.await.expect("join"),
+        reqwest::StatusCode::UNAUTHORIZED
+    );
+}
+
+/// Operator creation refuses whitespace in emails; legacy whitespace rows are
+/// still isolated because known-address and account-limit checks bind to the
+/// resolved `operator.id`, not the trimmed email string.
+#[tokio::test]
+async fn whitespace_email_creation_refused_and_legacy_rows_isolated() {
+    let tdb = TestDb::new().await;
+    let opts = TestOptions {
+        argon2: Some(setu_api::auth::Argon2Pool::with_caps(1, 1, 1, 1)),
+        ..TestOptions::default()
+    };
+    let srv = TestServer::spawn_with(tdb, FakeAgent::new(), opts).await;
+    let owner = srv.login_as_owner().await;
+
+    // Creation refuses leading, trailing, or embedded whitespace.
+    for bad in [
+        " padded@example.com",
+        "padded@example.com ",
+        "has space@example.com",
+    ] {
+        let r = owner
+            .post(srv.url("/api/v1/operators"))
+            .json(&json!({"email": bad, "password": "correct-horse-1", "role": "viewer"}))
+            .send()
+            .await
+            .expect("create operator");
+        assert_eq!(r.status(), reqwest::StatusCode::BAD_REQUEST, "{bad:?}");
+    }
+
+    // Simulate two legacy rows whose emails differ only by whitespace.
+    let hash = setu_api::auth::hash_password("correct-horse-1").expect("hash");
+    let op_clean = srv
+        .db
+        .operators()
+        .create("dup@example.com", &hash, "viewer")
+        .await
+        .expect("clean op");
+    let op_padded = srv
+        .db
+        .operators()
+        .create(" dup@example.com ", &hash, "viewer")
+        .await
+        .expect("padded op");
+
+    // Only `op_clean` has a known-address login from 2001:db8:1:2::/64.
+    srv.db
+        .audit()
+        .record(
+            Some(&op_clean.id),
+            "auth.login",
+            Some("auth"),
+            Some(&op_clean.email),
+            Some("2001:db8:1:2::5"),
+        )
+        .await
+        .expect("audit");
+
+    let (held, queued) = fill_general_argon2_queue(&srv, 1).await;
+
+    // Logging in as the padded row from `op_clean`'s /64 must NOT inherit
+    // `op_clean`'s reserved-lane status.
+    let padded_resp = new_client()
+        .post(srv.url("/api/v1/auth/login"))
+        .header("x-forwarded-for", "2001:db8:1:2::99")
+        .json(&json!({"email": " dup@example.com ", "password": "correct-horse-1"}))
+        .send()
+        .await
+        .expect("padded login");
+    assert_eq!(
+        padded_resp.status(),
+        reqwest::StatusCode::TOO_MANY_REQUESTS,
+        "padded operator must not use clean operator's known address"
+    );
+
+    // `op_clean` itself still logs in on the reserved lane.
+    let clean_resp = new_client()
+        .post(srv.url("/api/v1/auth/login"))
+        .header("x-forwarded-for", "2001:db8:1:2::99")
+        .json(&json!({"email": "dup@example.com", "password": "correct-horse-1"}))
+        .send()
+        .await
+        .expect("clean login");
+    assert_eq!(clean_resp.status(), reqwest::StatusCode::OK);
+
+    drop(held);
+    for h in queued {
+        assert_eq!(h.await.expect("join"), reqwest::StatusCode::UNAUTHORIZED);
+    }
+
+    // Account failure buckets are also isolated per resolved operator ID.
+    let bad = new_client()
+        .post(srv.url("/api/v1/auth/login"))
+        .header("x-forwarded-for", "198.51.100.77")
+        .json(&json!({"email": " dup@example.com ", "password": "wrong-password"}))
+        .send()
+        .await
+        .expect("padded wrong");
+    assert_eq!(bad.status(), reqwest::StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        srv.state
+            .account_attempts(AccountTarget::Operator(&op_padded.id))
+            .await,
+        1
+    );
+    assert_eq!(
+        srv.state
+            .account_attempts(AccountTarget::Operator(&op_clean.id))
+            .await,
+        0
+    );
+}
+
+/// An IPv4-mapped IPv6 row (`::ffff:203.0.113.7`) in `audit_log` must match
+/// the canonical IPv4 address (`203.0.113.7`) and must NOT match `::1` via
+/// the all-zero `::/64` prefix.
+#[tokio::test]
+async fn ipv6_loopback_does_not_match_ipv4_mapped_history() {
+    let tdb = TestDb::new().await;
+    let opts = TestOptions {
+        argon2: Some(setu_api::auth::Argon2Pool::with_caps(1, 1, 1, 1)),
+        ..TestOptions::default()
+    };
+    let srv = TestServer::spawn_with(tdb, FakeAgent::new(), opts).await;
+    let op = srv
+        .create_operator("owner", "correct-horse-1", "owner")
+        .await;
+
+    srv.db
+        .audit()
+        .record(
+            Some(&op.id),
+            "auth.login",
+            Some("auth"),
+            Some(&op.email),
+            Some("::ffff:203.0.113.7"),
+        )
+        .await
+        .expect("audit");
+
+    let (held, queued) = fill_general_argon2_queue(&srv, 1).await;
+
+    // `::1` is in `::/64`, but mapped IPv4 rows belong to IPv4, not `::/64`.
+    let v6_loopback = new_client()
+        .post(srv.url("/api/v1/auth/login"))
+        .header("x-forwarded-for", "::1")
+        .json(&json!({"email": op.email.clone(), "password": "correct-horse-1"}))
+        .send()
+        .await
+        .expect("v6 loopback login");
+    assert_eq!(
+        v6_loopback.status(),
+        reqwest::StatusCode::TOO_MANY_REQUESTS,
+        "::1 must not match ::ffff:203.0.113.7 history"
+    );
+
+    // Canonical IPv4 `203.0.113.7` DOES match the mapped history row.
+    let v4_ok = new_client()
+        .post(srv.url("/api/v1/auth/login"))
+        .header("x-forwarded-for", "203.0.113.7")
+        .json(&json!({"email": op.email.clone(), "password": "correct-horse-1"}))
+        .send()
+        .await
+        .expect("v4 login");
+    assert_eq!(
+        v4_ok.status(),
+        reqwest::StatusCode::OK,
+        "203.0.113.7 matches ::ffff:203.0.113.7 history"
+    );
+
+    drop(held);
+    for h in queued {
+        assert_eq!(h.await.expect("join"), reqwest::StatusCode::UNAUTHORIZED);
     }
 }

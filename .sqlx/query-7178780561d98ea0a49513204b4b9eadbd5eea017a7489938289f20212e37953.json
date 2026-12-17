@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n                SELECT 1\n                FROM audit_log a\n                WHERE a.operator_id = $1\n                  AND a.action = 'auth.login'\n                  AND a.at > $2\n                  AND a.ip IS NOT NULL\n                  AND (\n                      ($4::text IS NULL\n                          AND NOT (a.ip::inet <<= '::ffff:0:0/96'::inet)\n                          AND a.ip::inet <<= $3::text::inet)\n                      OR ($4::text IS NOT NULL\n                          AND (a.ip::inet <<= $3::text::inet\n                               OR a.ip::inet <<= $4::text::inet))\n                  )\n            ) AS \"known!\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "known!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Timestamptz",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "7178780561d98ea0a49513204b4b9eadbd5eea017a7489938289f20212e37953"
+}

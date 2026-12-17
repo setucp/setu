@@ -223,7 +223,6 @@ fn router(state: AppState) -> Router {
 }
 
 #[tokio::main]
-#[allow(clippy::expect_used)] // reviewed: kept as-is (R150)
 async fn main() {
     let cfg = AppConfig::load();
     let db = match std::env::var("DATABASE_URL") {
@@ -260,9 +259,10 @@ async fn main() {
             std::process::exit(1);
         });
     eprintln!("hello v{} listening on {addr}", cfg.version);
-    axum::serve(listener, router(AppState { cfg, db }))
-        .await
-        .expect("serve hello");
+    if let Err(e) = axum::serve(listener, router(AppState { cfg, db })).await {
+        eprintln!("hello: serve failed: {e}");
+        std::process::exit(1);
+    }
 }
 
 #[cfg(test)]

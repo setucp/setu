@@ -14,7 +14,9 @@ ignore = [
     # chrono is flagged unmaintained (RUSTSEC-2026-0543) with no replacement
     # released; it is a direct dependency (timestamps in the API, sqlx and
     # utoipa). Not a vulnerability. Revisit when upstream or a drop-in
-    # successor is available.
+    # successor is available, and by 2027-02-28 at the latest (the date in
+    # osv-scanner.toml): renew or drop both entries in one change. cargo-deny
+    # has no expiry, so nothing fails on that date; it is a manual review.
     "RUSTSEC-2026-0543",
 ]
 

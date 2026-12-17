@@ -66,14 +66,13 @@ impl<'a> Apps<'a> {
     /// re-serialise a parsed manifest, so a field added to the manifest
     /// types later must carry `skip_serializing_if` for its empty value,
     /// or every version published before it would read as changed.
-    #[allow(clippy::redundant_closure_for_method_calls)] // reviewed: kept as-is (R150)
     pub async fn publish_version(&self, manifest: &Value) -> Result<Published, AppError> {
         let app = manifest
             .get("app")
             .ok_or_else(|| AppError::validation("manifest.app missing"))?;
         let field = |key: &str| {
             app.get(key)
-                .and_then(|v| v.as_str())
+                .and_then(Value::as_str)
                 .ok_or_else(|| AppError::validation(format!("manifest.app.{key} missing")))
                 .map(str::to_string)
         };
@@ -82,7 +81,7 @@ impl<'a> Apps<'a> {
         let name = field("name")?;
         let homepage = app
             .get("homepage")
-            .and_then(|v| v.as_str())
+            .and_then(Value::as_str)
             .map(str::to_string);
 
         let sha256 = manifest_sha256(manifest)?;
@@ -193,7 +192,6 @@ impl<'a> Apps<'a> {
         .ok_or_else(|| AppError::not_found("app not found"))
     }
 
-    #[allow(clippy::redundant_closure_for_method_calls)] // reviewed: kept as-is (R150)
     pub async fn versions(&self, app_id: &str) -> Result<Vec<AppVersion>, AppError> {
         sqlx::query_as!(
             AppVersionRow,
@@ -204,10 +202,9 @@ impl<'a> Apps<'a> {
         .fetch_all(self.pool)
         .await
         .map_err(map_db_error)
-        .map(|rows| rows.into_iter().map(|r| r.into_version()).collect())
+        .map(|rows| rows.into_iter().map(AppVersionRow::into_version).collect())
     }
 
-    #[allow(clippy::redundant_closure_for_method_calls)] // reviewed: kept as-is (R150)
     pub async fn version(&self, app_id: &str, version: &str) -> Result<AppVersion, AppError> {
         sqlx::query_as!(
             AppVersionRow,
@@ -219,7 +216,7 @@ impl<'a> Apps<'a> {
         .fetch_optional(self.pool)
         .await
         .map_err(map_db_error)?
-        .map(|r| r.into_version())
+        .map(AppVersionRow::into_version)
         .ok_or_else(|| AppError::not_found("app version not found"))
     }
 }

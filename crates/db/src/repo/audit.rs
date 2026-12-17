@@ -51,28 +51,42 @@ impl<'a> Audit<'a> {
         .map_err(map_db_error)
     }
 
-    /// Addresses (`audit_log.ip`) of the account's logins since `since`,
-    /// each once, most recently used first, at most `limit`: the login
-    /// limiter's known addresses (one busy address cannot push the usual
-    /// one out of the list).
-    pub async fn login_ips_since(
+    /// Whether `operator_id` has an `auth.login` row since `since` whose
+    /// recorded IP falls inside `network` (an IPv4 `/32` or IPv6 `/64`
+    /// CIDR string) — or `alt_network` (the IPv4-mapped IPv6 `/128` form
+    /// when `network` is IPv4). When `alt_network` is `None` (an IPv6 `/64`
+    /// check), IPv4-mapped rows (`::ffff:0:0/96`) are excluded so `::/64`
+    /// never matches mapped IPv4 history.
+    pub async fn has_login_from_since(
         &self,
-        email: &str,
+        operator_id: &str,
         since: DateTime<Utc>,
-        limit: i64,
-    ) -> Result<Vec<String>, AppError> {
+        network: &str,
+        alt_network: Option<&str>,
+    ) -> Result<bool, AppError> {
         sqlx::query_scalar!(
-            r#"SELECT a.ip AS "ip!"
-             FROM audit_log a JOIN operators o ON o.id = a.operator_id
-             WHERE o.email = $1 AND a.action = 'auth.login' AND a.at > $2
-               AND a.ip IS NOT NULL
-             GROUP BY a.ip
-             ORDER BY max(a.at) DESC LIMIT $3"#,
-            email.to_lowercase(),
+            r#"SELECT EXISTS (
+                SELECT 1
+                FROM audit_log a
+                WHERE a.operator_id = $1
+                  AND a.action = 'auth.login'
+                  AND a.at > $2
+                  AND a.ip IS NOT NULL
+                  AND (
+                      ($4::text IS NULL
+                          AND NOT (a.ip::inet <<= '::ffff:0:0/96'::inet)
+                          AND a.ip::inet <<= $3::text::inet)
+                      OR ($4::text IS NOT NULL
+                          AND (a.ip::inet <<= $3::text::inet
+                               OR a.ip::inet <<= $4::text::inet))
+                  )
+            ) AS "known!""#,
+            operator_id,
             since,
-            limit,
+            network,
+            alt_network,
         )
-        .fetch_all(self.pool)
+        .fetch_one(self.pool)
         .await
         .map_err(map_db_error)
     }

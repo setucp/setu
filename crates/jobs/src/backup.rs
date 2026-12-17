@@ -23,7 +23,6 @@ pub async fn run(ctx: &JobCtx, site_id: &str, kind: &str) -> Result<String, AppE
 /// the job payload (resume), else create a `pending` row of `kind` and
 /// record its id there before calling the agent. A row already
 /// `completed` is not taken again.
-#[allow(clippy::similar_names)] // reviewed: kept as-is (R150)
 pub(crate) async fn take(
     ctx: &JobCtx,
     site: &Site,
@@ -55,10 +54,10 @@ pub(crate) async fn take(
         .await;
     match taken {
         Ok(output) => {
-            let size = output.get("size_bytes").and_then(serde_json::Value::as_i64);
+            let size_bytes = output.get("size_bytes").and_then(serde_json::Value::as_i64);
             ctx.db
                 .backups()
-                .set_status(&row.id, "completed", size)
+                .set_status(&row.id, "completed", size_bytes)
                 .await?;
             Ok(row.id)
         }

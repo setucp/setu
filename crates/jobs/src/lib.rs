@@ -66,9 +66,11 @@ impl InstallSlots {
     }
 
     /// The server's semaphore (created on first use).
-    #[allow(clippy::expect_used)] // reviewed: kept as-is (R150)
     pub fn installs_for(&self, server_id: &str) -> Arc<Semaphore> {
-        let mut map = self.map.lock().expect("install slots lock");
+        let mut map = self
+            .map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         map.entry(server_id.to_string())
             .or_insert_with(|| Arc::new(Semaphore::new(self.per_server)))
             .clone()
@@ -155,7 +157,7 @@ impl JobCtx {
     }
 
     /// Bind the context to job `job_id`, leased to `worker`.
-    #[allow(clippy::return_self_not_must_use)] // reviewed: kept as-is (R150)
+    #[must_use]
     pub fn with_job(mut self, job_id: &str, worker: &str) -> Self {
         self.job_id = Some(job_id.to_string());
         self.worker = Some(worker.to_string());
@@ -188,7 +190,7 @@ impl JobCtx {
         AppError::conflict("job lease lost: another runner owns it")
     }
 
-    #[allow(clippy::return_self_not_must_use)] // reviewed: kept as-is (R150)
+    #[must_use]
     pub fn with_verify_delay(mut self, delay: Duration) -> Self {
         self.verify_delay = delay;
         self
@@ -340,7 +342,6 @@ impl JobCtx {
     }
 }
 
-#[allow(clippy::missing_fields_in_debug)] // reviewed: kept as-is (R150)
 impl std::fmt::Debug for JobCtx {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("JobCtx")
@@ -350,7 +351,7 @@ impl std::fmt::Debug for JobCtx {
             .field("secrets", &"[redacted]")
             .field("job_id", &self.job_id)
             .field("worker", &self.worker)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

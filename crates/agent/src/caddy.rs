@@ -404,16 +404,15 @@ impl<T> CaddyClient<T> {
 
 impl CaddySocket {
     /// Client for the admin socket at `socket`.
-    #[allow(clippy::expect_used)] // reviewed: kept as-is (R150)
     pub fn new(socket: impl AsRef<Path>) -> Self {
         Self::with_transport(UnixTransport {
             socket: socket.as_ref().to_path_buf(),
-            tcp_admin: TCP_ADMIN_ADDR.parse().expect("static addr"),
+            tcp_admin: SocketAddr::from(([127, 0, 0, 1], 2019)),
         })
     }
 
     /// Probe another address for [`CaddyAdmin::tcp_admin_open`] (tests).
-    #[allow(clippy::return_self_not_must_use)] // reviewed: kept as-is (R150)
+    #[must_use]
     pub fn with_tcp_admin_addr(mut self, addr: SocketAddr) -> Self {
         self.transport.tcp_admin = addr;
         self

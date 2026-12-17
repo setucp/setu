@@ -1791,3 +1791,72 @@ fn own_port_refuses_an_unparsable_own_line() {
         t.units.calls()
     );
 }
+
+#[test]
+fn site_remove_stops_on_unreadable_sites_dir_without_freeing_uid() {
+    let t = setup();
+    t.users.set(S, 30007, 30007);
+    t.create(&["media"]);
+    let sites_dir = t.site("").parent().expect("sites").to_path_buf();
+
+    if !nix::unistd::geteuid().is_root() {
+        std::fs::set_permissions(&sites_dir, std::fs::Permissions::from_mode(0o000)).expect("000");
+        let res = t.run(Verb::SiteRemove, S, json!({}));
+        std::fs::set_permissions(&sites_dir, std::fs::Permissions::from_mode(0o755)).expect("755");
+        let err = res.expect_err("EACCES");
+        assert!(matches!(err, HelperError::Io(..)), "{err:?}");
+        assert!(t.users.get(S).is_some(), "uid must stay after sites EACCES");
+    }
+
+    // Symlink at SITES path (O_NOFOLLOW ELOOP; applies as root too).
+    std::fs::remove_dir_all(&sites_dir).expect("rm sites");
+    let target = t.root().join("elsewhere");
+    std::fs::create_dir_all(&target).expect("target");
+    std::os::unix::fs::symlink(&target, &sites_dir).expect("symlink sites");
+    let err = t.run(Verb::SiteRemove, S, json!({})).expect_err("ELOOP");
+    assert!(matches!(err, HelperError::Refused(_)), "{err:?}");
+    assert!(t.users.get(S).is_some(), "uid must stay after sites ELOOP");
+}
+
+#[test]
+fn site_remove_stops_on_unreadable_units_dir_without_freeing_uid() {
+    let t = setup();
+    t.users.set(S, 30007, 30007);
+    t.create(&["media"]);
+    let units_dir = dropin_path(&t)
+        .parent()
+        .expect("dropin")
+        .parent()
+        .expect("units")
+        .to_path_buf();
+    std::fs::create_dir_all(&units_dir).expect("mkdir units");
+
+    if !nix::unistd::geteuid().is_root() {
+        std::fs::set_permissions(&units_dir, std::fs::Permissions::from_mode(0o000)).expect("000");
+        let res = t.run(Verb::SiteRemove, S, json!({}));
+        std::fs::set_permissions(&units_dir, std::fs::Permissions::from_mode(0o755)).expect("755");
+        let err = res.expect_err("EACCES");
+        assert!(matches!(err, HelperError::Io(..)), "{err:?}");
+        assert!(t.users.get(S).is_some(), "uid must stay after units EACCES");
+        assert!(t.site("").exists(), "site tree left untouched");
+    }
+
+    // Symlink at UNITS path (O_NOFOLLOW ELOOP; applies as root too).
+    std::fs::remove_dir_all(&units_dir).expect("rm units");
+    let target = t.root().join("elsewhere-units");
+    std::fs::create_dir_all(&target).expect("target");
+    std::os::unix::fs::symlink(&target, &units_dir).expect("symlink units");
+    let err = t.run(Verb::SiteRemove, S, json!({})).expect_err("ELOOP");
+    assert!(matches!(err, HelperError::Refused(_)), "{err:?}");
+    assert!(t.users.get(S).is_some(), "uid must stay after units ELOOP");
+    assert!(t.site("").exists(), "site tree left untouched");
+}
+
+#[test]
+fn site_remove_succeeds_without_sites_or_units_dirs() {
+    let t = setup();
+    t.users.set(S, 30007, 30007);
+    assert!(!t.site("").parent().expect("sites").exists());
+    t.run(Verb::SiteRemove, S, json!({})).expect("remove ok");
+    assert!(t.users.get(S).is_none(), "user removed when dirs absent");
+}
