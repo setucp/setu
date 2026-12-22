@@ -3,11 +3,54 @@
 All notable changes to Setu. Release notes are cut from the section
 matching the tag.
 
-## Unreleased
+## 0.1.11 — 2026-12-22
+
+### Security
+
+- **Known-address logins keep a reserved Argon2 verification slot.**
+  The password-hashing pool now splits capacity between a general lane
+  (3 concurrent runs, 32 queued) and a reserved lane (1 concurrent run,
+  16 queued) for logins and operator password actions from an IPv4
+  address or IPv6 `/64` prefix seen in the account's last 30 days of
+  sign-in history. Unknown-address floods can no longer starve
+  returning operators; queue saturation returns `429 Too Many Requests`
+  with bounded rate-limit refunds so retries remain possible, and
+  operator creation refuses whitespace in email addresses.
+
+- **Root helper `reopen_last` verifies every traversed directory.**
+  When walking down from an open handle or `/` to the target site
+  directory, `reopen_last` now checks `(st_dev, st_ino)` at every
+  intermediate directory level and refuses if any directory was
+  replaced during the walk.
 
 ### Fixed
 
 - **Helper `site-remove` no longer frees a site's uid when `units` or `sites` cannot be opened:** only a missing directory (`ENOENT`) is ignored; any other I/O or refusal error returns before removing the user.
+
+- **Site logs no longer start with a systemd "no ExecStart=" error.**
+  `setu-site@.service` had no `ExecStart=`, so when the agent's heartbeat ran
+  `systemctl show` for a newly created site before `write-unit` wrote
+  `10-setu.conf` (or when systemd inspected the bare template), systemd logged
+  `Service has no ExecStart=, ExecStop=, or SuccessAction=. Refusing.` into the
+  site's journal. The template now sets a placeholder `ExecStart=/usr/bin/false`
+  which each site's `10-setu.conf` drop-in already clears with `ExecStart=`
+  before setting the app executable. Existing servers pick up the updated
+  template on `setu agent install-system`.
+
+### Changed
+
+- **Manual restore and server rebuild documentation (`docs/OPERATIONS.md`).**
+  Updated the disaster-recovery steps to drop and recreate the target
+  database cleanly, stage and swap restored directories instead of overlaying
+  live data, filter extension comments in `pg_restore` TOCs safely, keep
+  sites unavailable until backups finish restoring, and start `setu-agent`
+  explicitly after `setu agent join`.
+
+- **Workspace lint and test maintenance.**
+  Removed 35 production Clippy suppressions across the workspace (replacing
+  remaining `expect` calls in `hello` startup, Caddy socket handling, and
+  install slots with explicit error paths) and updated test comments to
+  describe what each check verifies directly.
 
 ## 0.1.10 — 2026-12-11
 
@@ -272,16 +315,6 @@ matching the tag.
   refuses a tree more than 256 levels deep and names the directory.
 
 ### Fixed
-
-- **Site logs no longer start with a systemd "no ExecStart=" error.**
-  `setu-site@.service` had no `ExecStart=`, so when the agent's heartbeat ran
-  `systemctl show` for a newly created site before `write-unit` wrote
-  `10-setu.conf` (or when systemd inspected the bare template), systemd logged
-  `Service has no ExecStart=, ExecStop=, or SuccessAction=. Refusing.` into the
-  site's journal. The template now sets a placeholder `ExecStart=/usr/bin/false`
-  which each site's `10-setu.conf` drop-in already clears with `ExecStart=`
-  before setting the app executable. Existing servers pick up the updated
-  template on `setu agent install-system`.
 
 - **Sites run with two glibc malloc arenas** (`Environment=MALLOC_ARENA_MAX=2` in
   `setu-site@.service`). With glibc's default of eight arenas per core, a
