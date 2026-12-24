@@ -11,6 +11,7 @@ sudo setu agent doctor
 | Check | What it verifies | Typical fix |
 |---|---|---|
 | `helper` | `/opt/setu/setu` is a regular file owned `root:root`, mode `0755`, in a root-owned non-group/world-writable directory | Re-install binary with `chown root:root /opt/setu /opt/setu/setu && chmod 0755 /opt/setu /opt/setu/setu` |
+| `distro` | `/etc/os-release` names a supported distribution | Use one of the distributions listed in [Install](INSTALL.md) |
 | `sudoers` | `visudo -cf /etc/sudoers.d/setu` succeeds | Re-run `setu agent install-system` as root with this server's panel and TLS flags (see [Upgrading](UPGRADING.md)) |
 | `site-template` | `/etc/systemd/system/setu-site@.service` exists | Re-run `setu agent install-system` as root with this server's panel and TLS flags (see [Upgrading](UPGRADING.md)) |
 | `protected-hardlinks` | Kernel sysctl `fs.protected_hardlinks` equals `1` | Enable via `sysctl -w fs.protected_hardlinks=1` and persist in `/etc/sysctl.d/` |
@@ -20,7 +21,7 @@ sudo setu agent doctor
 | `nftables` | `nft list table inet setu` succeeds | `systemctl restart setu-nftables` |
 | `nftables-site-own` | `nft list set inet setu site_own` succeeds | Missing after an upgrade until you run `setu agent install-system` as root with this server's panel and TLS flags (see [Upgrading](UPGRADING.md)) |
 | `postgres` | `sudo -n -u postgres psql -X -c 'select 1'` succeeds | Ensure `postgresql.service` is running |
-| `postgres-version` | Warns below PostgreSQL 17.6, 16.10, 15.14, 14.19 or 13.22 (CVE-2025-8714, CVE-2025-8715) | Install your distribution's PostgreSQL minor update |
+| `postgres-version` | Warns below PostgreSQL 17.6, 16.10, 15.14, 14.19 or 13.22 (CVE-2025-8714, CVE-2025-8715; warning only) | Install your distribution's PostgreSQL minor update |
 | `state-file` | `/var/lib/setu/state.json` parses cleanly | Check permissions (`setu:setu 0600`) or inspect JSON syntax |
 | `state-set-aside` | No `state.json.bad-*` beside it (warning only) | An unreadable `state.json` was moved aside and the agent started empty; repair and restore it per [Operations](OPERATIONS.md#an-unreadable-agent-state-file) before removing the `.bad-*` file |
 | `server-token` | `/etc/setu/agent.toml` holds a non-empty `server_token` | Re-join using `Rotate token` and `setu agent join`, then run `systemctl start setu-agent` if stopped and check `systemctl status setu-agent` |
@@ -59,7 +60,7 @@ Caddy signed the certificate with its private local CA. Copy `/var/lib/caddy/.lo
 ### API calls return `403` (`Origin`) or `429` (`rate_limited`)
 
 - **`403`:** Every mutating `/api/v1` request requires an `Origin` header matching `public_url` (`https://<panel-host>`) or `Sec-Fetch-Site: same-origin`. Include `-H 'Origin: https://setu.example.com'` when scripting against the API.
-- **`429`:** Setu limits failed logins (and failed secret reveals) to 10 attempts per client IP every 15 minutes. Wait 15 minutes and verify your password.
+- **`429`:** Setu limits failed logins (and failed secret reveals) to 10 attempts per client IP every 15 minutes. Failed logins are also limited to 50 per account every hour, from all addresses together; an address that account logged in from in the last 30 days is exempt from this second limit. Wait for the limit to pass and verify your password.
 
 ### Unsupported OS error during `install.sh` or `setu agent install`
 

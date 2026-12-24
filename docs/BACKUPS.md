@@ -39,7 +39,7 @@ Site backups are stored on the server hosting that site at `/var/lib/setu/backup
 | Backup kind | Triggered by | Retained |
 |---|---|---|
 | `scheduled` | Nightly scheduler (`03:00` local) | Newest 7 per site |
-| `manual` | **Backups -> Back up now** | Until manually deleted |
+| `manual` | **Backups -> Take backup** | Until manually deleted |
 | `pre_update` | Automatically before each app update | 30 days |
 | `pre_restore` | Automatically before a manual restore | 30 days |
 | `pre_delete` | Automatically before deleting a site | 30 days (survives site deletion) |
