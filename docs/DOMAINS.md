@@ -22,7 +22,7 @@ Setu normalizes and validates every site domain:
   1. Stop the old site (**Sites -> <old site> -> Danger -> Stop**) and verify that all writers are stopped before taking the final backup, and keep the old site stopped through cutover so no post-backup writes are lost (basic auth alone is not write quiescence: route updates are asynchronous and authenticated clients can still write, and the later `pre_delete` backup is not restored to the new site).
   2. Note any non-generated environment values (`value`, `prompt`, or extra variables) from **Sites -> <old site> -> Env** that you want to copy to the new site, since deleting the old site removes its environment.
   3. Create a new site with the new domain using the old site's app version (or a version known to accept its backup), copy any non-generated environment variables to it, and restore the old site's backup using the manual cross-site restore procedure in [Operations](OPERATIONS.md#site-backups) (UI restore only restores backups belonging to the same site; you need `root` access on the new site's server with the old backup's `db.dump` and `dirs.tar.zst` present on that server). Verify the new site.
-  4. Delete the old site so the old domain becomes free, then add the old domain on the new site's **Access** tab as a `redirect` hostname (below) so old links keep working.
+  4. Delete the old site and wait until its `delete_site` job reports `done` (if the job fails, fix the cause and delete again): the old domain stays taken until then, and adding it earlier fails with `domain already in use`. Then add the old domain on the new site's **Access** tab as a `redirect` hostname (below) so old links keep working.
 
 ## Checking DNS before you create a site
 

@@ -51,7 +51,7 @@ At least one of `--panel-host` or `--tls internal` is required. Passing both tog
 8. Adds `setu` to group `caddy`, creates `setu.service`, runs `setu migrate`, records `tls_internal`, starts `setu.service`, and waits for `https://<panel-host>/healthz`.
 9. Prints the setup URL and your one-time setup token from `/var/lib/setu/setup-token`.
 
-Re-running `install.sh` is safe: an existing `/etc/setu/setu.toml` is preserved (unless unreadable or its `public_url` conflicts with your flags).
+Re-running `install.sh` is safe: an existing `/etc/setu/setu.toml` is preserved (unless unreadable or its `public_url` conflicts with your flags). Repeat the flags of the first run, `--panel-host` and, if you used it, `--tls internal`: a re-run without `--tls internal` switches Caddy to ACME certificates and records `tls_internal` as `false`.
 
 ## 2. Complete the browser wizard (`/setup`)
 
@@ -62,15 +62,15 @@ Open the printed URL (`https://setu.example.com/setup`) in your browser. If you 
 1. **Token:** Paste the one-time setup token printed by the installer (or read `/var/lib/setu/setup-token` on the server as `root`).
 2. **Owner:** Enter your owner email and password. Creating the owner works exactly once and removes `/var/lib/setu/setup-token`.
 3. **Server:** The wizard registers a pending entry for this box and shows two separate values: a token-free `setu agent install ...` command and a one-time join token (`setu_join_...`, valid for 1 hour).
-4. Run the command as `root` on the server with `SETU_JOIN_TOKEN` set (never pass the join token as a CLI flag):
+4. Run the command as `root` on the server, then paste the join token and press Enter. The command reads the token from stdin without showing a prompt, so the token stays out of your shell history:
 
 ```sh
-SETU_JOIN_TOKEN=setu_join_... setu agent install --control-plane https://setu.example.com --panel-host setu.example.com
+setu agent install --control-plane https://setu.example.com --panel-host setu.example.com
 ```
 
 If you installed with `--tls internal`, the wizard's command also carries `--tls internal --ca /var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt`, so that this box's Caddy keeps the internal issuer and the agent trusts it. Run the command exactly as the wizard shows it.
 
-If you omit `SETU_JOIN_TOKEN`, `setu agent install` reads the token from stdin silently (paste the token and press Enter without waiting for a prompt). Within a few seconds, the server sends a heartbeat and the **Done** step confirms your server is **online**.
+For unattended installs, `setu agent install` also accepts the token in the `SETU_JOIN_TOKEN` environment variable; set it from a secret store or a root-only file, not by typing it on the command line. Within a few seconds, the server sends a heartbeat and the **Done** step confirms your server is **online**.
 
 ![The Servers list showing the local control-plane box online with load, memory, and disk telemetry](images/img-dashboard-servers-online.png)
 
@@ -93,7 +93,9 @@ Because `/etc/setu/setu.toml` is readable only by `setu` and `root`, run control
 
 ```sh
 sudo -u setu setu backup --out /var/lib/setu/setu-$(date +%F).dump
-SETU_OPERATOR_PASSWORD='...' sudo -E -u setu setu operator create --email ops@example.com --role operator
+read -rs pw    # type the new operator's password and press Enter; nothing is shown
+printf '%s\n' "$pw" | sudo -u setu setu operator create --email ops@example.com --role operator
+unset pw
 sudo -u setu setu setting set tls_internal false
 ```
 

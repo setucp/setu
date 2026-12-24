@@ -11,14 +11,14 @@ sudo setu agent doctor
 | Check | What it verifies | Typical fix |
 |---|---|---|
 | `helper` | `/opt/setu/setu` is a regular file owned `root:root`, mode `0755`, in a root-owned non-group/world-writable directory | Re-install binary with `chown root:root /opt/setu /opt/setu/setu && chmod 0755 /opt/setu /opt/setu/setu` |
-| `sudoers` | `visudo -cf /etc/sudoers.d/setu` succeeds | Re-run `setu agent install-system` as root |
-| `site-template` | `/etc/systemd/system/setu-site@.service` exists | Re-run `setu agent install-system` as root |
+| `sudoers` | `visudo -cf /etc/sudoers.d/setu` succeeds | Re-run `setu agent install-system` as root with this server's panel and TLS flags (see [Upgrading](UPGRADING.md)) |
+| `site-template` | `/etc/systemd/system/setu-site@.service` exists | Re-run `setu agent install-system` as root with this server's panel and TLS flags (see [Upgrading](UPGRADING.md)) |
 | `protected-hardlinks` | Kernel sysctl `fs.protected_hardlinks` equals `1` | Enable via `sysctl -w fs.protected_hardlinks=1` and persist in `/etc/sysctl.d/` |
 | `caddy-api` | `systemctl is-active caddy-api.service` is active | `systemctl restart caddy-api` and check `journalctl -u caddy-api` |
 | `caddy-socket` | `/run/caddy/admin.sock` responds | Verify `caddy-api.service` drop-in (`--config /etc/caddy/setu.json --resume`) |
 | `caddy-tcp-2019` | Nothing listens on `127.0.0.1:2019` | Disable stock `caddy.service` (`systemctl disable --now caddy`) |
 | `nftables` | `nft list table inet setu` succeeds | `systemctl restart setu-nftables` |
-| `nftables-site-own` | `nft list set inet setu site_own` succeeds | Missing after an upgrade until you run `setu agent install-system` as root |
+| `nftables-site-own` | `nft list set inet setu site_own` succeeds | Missing after an upgrade until you run `setu agent install-system` as root with this server's panel and TLS flags (see [Upgrading](UPGRADING.md)) |
 | `postgres` | `sudo -n -u postgres psql -X -c 'select 1'` succeeds | Ensure `postgresql.service` is running |
 | `postgres-version` | Warns below PostgreSQL 17.6, 16.10, 15.14, 14.19 or 13.22 (CVE-2025-8714, CVE-2025-8715) | Install your distribution's PostgreSQL minor update |
 | `state-file` | `/var/lib/setu/state.json` parses cleanly | Check permissions (`setu:setu 0600`) or inspect JSON syntax |
@@ -81,7 +81,7 @@ No. Setu is built for self-contained native executables in Phase 1 and container
 No. In Phase 1, site backups (`/var/lib/setu/backups/<short>/`) and control-plane nightly dumps (`/var/lib/setu/backups/setu/`) stay on the local box. Schedule an external copy (`rsync`, `restic`, etc.) off the server, and include `/etc/setu/setu.toml` alongside control-plane dumps.
 
 **Can I move a running site from Server A to Server B?**  
-Live cross-server `move_site` and server `drain` are Phase 2 features. Today, stop the old site and its writers before taking a final backup, keep them stopped through cutover, create a new site on Server B, and restore the backup manually as described in [Operations](OPERATIONS.md#site-backups).
+Live cross-server `move_site` and server `drain` are Phase 2 features. Today, stop the old site and its writers before taking a final backup, keep them stopped through cutover, create a new site of the same app on Server B, and copy the backup's folder (`/var/lib/setu/backups/<short>/<backup_id>/`, with `db.dump` and `dirs.tar.zst`) from Server A to Server B as `root`, for example with `rsync -a`. Then, on Server B, restore it manually, with `backup` in the script set to the copied folder, as described in [Operations](OPERATIONS.md#site-backups).
 
 **Is there an API reference inside the panel?**  
 Authenticated operators can fetch the live OpenAPI JSON at `/api/v1/openapi.json` (or export it via `setu openapi --out openapi.json`); no Swagger UI is bundled.

@@ -13,7 +13,7 @@ setu upgrade                    # upgrade to the latest release
 setu upgrade --version 0.1.9    # upgrade to a specific version
 ```
 
-**From 0.1.9 or earlier to 0.1.10 or later:** `0.1.10` changes the firewall so that a site can no longer reach another site's port on `127.0.0.1` (S-M2). `setu upgrade` does not load it. After upgrading to `0.1.10` (or later), run `setu agent install-system` on every server — **omitting `--caddy-only`** (which `install.sh` passes and which skips the firewall update) — while keeping the applicable panel and TLS flags (on the control-plane box `--panel-host <host> --upstream unix//run/setu/http.sock`, plus `--tls internal` if you use it). `setu agent doctor` fails `nftables-site-own` until then.
+**From 0.1.9 or earlier to 0.1.10 or later:** `0.1.10` changes the firewall so that a site can no longer reach another site's port on `127.0.0.1` (S-M2). `setu upgrade` does not load it. After upgrading to `0.1.10` (or later), run `setu agent install-system` on every server — **omitting `--caddy-only`** (which `install.sh` passes and which skips the firewall update) — while keeping the applicable panel and TLS flags (on the control-plane box `--panel-host <host> --upstream unix//run/setu/http.sock`, plus `--tls internal` if you use it). `setu agent doctor` fails `nftables-site-own` until then. `install-system` restarts the agent only if it is running. If the agent is stopped, run `systemctl start setu-agent` afterwards: the running agent adds each site's own port to the new firewall set, and until it does, sites cannot reach their own port on `127.0.0.1`. Then check with `setu agent doctor`.
 
 ### What `setu upgrade` does
 

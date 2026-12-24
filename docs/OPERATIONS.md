@@ -400,7 +400,7 @@ server token keeps working until then, so the agent is never cut off by
 the rotation itself. On the server, as root:
 
 ```sh
-setu agent join        # paste the token when asked, or: SETU_JOIN_TOKEN=... setu agent join
+setu agent join        # paste the token and press Enter (read from stdin, no prompt)
 ```
 
 `setu agent join` reads the control plane from `/etc/setu/agent.toml`,

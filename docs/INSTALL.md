@@ -88,11 +88,11 @@ Open `https://<host>/setup`, paste the setup token, create the owner
 (works exactly once), then let the wizard register this machine: it
 shows a `setu agent install --control-plane https://<host> --panel-host
 <host> [--tls internal --ca …]` line and a separate join token. Run the
-line as root with the token in `SETU_JOIN_TOKEN` (or paste it on stdin
-when asked):
+line as root, then paste the token and press Enter (it is read from stdin
+without a prompt, which keeps it out of your shell history):
 
 ```sh
-SETU_JOIN_TOKEN=<token> setu agent install --control-plane https://setu.example.com --panel-host setu.example.com
+setu agent install --control-plane https://setu.example.com --panel-host setu.example.com
 ```
 
 The agent joins through Caddy (the panel has no TCP listener), and
@@ -109,7 +109,9 @@ is there, else `/etc/setu/setu.toml`; run as root it reads only
 ```sh
 cd /etc/setu
 sudo -u setu setu backup --out /var/lib/setu/setu-$(date +%F).dump   # pg_dump -Fc
-SETU_OPERATOR_PASSWORD=… sudo -E -u setu setu operator create --email a@b.c --role operator
+read -rs pw    # type the new operator's password and press Enter; nothing is shown
+printf '%s\n' "$pw" | sudo -u setu setu operator create --email a@b.c --role operator
+unset pw
 sudo -u setu setu setting set tls_internal true
 ```
 

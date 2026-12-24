@@ -91,10 +91,10 @@ On a brand-new machine, `install.sh` generates a new Postgres role password, whe
 ![The server detail page showing online badge, Rotate token and Cordon buttons, hardware telemetry, and hosted sites](images/img-dashboard-server-detail.png)
 
 - **Cordon / Uncordon:** On **Servers -> <server>**, click **Cordon** to keep existing sites running while preventing new sites from being placed on that machine.
-- **Rotating an agent token (`owner` only):** Click **Rotate token** on **Servers -> <server>**. Setu issues a 1-hour single-use join token and sets the server status to `rejoining`. The existing token continues working until you run `setu agent join` as `root` on that server:
+- **Rotating an agent token (`owner` only):** Click **Rotate token** on **Servers -> <server>**. Setu issues a 1-hour single-use join token and sets the server status to `rejoining`. The existing token continues working until you run `setu agent join` as `root` on that server and paste the join token (read from stdin without a prompt):
 
 ```sh
-SETU_JOIN_TOKEN=setu_join_... setu agent join
+setu agent join
 ```
 
 `setu agent join` preserves `/etc/setu/agent.toml` settings (`control_plane`, `--ca`, `--insecure`, panel route, intervals), saves the new token, and runs `systemctl try-restart setu-agent`.
