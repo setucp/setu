@@ -3,11 +3,58 @@
 All notable changes to Setu. Release notes are cut from the section
 matching the tag.
 
-## Unreleased
+## 0.1.11 — 2026-12-25
+
+### Security
+
+- **A login flood no longer shuts operators out of the panel.** Password
+  checks are limited to 4 at a time, and all callers shared one queue, so
+  a flood from many addresses could fill it. One of the 4 is now kept for
+  addresses the account has logged in from in the last 30 days (an IPv4
+  address or an IPv6 /64), with its own queue of 16. All other checks
+  share the remaining 3 and a queue of 32. See SECURITY.md.
+- **Removing a site checks every directory it reopens.** While it deletes
+  a deep directory tree, the root helper closes and later reopens some
+  levels. It now compares each reopened level with the one it recorded
+  and refuses to go on if a directory was swapped in between.
+- **vite 8.4.5 (GHSA-p4f5-76q4-ffq7).** vite builds the panel's UI; it
+  does not run on your servers. Other UI development dependencies were
+  refreshed too.
+
+### Changed
+
+- **A busy password queue answers 429, not "wrong password".** Login,
+  showing an env value and changing your own password answered 401 or 403
+  when the queue was full, although the password had not been checked.
+  They now answer 429: try again. A login or password change refused this
+  way does not count as a failed attempt, up to 5 times per address in 15
+  minutes. A refused env reveal still counts, and is written to the audit
+  log as `env.reveal_denied`.
+- **A new operator's email may not contain spaces.** This applies to
+  first-run setup, the API and `setu operator create`. Existing operators
+  are not changed.
 
 ### Fixed
 
-- **Helper `site-remove` no longer frees a site's uid when `units` or `sites` cannot be opened:** only a missing directory (`ENOENT`) is ignored; any other I/O or refusal error returns before removing the user.
+- **A failed site removal no longer frees the site's user id.** If the
+  root helper could not open the directory of the site's files or of its
+  systemd units, it ignored the error and removed the user anyway. The
+  files stayed behind, and a later site could have been given the same
+  user id. It now stops with an error and keeps the user; only a
+  directory that does not exist is skipped.
+- **Site logs no longer start with a systemd "no ExecStart=" error.** A
+  new site's log could begin with `Service has no ExecStart=, ExecStop=,
+  or SuccessAction=. Refusing.`, written when the server looked at the
+  site before its unit was complete. On an existing server, run
+  `setu agent install-system` as root after the upgrade to get the new
+  unit template.
+- **The manual restore and rebuild steps in OPERATIONS.md are
+  corrected.** Restoring a site by hand now recreates the database instead
+  of restoring over the old one, checks the backup files first, swaps the
+  site's directories instead of copying over them, and does not start the
+  site if a step failed. Rebuilding a server now installs the agent
+  before the backups are copied back, and starts `setu-agent` after the
+  join. If you keep your own copy of these steps, replace it.
 
 ## 0.1.10 — 2026-12-11
 
@@ -272,16 +319,6 @@ matching the tag.
   refuses a tree more than 256 levels deep and names the directory.
 
 ### Fixed
-
-- **Site logs no longer start with a systemd "no ExecStart=" error.**
-  `setu-site@.service` had no `ExecStart=`, so when the agent's heartbeat ran
-  `systemctl show` for a newly created site before `write-unit` wrote
-  `10-setu.conf` (or when systemd inspected the bare template), systemd logged
-  `Service has no ExecStart=, ExecStop=, or SuccessAction=. Refusing.` into the
-  site's journal. The template now sets a placeholder `ExecStart=/usr/bin/false`
-  which each site's `10-setu.conf` drop-in already clears with `ExecStart=`
-  before setting the app executable. Existing servers pick up the updated
-  template on `setu agent install-system`.
 
 - **Sites run with two glibc malloc arenas** (`Environment=MALLOC_ARENA_MAX=2` in
   `setu-site@.service`). With glibc's default of eight arenas per core, a
