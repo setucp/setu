@@ -10,10 +10,11 @@ typed, idempotent commands the agent long-polls for (spec §4, §5).
 
 On the server, as root, with the one-time join token from
 **Servers → Add server** (or the setup wizard's last step; the panel
-shows the install command and the token separately):
+shows the install command and the token separately). Run the command, then
+paste the token and press Enter; it is read from stdin without a prompt:
 
 ```sh
-SETU_JOIN_TOKEN=setu_join_… setu agent install --control-plane https://setu.example.com
+setu agent install --control-plane https://setu.example.com
 ```
 
 | Flag | Meaning |

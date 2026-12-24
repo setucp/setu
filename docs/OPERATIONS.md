@@ -60,7 +60,7 @@ as root.
 | Kind | Made by | Kept |
 |---|---|---|
 | `scheduled` | the nightly scheduler | newest 7 per site |
-| `manual` | **Backups → Back up now** | until deleted |
+| `manual` | **Backups → Take backup** | until deleted |
 | `pre_update` | every update, before the new version is installed | 30 days |
 | `pre_restore` | every restore, before it replaces anything | 30 days |
 | `pre_delete` | every site delete | 30 days (outlives the site) |
@@ -400,7 +400,7 @@ server token keeps working until then, so the agent is never cut off by
 the rotation itself. On the server, as root:
 
 ```sh
-setu agent join        # paste the token when asked, or: SETU_JOIN_TOKEN=... setu agent join
+setu agent join        # paste the token and press Enter (read from stdin, no prompt)
 ```
 
 `setu agent join` reads the control plane from `/etc/setu/agent.toml`,
