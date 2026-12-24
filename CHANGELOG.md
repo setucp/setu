@@ -30,9 +30,9 @@ matching the tag.
   way does not count as a failed attempt, up to 5 times per address in 15
   minutes. A refused env reveal still counts, and is written to the audit
   log as `env.reveal_denied`.
-- **A new operator's email may not contain spaces.** This applies to
-  first-run setup, the API and `setu operator create`. Existing operators
-  are not changed.
+- **A new operator's email may not contain whitespace** (spaces, tabs or
+  line breaks). This applies to first-run setup, the API and
+  `setu operator create`. Existing operators are not changed.
 
 ### Fixed
 
@@ -47,7 +47,9 @@ matching the tag.
   or SuccessAction=. Refusing.`, written when the server looked at the
   site before its unit was complete. On an existing server, run
   `setu agent install-system` as root after the upgrade to get the new
-  unit template.
+  unit template. Pass the options the server uses now: `--panel-host`
+  and `--upstream` on the panel's server, and `--tls internal` where
+  Caddy's internal CA is used.
 - **The manual restore and rebuild steps in OPERATIONS.md are
   corrected.** Restoring a site by hand now recreates the database instead
   of restoring over the old one, checks the backup files first, swaps the
