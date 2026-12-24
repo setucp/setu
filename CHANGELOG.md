@@ -49,7 +49,8 @@ matching the tag.
   `setu agent install-system` as root after the upgrade to get the new
   unit template. Pass the options the server uses now: `--panel-host`
   and `--upstream` on the panel's server, and `--tls internal` where
-  Caddy's internal CA is used.
+  Caddy's internal CA is used (a run without it switches the server to
+  ACME certificates).
 - **The manual restore and rebuild steps in OPERATIONS.md are
   corrected.** Restoring a site by hand now recreates the database instead
   of restoring over the old one, checks the backup files first, swaps the
