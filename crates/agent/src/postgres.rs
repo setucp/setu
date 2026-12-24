@@ -244,12 +244,12 @@ fn restore_role_sql(tmp: &str, role: &str) -> String {
 /// create objects in `public` of the `postgres` database). The session is
 /// the superuser again and has no timeouts, whatever a site set on its
 /// database (`ALTER DATABASE ... SET role` or a 1 ms `statement_timeout`
-/// would otherwise make a cleanup fail; review 363518fa6). `SET ROLE NONE`,
+/// would otherwise make a cleanup fail). `SET ROLE NONE`,
 /// not `RESET ROLE`: a reset goes back to the role the database's own
-/// settings name (review 0adf3f9, 2). The timeouts are also off from the
+/// settings name. The timeouts are also off from the
 /// connection's start ([`superuser_conninfo`]): a database's own 1 ms
 /// `transaction_timeout` would otherwise end the session before any `SET`
-/// in this script could clear it (review 75d1ba4, 3).
+/// in this script could clear it.
 pub const SUPERUSER_PREAMBLE: &str = "SET search_path = pg_catalog, pg_temp;\n\
      SET ROLE NONE;\n\
      SET statement_timeout = 0;\n\
@@ -259,7 +259,7 @@ pub const SUPERUSER_PREAMBLE: &str = "SET search_path = pg_catalog, pg_temp;\n\
 /// every session timeout off in the startup options: `statement_timeout`,
 /// `lock_timeout`, `idle_session_timeout` and
 /// `idle_in_transaction_session_timeout` (a script sends several statements,
-/// and the backend is idle between two of them; review 0642593, 2), and from
+/// and the backend is idle between two of them), and from
 /// Postgres 17 `transaction_timeout`. Startup options (source `client`)
 /// outrank a database's own settings (source `database`), so no timeout a
 /// site set on its database is in force at any point of the session. Only
@@ -418,8 +418,7 @@ impl<R: CommandRunner> PsqlSudo<R> {
     /// database, which a site cannot alter,
     /// with only the timeouts every version knows off. The version is never
     /// guessed from an error: the server translates its messages
-    /// (`lc_messages`), so a failed or unreadable answer fails the call
-    /// (review 0642593, 1).
+    /// (`lc_messages`), so a failed or unreadable answer fails the call.
     async fn server_version_num(&self) -> anyhow::Result<u32> {
         self.server_version
             .get_or_try_init(|| async {

@@ -194,9 +194,9 @@ async fn a_function_in_the_dump_that_resets_its_role_is_not_a_superuser_on_resto
     pg.drop(SITE, SITE).await.expect("clean up");
 }
 
-/// Review 1d508b1e0, 3b: a dump that, as the restore role, sets that role's
-/// password and makes its database read-only by default. The cleanup still
-/// drops the role (it starts read-write), and the restore succeeds.
+/// S-H1: a dump that, as the restore role, sets that role's password and
+/// makes its database read-only by default. The cleanup still drops the
+/// role (it starts read-write), and the restore succeeds.
 #[tokio::test]
 async fn a_dump_that_takes_over_the_restore_role_still_has_it_dropped() {
     const SITE_B: &str = "site_sh1test1";
@@ -257,12 +257,12 @@ async fn a_dump_that_takes_over_the_restore_role_still_has_it_dropped() {
     pg.drop(SITE_B, SITE_B).await.expect("clean up");
 }
 
-/// Review b6a23a6, 1: a dump that, as the restore role, puts `public`
-/// ahead of `pg_catalog` in its database's `search_path`, with a
-/// `public.pg_roles` view and a `public.format` whose function records who
-/// runs it and, as a superuser, makes the site role one. The cleanup that
-/// follows in that database runs nothing the site can resolve: the
-/// function never runs as a superuser, and no site role becomes one.
+/// S-H1: a dump that, as the restore role, puts `public` ahead of
+/// `pg_catalog` in its database's `search_path`, with a `public.pg_roles`
+/// view and a `public.format` whose function records who runs it and, as
+/// a superuser, makes the site role one. The cleanup that follows in that
+/// database runs nothing the site can resolve: the function never runs as
+/// a superuser, and no site role becomes one.
 #[tokio::test]
 async fn a_dump_that_shadows_the_catalog_never_runs_as_a_superuser() {
     const SITE_C: &str = "site_sh1test2";
@@ -355,15 +355,15 @@ async fn a_dump_that_shadows_the_catalog_never_runs_as_a_superuser() {
     pg.drop(SITE_C, SITE_C).await.expect("clean up");
 }
 
-/// Review 0adf3f9, 2: a dump whose `CHECK` function, run during the
-/// restore's `COPY` (as the site role, under the restore role's session),
-/// sets the database's `role` to the site role and its `statement_timeout`
-/// (and on 17+ its `transaction_timeout`) to 1 ms. The restore replaced
-/// the database, so only the dump can set these; it also leaves a table
-/// the restore role owns. `RESET ROLE` would land the cleanup on the site
+/// S-H1: a dump whose `CHECK` function, run during the restore's `COPY`
+/// (as the site role, under the restore role's session), sets the
+/// database's `role` to the site role and its `statement_timeout` (and on
+/// 17+ its `transaction_timeout`) to 1 ms. The restore replaced the
+/// database, so only the dump can set these; it also leaves a table the
+/// restore role owns. `RESET ROLE` would land the cleanup on the site
 /// role, its `REASSIGN OWNED` would fail and the role could not be
 /// dropped; with `SET ROLE NONE` and the timeouts off in the startup
-/// options (review 75d1ba4, 3) the restore and its cleanup succeed.
+/// options the restore and its cleanup succeed.
 #[tokio::test]
 async fn a_database_that_sets_its_role_and_a_timeout_still_restores_and_cleans_up() {
     const SITE_D: &str = "site_sh1test3";
@@ -390,7 +390,7 @@ async fn a_database_that_sets_its_role_and_a_timeout_still_restores_and_cleans_u
            IF session_user <> current_user THEN
              EXECUTE format('ALTER DATABASE %I SET role = %L', current_database(), current_user);
              EXECUTE format('ALTER DATABASE %I SET statement_timeout = %L', current_database(), '1ms');
-             -- Idle between the cleanup's statements (review 0642593, 2).
+             -- Idle between the cleanup's statements.
              EXECUTE format('ALTER DATABASE %I SET idle_session_timeout = %L', current_database(), '1ms');
              EXECUTE format('ALTER DATABASE %I SET idle_in_transaction_session_timeout = %L', current_database(), '1ms');
              -- 17+: the startup options must clear this one too.

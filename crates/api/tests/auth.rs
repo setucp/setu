@@ -307,7 +307,7 @@ async fn ipv6_clients_are_limited_per_64() {
     );
 }
 
-/// Review 75d1ba4: a failed login for a real account is counted in the
+/// S-M5: a failed login for a real account is counted in the
 /// never-evicted operators table, one for an unknown email in the capped
 /// one (the handler passes `is_operator` from its lookup).
 #[tokio::test]
@@ -394,8 +394,8 @@ async fn an_account_is_limited_across_addresses() {
     );
 }
 
-/// Review 0adf3f9, 5: others failing at the account from two addresses
-/// lock it for new addresses, not for the /64 its operator logged in from.
+/// S-M5: others failing at the account from two addresses lock it for new
+/// addresses, not for the /64 its operator logged in from.
 #[tokio::test]
 async fn others_cannot_lock_an_operator_out_of_a_known_address() {
     let tdb = TestDb::new().await;

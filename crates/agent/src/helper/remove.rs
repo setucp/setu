@@ -25,8 +25,8 @@ pub fn site_remove(
     // The drop-in's `ExecStopPost` deletes the element only when the
     // unit stops with the drop-in still there; a failed stop, a retry
     // after the drop-in is gone or a failed `nft delete` would leave
-    // `uid . port` behind for the next site given that uid (Fable
-    // 8871d8f F3). Before `userdel`, while the uid is known.
+    // `uid . port` behind for the next site given that uid (S-M2).
+    // Before `userdel`, while the uid is known.
     if let Some((uid, _)) = ctx.users.site_ids(short)? {
         ctx.units.nft_del_uid(uid)?;
     }

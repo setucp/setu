@@ -415,9 +415,9 @@ async fn symlinks_in_the_backup_directory_are_not_followed() {
     assert_eq!(rec.file.as_deref(), Some("setu-20261010T030100Z.dump"));
 }
 
-/// Review 0adf3f9, 1: `<data_dir>/backups` swapped for a symlink to a
-/// directory that holds a `setu` directory. The run is a recorded failure;
-/// that directory keeps its mode and its files.
+/// `<data_dir>/backups` swapped for a symlink to a directory that holds a
+/// `setu` directory. The run is a recorded failure; that directory keeps
+/// its mode and its files.
 #[tokio::test]
 async fn a_symlinked_backups_directory_is_a_recorded_failure() {
     use std::os::unix::fs::PermissionsExt as _;

@@ -789,7 +789,7 @@ t_sites_cannot_reach_each_other() {
   own_has "$tp" || { why "site_own lacks $tp after the unit started"; return 1; }
   wait_for 30 reaches_own "$two" "$tp" || { why "two.test cannot reach its own port $tp after a restart"; return 1; }
 
-  # Reload: the shipped file loaded again keeps every element (8871d8f Opus F1).
+  # Reload: the shipped file loaded again keeps every element (S-M2).
   cx systemctl restart setu-nftables.service || { why "setu-nftables reload failed"; return 1; }
   own_has "$tp" || { why "site_own lost $tp on a reload of the table"; return 1; }
   # Upgrade, on a scratch copy (table inet setuup) so the live table is
